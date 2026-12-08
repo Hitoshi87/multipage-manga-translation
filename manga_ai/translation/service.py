@@ -95,6 +95,9 @@ def save(path, obj):
     write_json(path, obj)
 
 
+SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy'})
+
+
 def save_profile(path, profile):
     allowed = ('series_name', 'general_prompt', 'style_prompt', 'localization_policy', 'glossary',
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
@@ -104,6 +107,8 @@ def save_profile(path, profile):
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
+    if profile and set(profile) <= SOFT_PROFILE_FIELDS and state['profiles']:
+        profile = {**state['profiles'][-1]['values'], **profile}
     defaults = {'series_name':'', 'general_prompt':'', 'style_prompt':'Tự nhiên, sát nghĩa.',
                 'localization_policy':'Việt hóa kính ngữ theo ngữ cảnh.', 'glossary':'',
                 'base_url':'https://api.vilao.ai/v1', 'model':'deepseek-ai/deepseek-v4.1-flash-1017',
@@ -132,7 +137,7 @@ def save_profile(path, profile):
     if not (1 <= int(defaults['max_tokens']) <= 131072 and 1 <= int(defaults['timeout']) <= 170 and
             0 <= int(defaults['retries']) <= 3 and 1 <= int(defaults['group_size']) <= 100):
         raise ValueError('Giới hạn API hoặc nhóm không hợp lệ')
-    if defaults['thinking'] not in ('default', 'disabled', 'enabled') or type(defaults['json_mode']) is not bool:
+    if defaults['thinking'] not in ('default', 'disabled', 'enabled', 'adaptive', 'adaptive_max') or type(defaults['json_mode']) is not bool:
         raise ValueError('Capability API không hợp lệ')
     if type(defaults['auto_accept']) is not bool:
         raise ValueError('Cấu hình tự chấp nhận không hợp lệ')
@@ -454,13 +459,45 @@ def prepare(path):
     ready = [s for s in segments if s['jp'] and s.get('source_status') != 'excluded']
     groups=build_groups(ready,version=segment_version,system=system,group_size=int(settings['group_size']),
                         context_segments=int(settings.get('context_segments',2)),max_input_chars=int(settings.get('max_input_chars',24000)),
-                        max_pages=4 if settings.get('vision_mode','off')!='off' else None)
+                        max_pages=4)
     run = {'id':'run_'+uuid.uuid4().hex, 'profile_revision':profile['revision'], 'created_at':now(),
-           'translation_quality_version':3,
+           'translation_quality_version':4,
            'compiled_system':system, 'compiled_system_revision':digest(system), 'grouping_version':'quote_links_v1',
            'groups':groups, 'blocked_ids':[s['id'] for s in segments if not s['jp'] and s.get('source_status') != 'excluded']}
     state['runs'].append(run); save(path,state)
     return envelope('prepare','review_required' if run['blocked_ids'] else 'completed',run,job_id=run['id'])
+
+
+def effective_profile(state, run):
+    frozen = next((p for p in state['profiles'] if p['revision'] == run['profile_revision']), None)
+    if frozen is None:
+        raise ValueError('Không tìm thấy cấu hình gốc của lượt dịch đang tiếp tục')
+    if unsafe_cast_snapshot(run, frozen['values']):
+        raise ValueError('Lượt cũ chứa cast chưa giới hạn thời gian; tạo lượt dịch mới')
+    latest = state['profiles'][-1]
+    if latest['revision'] != frozen['revision']:
+        def fixed_fields(profile):
+            return {k: v for k, v in profile['values'].items() if k not in SOFT_PROFILE_FIELDS}
+        if not run.get('streaming') or not run.get('compiled_system') or fixed_fields(frozen) != fixed_fields(latest):
+            raise ValueError('Profile đã thay đổi; tạo project mới để dịch tiếp an toàn')
+    return latest
+
+
+def refresh_stream_profile(run, profile):
+    if run['profile_revision'] == profile['revision']:
+        return False
+    system = compose(profile['values'])
+    run.setdefault('profile_history', []).append({
+        'profile_revision': run['profile_revision'], 'compiled_system': run['compiled_system'],
+        'compiled_system_revision': run['compiled_system_revision'], 'superseded_at': now(),
+        'completed_group_ids': [g['id'] for g in run['groups'] if g['status'] == 'completed'],
+    })
+    run.update(profile_revision=profile['revision'], compiled_system=system, compiled_system_revision=digest(system))
+    for group in run['groups']:
+        if group['status'] == 'failed':
+            group.setdefault('prior_attempts', []).extend(group.get('attempts', []))
+            group.update(status='pending', attempts=[])
+    return True
 
 
 def prepare_stream(path, max_page_ordinal):
@@ -482,12 +519,11 @@ def prepare_stream(path, max_page_ordinal):
     if not run or not run.get('streaming'):
         system=compose(settings)
         run={'id':'run_'+uuid.uuid4().hex,'profile_revision':profile['revision'],'created_at':now(),
-             'translation_quality_version':3,
+             'translation_quality_version':4,
              'compiled_system':system,'compiled_system_revision':digest(system),'grouping_version':'quote_links_v1',
              'streaming':True,'groups':[],'blocked_ids':[],'max_page_ordinal':0}
         state['runs'].append(run)
-    if run['profile_revision']!=profile['revision'] or unsafe_cast_snapshot(run,settings):
-        raise ValueError('Profile đã thay đổi; tạo project mới để dịch tiếp an toàn')
+    refresh_stream_profile(run, effective_profile(state, run))
     targets=[t for g in run['groups'] for t in g['targets']]
     contexts=[t for g in run['groups'] for t in g['context']]
     current={s['id']:s for s in segments}
@@ -513,7 +549,7 @@ def prepare_stream(path, max_page_ordinal):
         run['groups'].extend(build_groups(new,version=segment_version,system=run['compiled_system'],
             group_size=int(settings['group_size']),context_segments=int(settings.get('context_segments',2)),
             max_input_chars=int(settings.get('max_input_chars',24000)),
-            max_pages=4 if settings.get('vision_mode','off')!='off' else None,
+            max_pages=4,
             # Quote detection reaches farther back than the ordinary context
             # window, but selected context remains bounded by input limits.
             prior_context=ready[max(0,start-16):start]))
@@ -539,7 +575,10 @@ def resume_or_prepare(path):
 
 
 def run_group(path, run_id, group_id, cancel=None):
-    from .grouping import payload_for_group, prior_readings
+    from .grouping import completed_before, payload_for_group, prior_readings, reading_order
+    from .ledger import causal_ledger
+    from .prompts import LEDGER_OUTPUT, VISION_LABELS
+    from .qa import ledger_terms
     state = load(path)
     run = next((r for r in state['runs'] if r['id']==run_id),None)
     if not run: raise ValueError('Không tìm thấy run')
@@ -548,36 +587,60 @@ def run_group(path, run_id, group_id, cancel=None):
     if group['status']=='completed': return envelope('translation','completed',group,job_id=run_id)
     if not run.get('compiled_system'):
         raise ValueError('Lượt cũ chưa lưu prompt; tạo lượt dịch mới để giữ đúng provenance')
-    profile = next(p for p in state['profiles'] if p['revision']==run['profile_revision'])['values']
-    if unsafe_cast_snapshot(run,profile):
-        raise ValueError('Lượt cũ chứa cast chưa giới hạn thời gian; tạo lượt dịch mới')
-    current = {s['id']:s for p in state['pages'] for s in p['segments']}
+    profile_record = effective_profile(state, run)
+    profile = profile_record['values']
+    current, positions = reading_order(state)
     if any(not same_source(t,current.get(t['id'])) for t in group['targets'] + group['context']):
         raise ValueError('Nguồn đã thay đổi; tạo run mới')
-    if state['profiles'][-1]['revision'] != run['profile_revision']:
-        raise ValueError('Profile đã thay đổi; tạo run mới')
     if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
+    refreshed = refresh_stream_profile(run, profile_record)
+    revision = run['profile_revision']
+    prompt_revision = run['compiled_system_revision']
     payload=payload_for_group(group)
     mode=profile.get('vision_mode','off')
     call_profile=profile
+    def fits(candidate):
+        return len(run['compiled_system'])+len(json.dumps(candidate,ensure_ascii=False)) <= int(profile.get('max_input_chars',24000))
+
+    if not fits(payload):
+        raise ValueError('Payload dịch vượt giới hạn ký tự; giảm độ dài profile hoặc kích thước nhóm')
     if mode!='off':
         from .vision import image_plan,public_plan,image_parts
         plan=image_plan(state,group,mode);payload['image_context']=public_plan(plan)
-        if len(run['compiled_system'])+len(json.dumps(payload,ensure_ascii=False))>int(profile.get('max_input_chars',24000)):
+        if not fits(payload):
             raise ValueError('Payload vision vượt giới hạn ký tự; giảm nhóm')
         call_profile={**profile,'_vision_images':image_parts(plan)}
-    readings=prior_readings(run,group)
+    # Older projects retain their compiled prompt while gaining the request
+    # instructions for the new optional output and image annotations.
+    legacy_guidance = {}
+    if mode != 'off' and VISION_LABELS not in run['compiled_system']:
+        legacy_guidance['image_labels'] = VISION_LABELS
+    if LEDGER_OUTPUT not in run['compiled_system']:
+        legacy_guidance['ledger_notes'] = LEDGER_OUTPUT
+    for key, guidance in legacy_guidance.items():
+        trial = {**payload, 'task': {**payload['task'], key: guidance}}
+        if fits(trial):
+            payload = trial
+    readings=prior_readings(state,run,group)
     if readings:
         trial_payload={**payload,'prior_readings':readings}
-        if len(run['compiled_system'])+len(json.dumps(trial_payload,ensure_ascii=False))<=int(profile.get('max_input_chars',24000)):
+        if fits(trial_payload):
             payload=trial_payload
+    selected_terms = []
+    for term in causal_ledger(state, run, group):
+        trial = {**payload, 'causal_ledger': {'terms': selected_terms + [term]}}
+        if fits(trial):
+            selected_terms.append(term)
+    if selected_terms:
+        payload['causal_ledger'] = {'terms': selected_terms}
     if run.get('translation_quality_version', 0) >= 2:
         from .dialogue import prior_translations
         # Add the most recent aligned pairs first, within the existing input budget.
         selected=[]
-        for item in reversed(prior_translations(run, group)):
+        past = {'groups': completed_before(run, group, positions)}
+        for item in reversed(prior_translations(past, group)):
             trial={**payload, 'prior_translations':[item]+selected}
-            if len(run['compiled_system'])+len(json.dumps(trial,ensure_ascii=False))<=int(profile.get('max_input_chars',24000)):
+            if fits(trial):
                 selected=[item]+selected
         if selected:payload['prior_translations']=selected
     if run.get('translation_quality_version', 0) >= 3:
@@ -587,18 +650,40 @@ def run_group(path, run_id, group_id, cancel=None):
             if any(item['id']==r['id'] for r in payload.get('prior_translations',[])):
                 continue
             trial={**payload,'dialogue_memory':[item]+selected}
-            if len(run['compiled_system'])+len(json.dumps(trial,ensure_ascii=False))<=int(profile.get('max_input_chars',24000)):
+            if fits(trial):
                 selected=[item]+selected
         if selected:payload['dialogue_memory']=selected
+    if refreshed:
+        save(path, state)
     meta = None
     raw = None
     try:
-        raw, meta = call_provider(call_profile, run['compiled_system'], payload)
-        rows = validate_response(raw,group['targets'])
+        started_draft=time.monotonic()
+        cached=None
+        if run.get('translation_quality_version',0)>=4:
+            from .bilingual import cached_draft,save_draft
+            draft_signature=digest({'profile':profile,'system':run['compiled_system'],'payload':payload})
+            cached=cached_draft(path,run,group,draft_signature)
+        if cached:
+            raw,meta=cached['raw_response'],cached['metadata']
+        else:
+            raw, meta = call_provider(call_profile, run['compiled_system'], payload)
+        draft_seconds=time.monotonic()-started_draft
+        notes = []
+        rows = validate_response(raw,group['targets'],notes=notes)
+        draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
+        meta['draft_seconds']=draft_seconds
+        if cached:meta['draft_reused']=True
+        elif run.get('translation_quality_version',0)>=4:
+            try:save_draft(path,run,group,draft_signature,raw,meta)
+            except OSError as checkpoint_error:meta['draft_checkpoint_error']=str(checkpoint_error)[:300]
         if run.get('translation_quality_version',0)>=3 and profile.get('dialogue_review',False):
             from .continuity import review,combined_usage
-            rows,review_meta=review(call_profile,run['compiled_system'],payload,rows,group['targets'],call_provider,cancel)
+            started_review=time.monotonic()
+            rows,review_meta=review(call_profile,run['compiled_system'],payload,rows,group['targets'],call_provider,cancel,integrated=run.get('translation_quality_version',0)>=4)
+            meta['review_seconds']=time.monotonic()-started_review
+            meta['review_scope']='meaning_naturalness_address' if run.get('translation_quality_version',0)>=4 else 'address'
             meta['dialogue_review']=review_meta
             required_usage=[meta.get('usage') or {}]
             if review_meta['status']!='skipped_input_limit':required_usage.append(review_meta.get('usage') or {})
@@ -655,16 +740,26 @@ def run_group(path, run_id, group_id, cancel=None):
         # Reload after network call so newer source or profile edits cannot be overwritten.
         latest=load(path)
         revisions={s['id']:s for p in latest['pages'] for s in p['segments']}
-        if latest['profiles'][-1]['revision'] != run['profile_revision'] or any(not same_source(t,revisions.get(t['id'])) for t in group['targets'] + group['context']):
+        if latest['profiles'][-1]['revision'] != revision or any(not same_source(t,revisions.get(t['id'])) for t in group['targets'] + group['context']):
             raise ValueError('Nguồn hoặc profile đã thay đổi trong khi dịch')
         run=next(r for r in latest['runs'] if r['id']==run_id)
         group=next(g for g in run['groups'] if g['id']==group_id)
         if group['status']=='completed': return envelope('translation','completed',group,job_id=run_id)
+        if run['profile_revision'] != revision or run['compiled_system_revision'] != prompt_revision:
+            raise ValueError('Nguồn hoặc profile đã thay đổi trong khi dịch')
         if run.get('translation_quality_version',0)>=3:
             from .continuity import memory_is_current
             if not memory_is_current(latest,run,payload.get('dialogue_memory',[])+payload.get('prior_translations',[])):
                 raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
-        group['results']=[{'id':r['id'],'semantic_translation':r['vi'],'flags':r['flags'],
+        if selected_terms:
+            current_terms = causal_ledger(latest, run, group)
+            if any(term not in current_terms for term in selected_terms):
+                raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
+        if payload.get('prior_readings'):
+            current_readings = prior_readings(latest, run, group)
+            if any(reading not in current_readings for reading in payload['prior_readings']):
+                raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
+        group['results']=[{'id':r['id'],'semantic_translation':r['vi'],'draft_translation':draft_text[r['id']],'flags':r['flags'],
                            **({'provider_translation':r['_provider_translation'],'text_adjustments':r['_text_adjustments']} if '_provider_translation' in r else {}),
                            **({'source_evidence':{**r['source_evidence'],'status':'proposed','origin':'vision_model','source_id':r['id']}} if mode!='off' and 'source_evidence' in r else {}),
                            **({'source_evidence_error':r['_source_evidence_error']} if r.get('_source_evidence_error') else {}),
@@ -674,25 +769,49 @@ def run_group(path, run_id, group_id, cancel=None):
                            'source_revision':t['source_revision'],
                            **({'source_status':t['source_status']} if 'source_status' in t else {}),
                            **({'segment_version':t['segment_version']} if 'segment_version' in t else {})} for t,r in zip(group['targets'],rows)]
+        final_terms = ledger_terms({'terms': [{'jp': note['jp'], 'vi': note['vi']} for note in notes]},
+                                   group['targets'], rows)
+        if final_terms:
+            group['causal_ledger'] = {'terms': final_terms}
         group['status']='completed';group['attempts'].append({'at':now(),'status':'completed',**meta,
                                   'model_requested':profile['model'],'provider':profile['base_url'],
-                                  'prompt_revision':run['compiled_system_revision'],'output_valid':True})
+                                  'profile_revision':revision,'prompt_revision':prompt_revision,'output_valid':True})
         usage=meta.get('usage') or {}
         if meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
             group['attempts'][-1]['estimated_cost']=(usage['prompt_tokens']*profile['input_price_per_million']+usage['completion_tokens']*profile['output_price_per_million'])/1000000
         save(path,latest)
+        if run.get('translation_quality_version',0)>=4:
+            try:
+                from .bilingual import archive
+                backup = {'bilingual_backup': archive(path, run, group, revisions, latest['pages'])}
+            except Exception as backup_error:
+                backup = {'bilingual_backup_error': str(backup_error)[:300]}
+            latest = load(path)
+            group = next(g for r in latest['runs'] if r['id'] == run_id for g in r['groups'] if g['id'] == group_id)
+            group.update(backup)
+            if 'bilingual_backup_error' in backup:
+                for result in group['results']:
+                    result.setdefault('qa_warnings',[]).append('bilingual_backup_failed')
+            save(path,latest)
         return envelope('translation','review_required',group,job_id=run_id)
     except Exception as exc:
         latest=load(path)
-        target=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
+        current_run = next(r for r in latest['runs'] if r['id'] == run_id)
+        target = next(g for g in current_run['groups'] if g['id'] == group_id)
         if target['status']!='completed':
             failure_meta = getattr(exc, 'metadata', None) or meta or {}
             if str(exc) == 'Invalid translation JSON' and isinstance(raw, str):
                 # Keep bounded evidence of a malformed provider response so a
                 # resumed run can be diagnosed without repeating paid requests.
                 failure_meta = {**failure_meta, 'response_excerpt': raw[:1000]}
-            target['status']='failed';target['attempts'].append({'at':now(),'status':'failed','error':str(exc)[:300],
-                'output_valid':False, **failure_meta});save(path,latest)
+            failure = {'at':now(),'status':'failed','error':str(exc)[:300],
+                       'output_valid':False, **failure_meta, 'profile_revision':revision, 'prompt_revision':prompt_revision}
+            if current_run['profile_revision'] == revision:
+                target['status'] = 'failed'
+                target['attempts'].append(failure)
+            else:
+                target.setdefault('prior_attempts', []).append(failure)
+            save(path, latest)
         raise
 
 

@@ -8,6 +8,26 @@ import math
 import re
 
 FUNCTION_WORDS = frozenset(('và', 'của', 'với', 'cho', 'từ', 'để', 'về', 'là', 'một', 'các', 'những', 'tự'))
+VI_COMPOUNDS = frozenset((
+    'cảm ơn', 'xin lỗi', 'tất nhiên', 'tuyệt vời', 'bình tĩnh', 'cẩn thận', 'nguy hiểm', 'quan trọng',
+    'thật sự', 'thực sự', 'chắc chắn', 'hiển nhiên', 'đương nhiên', 'bất ngờ', 'ngạc nhiên', 'hoảng hốt',
+    'lo lắng', 'vui vẻ', 'hạnh phúc', 'buồn bã', 'tức giận', 'thất vọng', 'hy vọng', 'tin tưởng',
+    'quyết định', 'chuẩn bị', 'giải thích', 'hiểu lầm', 'nhầm lẫn', 'thay đổi', 'tiếp tục', 'bắt đầu',
+    'kết thúc', 'hoàn thành', 'thành công', 'thất bại', 'cố gắng', 'nỗ lực', 'khó khăn', 'dễ dàng',
+    'đơn giản', 'phức tạp', 'đặc biệt', 'bình thường', 'kỳ lạ', 'lạ lùng', 'bí mật', 'sự thật',
+    'dối trá', 'vô nghĩa', 'vô ích', 'có ích', 'đáng sợ', 'kinh khủng', 'tồi tệ', 'tuyệt đối',
+    'hoàn toàn', 'vừa nãy', 'hồi nãy', 'bây giờ', 'lúc này', 'lúc đó', 'sau này', 'trước đây',
+    'hôm nay', 'hôm qua', 'ngày mai', 'mọi người', 'ai đó', 'gì đó', 'đâu đó', 'thế nào',
+    'tại sao', 'vì sao', 'như vậy', 'thế này', 'thế kia', 'không thể', 'có thể', 'phải không',
+    'đúng không', 'biết đâu', 'lẽ nào', 'chẳng lẽ', 'dù sao', 'thực ra', 'thật ra', 'vốn dĩ',
+    'gia đình', 'bạn bè', 'đồng đội', 'kẻ thù', 'thầy giáo', 'cô giáo', 'học sinh', 'bác sĩ',
+    'cảnh sát', 'đầu bếp', 'nhà hàng', 'bệnh viện', 'trường học', 'công ty', 'thế giới', 'tương lai',
+    'quá khứ', 'hiện tại', 'ký ức', 'giấc mơ', 'sức mạnh', 'khả năng', 'cơ hội', 'lý do',
+    'nguyên nhân', 'kết quả', 'mục tiêu', 'nhiệm vụ', 'kế hoạch', 'tình hình', 'tình trạng', 'cảm giác',
+    'tâm trạng', 'tính cách', 'thái độ', 'hành động', 'lời nói', 'câu chuyện', 'vấn đề', 'chuyện này',
+    'chuyện đó', 'việc này', 'việc đó', 'người này', 'người đó', 'nơi này', 'nơi đó', 'hương vị',
+    'món ăn', 'nguyên liệu', 'thực khách', 'khách hàng', 'chủ quán', 'quản lý', 'nhân viên', 'đồng nghiệp',
+))
 SMOOTHING = (.97, .94, .91, .88, .85, .82, .79, .76, .73, .70, .67, .64, .61, .58)
 _OPEN = re.compile('[“‘(]')
 _CLOSE = re.compile('[”’)]')
@@ -78,6 +98,9 @@ def wrap_scored(paragraphs, widths, measure):
                 if glues[par][end]:
                     cost += .25
                 if last in FUNCTION_WORDS:
+                    cost += .35
+                pair = re.sub('[“”‘’"()]', '', last) + ' ' + re.sub('[“”‘’"()]', '', words[par][end + 1].lower().rstrip('.,!?;:…'))
+                if pair in VI_COMPOUNDS:
                     cost += .35
                 if _OPEN_END.search(raw):
                     cost += 2

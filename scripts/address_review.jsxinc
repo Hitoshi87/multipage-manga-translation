@@ -1,0 +1,77 @@
+/* Post-translation review via the configured API; no image mutation. */
+var MTAAddressReview=(function(){
+    function open(config){
+        var rpc=config.rpc,file=File.openDialog('Chọn project_*.json của vol đã dịch','*.json');if(!file)return;
+        var project=file.fsName,data=rpc({operation:'translation_load',project:project});
+        if(!data.runs.length)throw Error('Project chưa có lượt dịch. Chọn project_*.json, không chọn draft_*.json.');
+        var run=data.runs[data.runs.length-1],profile=null;
+        for(var i=0;i<data.profiles.length;i++)if(data.profiles[i].revision===run.profile_revision)profile=data.profiles[i].values;
+        if(!profile)throw Error('Không tìm thấy profile của lượt dịch');
+        var d=new Window('dialog','API rà xưng hô — vol đã dịch');d.orientation='column';d.alignChildren='fill';
+        d.add('statictext',undefined,decodeURI(file.name));
+        var warning=d.add('statictext',undefined,'Rà bản dịch trong project. Nếu đã sửa thoại trực tiếp trong Photoshop, đồng bộ về project trước.\nXuất bản sửa riêng; PDF/PSD hiện tại chưa được thay đổi.',{multiline:true});warning.preferredSize=[740,40];
+        var tabs=d.add('tabbedpanel');tabs.preferredSize=[760,540];tabs.alignChildren='fill';
+        var setup=tabs.add('tab',undefined,'Cấu hình'),results=tabs.add('tab',undefined,'Đề xuất');setup.alignChildren=results.alignChildren='fill';tabs.selection=setup;
+        function field(label,value,multi){setup.add('statictext',undefined,label);var e=setup.add('edittext',undefined,value||'',multi?{multiline:true,scrolling:true}:{});e.preferredSize=multi?[720,55]:[720,23];return e;}
+        var host=field('API host',profile.base_url,false),model=field('Model',profile.model,false);
+        var names=['Theo project'],library=config.rulesLibrary||[];for(var sn=0;sn<library.length;sn++)names.push(library[sn].name);
+        var ruleChoice=setup.add('dropdownlist',undefined,names);ruleChoice.selection=0;
+        var policy=field('Quy tắc xưng hô đã xác nhận (người nói → người nghe)',profile.address_policy,true);
+        var glossary=field('Tên nhân vật đã chốt',profile.glossary,true);
+        var context=field('Bối cảnh đã xác nhận; không suy đoán quan hệ',profile.general_prompt,true);
+        ruleChoice.onChange=function(){var selected=ruleChoice.selection.index,source=selected?library[selected-1]:profile;policy.text=source.address_policy||'';glossary.text=source.glossary||'';context.text=source.general_prompt||'';};
+        var options=setup.add('group');options.add('statictext',undefined,'Câu/nhóm:');var size=options.add('edittext',undefined,'40');size.characters=4;
+        options.add('statictext',undefined,'Ảnh gửi API:');var vision=options.add('dropdownlist',undefined,['off','page']);vision.selection=0;
+        vision.helpTip='off tiết kiệm token; không xác định chắc người nói thì chỉ báo cần kiểm tra. page cần model hỗ trợ ảnh, tối đa 4 trang/nhóm.';
+        setup.add('statictext',undefined,'Tiếp tục dùng cấu hình đã lưu. Đổi cấu hình: bấm Tạo lượt rà để bắt đầu lượt mới.');
+        var actions=d.add('group'),prepare=actions.add('button',undefined,'1. Tạo lượt rà'),start=actions.add('button',undefined,'2. Chạy / tiếp tục API'),stop=actions.add('button',undefined,'Dừng');stop.enabled=false;
+        var progress=d.add('statictext',undefined,'Chưa gọi API. Tạo lượt rà để xem số nhóm trước.');progress.characters=100;
+        var list=results.add('listbox',undefined,[]);list.preferredSize=[720,190];
+        var detail=results.add('edittext',undefined,'',{multiline:true,scrolling:true,readonly:true});detail.preferredSize=[720,270];
+        var decisions=d.add('group'),accept=decisions.add('button',undefined,'Chọn câu sửa'),reject=decisions.add('button',undefined,'Bỏ qua'),exportButton=decisions.add('button',undefined,'3. Xuất bản sửa');
+        var bulk=decisions.add('button',undefined,'Chọn toàn bộ đề xuất');
+        var close=decisions.add('button',undefined,'Đóng',{name:'cancel'}),running=false,stopped=false,current=null,exported=null;
+        var applyPdf=d.add('button',undefined,'4. Áp dụng vào PDF/PSD bản sao');applyPdf.enabled=false;
+        function select(){if(!list.selection||!current)return;var c=current.changes[list.selection.index];detail.text=c.page_id+' / '+c.region_id+' ['+c.confidence+' / '+c.decision+']\nNHẬT: '+c.jp+'\nCŨ: '+c.before+'\nĐỀ XUẤT: '+(c.vi===null?'[Chưa đủ căn cứ sửa]':c.vi)+'\nLÝ DO: '+c.reason;accept.enabled=!running&&c.vi!==null;}
+        function refresh(value){var index=list.selection?list.selection.index:0;current=value;list.removeAll();if(!current.exists){progress.text='Chưa có lượt rà đã lưu.';return;}
+            progress.text='Đã rà '+current.completed+'/'+current.total+' nhóm; '+current.changes.length+' mục; token API: '+(current.usage.total_tokens===undefined?'provider chưa báo':current.usage.total_tokens)+(current.untranslated_segments?'; chưa dịch: '+current.untranslated_segments:'');
+            for(var n=0;n<current.changes.length;n++){var c=current.changes[n];list.add('item',c.page_id+' / '+c.region_id+' | '+c.confidence+' | '+c.decision+' | '+c.reason.substr(0,65));}
+            if(current.changes.length){list.selection=Math.min(index,current.changes.length-1);select();}else detail.text='Chưa có đề xuất sửa. Không có đề xuất không đồng nghĩa đã xác định được mọi người nói.';
+        }
+        function busy(value){running=value;prepare.enabled=start.enabled=exportButton.enabled=reject.enabled=close.enabled=bulk.enabled=!value;accept.enabled=!value;stop.enabled=value;applyPdf.enabled=!value&&exported!==null;host.enabled=model.enabled=policy.enabled=glossary.enabled=context.enabled=size.enabled=vision.enabled=ruleChoice.enabled=!value;}
+        list.onChange=select;
+        prepare.onClick=function(){try{var p={},k;for(k in profile)p[k]=profile[k];p.base_url=host.text;p.model=model.text;p.vision_mode=vision.selection.text;
+            refresh(rpc({operation:'translation_address_prepare',project:project,run_id:run.id,profile:p,rules:{address_policy:policy.text,glossary:glossary.text,general_prompt:context.text},group_size:Number(size.text)}));
+        }catch(e){alert(e.message);}};
+        start.onClick=function(){stopped=false;busy(true);try{
+            if(!current||!current.exists)throw Error('Tạo lượt rà trước.');
+            tabs.selection=results;
+            while(!stopped&&current.completed<current.total){progress.text='Đang gọi API, nhóm '+(current.completed+1)+'/'+current.total+'…';d.update();refresh(rpc({operation:'translation_address_step',project:project}));d.update();}
+        }catch(e){alert(e.message);}finally{busy(false);refresh(rpc({operation:'translation_address_status',project:project}));}};
+        stop.onClick=function(){stopped=true;progress.text='Sẽ dừng sau khi lưu kết quả nhóm đang gọi API.';};
+        d.onClose=function(){if(running){stopped=true;return false;}return true;};
+        function decide(value){if(!list.selection)return;refresh(rpc({operation:'translation_address_decide',project:project,segment_id:current.changes[list.selection.index].id,decision:value}));}
+        accept.onClick=function(){try{decide('accepted');}catch(e){alert(e.message);}};
+        reject.onClick=function(){try{decide('rejected');}catch(e){alert(e.message);}};
+        bulk.onClick=function(){try{if(!current||!current.exists)throw Error('Chưa có lượt rà.');var ids=[];
+            for(var bi=0;bi<current.changes.length;bi++)if(current.changes[bi].vi!==null&&current.changes[bi].decision==='pending')ids.push(current.changes[bi].id);
+            if(!ids.length)throw Error('Không còn đề xuất chờ chọn có câu thay thế.');
+            refresh(rpc({operation:'translation_address_decide_many',project:project,segment_ids:ids,decision:'accepted'}));
+        }catch(e){alert(e.message);}};
+        exportButton.onClick=function(){try{var out=rpc({operation:'translation_address_export',project:project});exported=out;applyPdf.enabled=true;tabs.selection=results;detail.text='Đã xuất '+out.changes+' câu sửa trên '+out.pages+' trang.\nProject mới: '+out.project+'\nMapping trang cần xuất lại: '+out.mapping+'\nBấm bước 4 để áp dụng vào bản sao PDF/PSD hiện có.';}catch(e){alert(e.message);}};
+        applyPdf.onClick=function(){if(!exported)return;var folder=Folder.selectDialog('Chọn thư mục PDF/PSD gốc có draft_*.json hoặc batch_*.json',file.parent);if(!folder)return;
+            stopped=false;busy(true);try{var prepared=rpc({operation:'translation_address_pdf_job',project:exported.project,source_folder:folder.fsName});
+                var job=MJSON.parse(MTA.read(new File(prepared.job)));tabs.selection=results;
+                var result=MTARepair.runAddress(job,function(text){progress.text=text;d.update();return !stopped;}),done=0,attention=0;
+                for(var pi=0;pi<result.log.pages.length;pi++)if(result.log.pages[pi].status==='complete')done++;else attention++;
+                detail.text='Đã xuất '+done+' trang; cần xem lại '+attention+' trang.\nKết quả: '+result.folder.fsName+'\nChi tiết: repair_log.json. Bản gốc giữ nguyên.';
+            }catch(e){alert(e.message);}finally{busy(false);}};
+        var resumed=rpc({operation:'translation_address_status',project:project});
+        if(resumed.exists){if(resumed.base_url)host.text=resumed.base_url;if(resumed.model)model.text=resumed.model;
+            policy.text=resumed.rules.address_policy;glossary.text=resumed.rules.glossary;context.text=resumed.rules.general_prompt;
+            size.text=String(resumed.group_size||40);vision.selection=resumed.vision_mode==='page'?1:0;}
+        refresh(resumed);d.center();if(config.setDialog)config.setDialog(d);
+        try{d.show();}finally{if(config.setDialog)config.setDialog(null);}
+    }
+    return {open:open};
+})();

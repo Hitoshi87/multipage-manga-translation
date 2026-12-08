@@ -36,7 +36,28 @@ def payload_for_group(group):
     return result
 
 
-def prior_readings(run, group):
+def reading_order(state):
+    sources = {s['id']: s for page in sorted(state['pages'], key=lambda p: p['ordinal']) for s in page['segments']}
+    return sources, {sid: position for position, sid in enumerate(sources)}
+
+
+def completed_before(run, group, positions):
+    """Exclude any batch that had access to targets or context at or beyond the cutoff."""
+    targets = group.get('targets', [])
+    if not targets or any(t['id'] not in positions for t in targets):
+        return []
+    cutoff = min(positions[t['id']] for t in targets)
+    past = []
+    for previous in run.get('groups', []):
+        if previous.get('status') != 'completed' or previous['id'] == group['id'] or not previous.get('targets'):
+            continue
+        inputs = previous['targets'] + previous.get('context', [])
+        if all(positions.get(t['id'], cutoff) < cutoff for t in inputs):
+            past.append(previous)
+    return sorted(past, key=lambda g: min(positions[t['id']] for t in g['targets']))
+
+
+def prior_readings(state, run, group):
     """Collect furigana readings from earlier groups in reading order that match kanji in this group."""
     if not run or not group:
         return []
@@ -47,21 +68,33 @@ def prior_readings(run, group):
     if not group_text.strip():
         return []
     seen = {}
-    for prev in run.get('groups', []):
-        if prev.get('id') == group.get('id'):
-            break
+    from .service import same_source
+    sources, positions = reading_order(state)
+    for prev in completed_before(run, group, positions):
+        snapshots = {t['id']: t for t in prev['targets']}
         for t in prev.get('targets', []):
-            for entry in (t.get('ruby') or []):
+            ruby = t.get('ruby') or []
+            visual = (t.get('visual_ocr') or {}).get('furigana') or []
+            if not ruby and not visual:
+                continue
+            if not same_source(t, sources.get(t['id'])):
+                continue
+            for entry in ruby:
                 base, reading = entry.get('base'), entry.get('reading')
                 if base and reading and base in group_text:
                     seen[(base, reading)] = {'base': base, 'reading': reading, 'status': entry.get('status', 'proposed'), 'source_id': t.get('id')}
-            for entry in ((t.get('visual_ocr') or {}).get('furigana') or []):
+            for entry in visual:
                 base, reading = entry.get('base'), entry.get('reading')
                 if base and reading and base in group_text and (base, reading) not in seen:
                     seen[(base, reading)] = {'base': base, 'reading': reading, 'status': 'proposed', 'source_id': t.get('id')}
         for r in (prev.get('results') or []):
-            ev = r.get('source_evidence') or {}
-            for entry in (ev.get('furigana') or []):
+            readings = (r.get('source_evidence') or {}).get('furigana') or []
+            if not readings or r['id'] not in snapshots:
+                continue
+            source = sources.get(r['id'])
+            if not same_source(snapshots[r['id']], source) or not same_source(r, source):
+                continue
+            for entry in readings:
                 base, reading = entry.get('base'), entry.get('reading')
                 if base and reading and base in group_text and (base, reading) not in seen:
                     seen[(base, reading)] = {'base': base, 'reading': reading, 'status': 'proposed', 'source_id': r.get('id')}

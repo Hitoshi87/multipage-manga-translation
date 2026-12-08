@@ -38,4 +38,10 @@ assert.strictEqual(ctx.reconcileSupervisedSource(job,'/app/work/supervised/job1/
 job={folder:'/in',output:'/out',project,sourceKey:oldKey,heavyPages:['_00.jpeg']};
 folders['/in']=[old[0],old[1],image('vol 23.jpeg',21,200)];
 assert.throws(()=>ctx.reconcileSupervisedSource(job,'/app/work/supervised/job1/job.json',inFolder,{fsName:'/out'}),/không còn khớp|không xác minh/,'changed image metadata stops safely');
+const subset={folder:'/in',output:'/out/subset',pageNames:['002.jpeg'],
+    sourceKey:ctx.MTA.sourceProjectKey('/in',[old[1]])};
+assert.strictEqual(ctx.reconcileSupervisedSource(subset,null,inFolder,{fsName:'/out/subset'}).sourceKey,subset.sourceKey,
+    'edits to images outside a supervised selection do not affect it');
+folders['/in']=[old[0],image('rename.jpeg'),current[2]];
+assert.throws(()=>ctx.reconcileSupervisedSource(subset,null,inFolder,{fsName:'/out/subset'}),/Không còn thấy trang đã chọn/);
 console.log('Resume safely recognizes an unindexed rename PASS');

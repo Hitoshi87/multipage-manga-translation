@@ -96,7 +96,85 @@ def _preload_cuda_libs():
     except Exception:pass
 
 
+_TOTAL_MEM_BYTES = None
+
+
+def windows_memory():
+    """Return total RAM, available RAM and current process working set in bytes."""
+    import ctypes
+    from ctypes import wintypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD)] + [
+            (name, ctypes.c_ulonglong) for name in
+            ('total', 'available', 'total_page', 'free_page', 'total_virtual', 'free_virtual', 'extended')]
+
+    class ProcessCounters(ctypes.Structure):
+        _fields_ = [('length', wintypes.DWORD), ('faults', wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in
+            ('peak', 'working_set', 'peak_paged', 'paged', 'peak_nonpaged', 'nonpaged', 'pagefile', 'peak_pagefile')]
+
+    status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+    counters = ProcessCounters(length=ctypes.sizeof(ProcessCounters))
+    try:
+        kernel = ctypes.windll.kernel32
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.GlobalMemoryStatusEx(ctypes.byref(status))
+        get_counters = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_counters.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessCounters), wintypes.DWORD]
+        get_counters(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.length)
+    except (OSError, AttributeError):
+        pass
+    return status.total, status.available, counters.working_set
+
+
+def total_physical_memory_bytes():
+    """Return total physical RAM in bytes, or None if unavailable."""
+    global _TOTAL_MEM_BYTES
+    if _TOTAL_MEM_BYTES is not None:
+        return _TOTAL_MEM_BYTES or None
+    total = 0
+    try:
+        system = platform.system()
+        if system == 'Windows':
+            total, _, _ = windows_memory()
+        elif hasattr(os, 'sysconf') and 'SC_PAGE_SIZE' in os.sysconf_names and 'SC_PHYS_PAGES' in os.sysconf_names:
+            total = int(os.sysconf('SC_PAGE_SIZE')) * int(os.sysconf('SC_PHYS_PAGES'))
+        elif system == 'Darwin':
+            import subprocess
+            total = int(subprocess.check_output(['/usr/sbin/sysctl', '-n', 'hw.memsize'], text=True, timeout=3).strip())
+    except Exception:
+        total = 0
+    _TOTAL_MEM_BYTES = max(0, total)
+    return _TOTAL_MEM_BYTES or None
+
+
+def is_low_memory_machine(threshold_gib=20):
+    total = total_physical_memory_bytes()
+    return bool(total is not None and total <= threshold_gib * (1024 ** 3))
+
+
+def default_volume_batch_size():
+    return 2 if is_low_memory_machine(16) else 4
+
+
+def configure_low_memory_session_options(options, max_threads=2):
+    if options is None:
+        return options
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    current_intra = getattr(options, 'intra_op_num_threads', 0) or 0
+    if current_intra <= 0 or current_intra > max_threads:
+        options.intra_op_num_threads = max_threads
+    options.inter_op_num_threads = 1
+    return options
+
+
 def create_session(ort, model_path, options, model):
+    if is_low_memory_machine(20):
+        if options is None:
+            options = ort.SessionOptions()
+        configure_low_memory_session_options(options, max_threads=2)
     selected=select_providers(platform.system(),platform.machine(),ort.get_available_providers(),model,os.environ.get('MANGA_ACCEL','auto').lower())
     if any((p[0] if isinstance(p,tuple) else p)=='CUDAExecutionProvider' for p in selected):
         _preload_cuda_libs()

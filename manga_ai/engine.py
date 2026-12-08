@@ -745,7 +745,11 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         cv2.putText(preview, region["id"], (x, max(18, y-5)), cv2.FONT_HERSHEY_SIMPLEX, .6*preview_scale, color, round(2*preview_scale))
     save_image(out / "original.png", original_rgb)
     save_image(out / "preview.png", preview)
-    # A small thumbnail keeps ScriptUI previews cheap even for tall pages.
+    # ScriptUI draws its live region overlays on the unmarked thumbnail.
+    thumb = Image.fromarray(original_rgb)
+    thumb.thumbnail((440, 520))
+    thumb.save(out / "original_small.png")
+    _numbered_review(np.asarray(thumb).copy(), regions, original_size).save(out / "review_small.png")
     thumb = Image.fromarray(preview)
     thumb.thumbnail((440, 520))
     thumb.save(out / "preview_small.png")
@@ -880,25 +884,54 @@ def render_clean(manifest_path, mapping, cancel=None, preview=False):
             "manifest": str(manifest_path)}
 
 
-def preview_review(data, folder, selected=None):
-    """Render current reviewed order without committing edits to the manifest."""
+def _numbered_review(image, regions, page_size, selected=None):
+    """Draw boxes at the same thumbnail scale used by ScriptUI hit-testing."""
+    height, width = image.shape[:2]
+    sx, sy = width / page_size[0], height / page_size[1]
+
+    def box(rect, color, thickness):
+        x, y, w, h = rect
+        cv2.rectangle(image, (round(x * sx), round(y * sy)),
+                      (round((x + w) * sx) - 1, round((y + h) * sy) - 1), color, thickness)
+
+    blue, orange = (18, 89, 212), (209, 72, 15)
+    order = sorted(enumerate(regions, 1), key=lambda pair: pair[1]["id"] == selected)
+    for number, region in order:
+        chosen = region["id"] == selected
+        color = orange if chosen else blue
+        if chosen:
+            box(region["safe"], blue, 1)
+        box(region["box"], color, 2 if chosen else 1)
+        label = str(number)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, .4, 1)
+        x = max(0, min(round(region["box"][0] * sx), width - tw - 6))
+        y = max(0, min(round(region["box"][1] * sy), height - th - 6))
+        cv2.rectangle(image, (x, y), (x + tw + 5, y + th + 5), color, cv2.FILLED)
+        cv2.putText(image, label, (x + 3, y + th + 2), cv2.FONT_HERSHEY_SIMPLEX,
+                    .4, (255, 255, 255), 1, cv2.LINE_AA)
+    return Image.fromarray(image)
+
+
+def preview_review(data, folder, selected=None, clean_preview=None):
+    """Render reviewed order into a native ScriptUI image."""
     import uuid
     validate_manifest(data)
     root = Path(folder)
-    image = read_image(root / "original.png")
-    if image.shape[:2] != (data["height"], data["width"]):
-        raise ValueError("Kích thước preview không khớp")
-    scale=max(1,max(data['width'],data['height'])/1440)
-    for index, region in enumerate(data["regions"], 1):
-        x, y, w, h = region["safe"]
-        color = (240,40,40) if region["id"] == selected else (0,120,230)
-        if region.get("outline"):
-            cv2.polylines(image,[np.array(region["outline"],np.int32)],True,color,round((4 if region["id"] == selected else 2)*scale))
-        else:
-            cv2.rectangle(image,(x,y),(x+w-1,y+h-1),color,round(2*scale))
-        cv2.putText(image, str(index)+":"+region["id"], (x,max(18,y-4)), cv2.FONT_HERSHEY_SIMPLEX,.5*scale,(230,60,0),round(scale))
-    thumb=Image.fromarray(image)
-    thumb.thumbnail((440,520))
-    path=root/("review_"+uuid.uuid4().hex[:8]+".png")
-    thumb.save(path)
-    return {"preview":str(path.resolve())}
+    original = root / "original.png"
+    with Image.open(original) as source:
+        if source.size != (data["width"], data["height"]):
+            raise ValueError("Kích thước preview không khớp")
+    preview = root / "original_small.png"
+    if clean_preview:
+        if clean_preview not in {"ui_engine_clean_small.png", "trial_clean_small.png"}:
+            raise ValueError("Ảnh clean thử không hợp lệ")
+        preview = root / clean_preview
+    elif not preview.is_file():
+        preview = original
+    with Image.open(preview) as source:
+        thumb = source.convert("RGB")
+        thumb.thumbnail((440, 520))
+    marked = _numbered_review(np.asarray(thumb).copy(), data["regions"], (data["width"], data["height"]), selected)
+    path = root / ("review_" + uuid.uuid4().hex[:8] + ".png")
+    marked.save(path)
+    return {"preview": str(path.resolve())}

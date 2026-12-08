@@ -17,6 +17,9 @@ class SupervisorTest(unittest.TestCase):
         memory = patch.object(supervisor, 'system_free_percent', return_value=100)
         memory.start()
         self.addCleanup(memory.stop)
+        total = patch('manga_ai.hardware.total_physical_memory_bytes', return_value=32 * 1024**3)
+        total.start()
+        self.addCleanup(total.stop)
 
     def make_job(self, directory):
         root = Path(directory)
@@ -227,13 +230,14 @@ class SupervisorTest(unittest.TestCase):
                 write_json(Path(wrapper).with_suffix('.json'),response)
                 return SimpleNamespace(returncode=0,stderr='',peak_rss_kib=100,
                                        min_system_free_percent=15 if len(sizes)==1 else 40)
-            with patch.object(supervisor,'select_process',return_value=(11,'/Photoshop.app')), \
+            with patch('manga_ai.hardware.total_physical_memory_bytes', return_value=16 * 1024**3), \
+                 patch.object(supervisor,'select_process',return_value=(11,'/Photoshop.app')), \
                  patch.object(supervisor,'physical_memory_limit_kib',return_value=1000), \
                  patch.object(supervisor,'launch_attempt',side_effect=attempt), \
                  patch.object(supervisor,'process_alive',return_value=False), \
                  patch.object(supervisor,'start_photoshop',return_value=12):
                 result=supervisor.run_job(job,sleep=lambda _:None)
-            self.assertEqual(sizes,[4,1])
+            self.assertEqual(sizes,[2,1])
             self.assertEqual(result['state'],'complete')
             self.assertEqual(result['min_system_free_percent'],15)
             self.assertEqual(result['last_min_system_free_percent'],40)

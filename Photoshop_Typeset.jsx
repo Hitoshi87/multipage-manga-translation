@@ -3,8 +3,11 @@
 #include "scripts/lettering_styles.jsxinc"
 #include "scripts/style_manager.jsxinc"
 #include "scripts/dialogue_policy.jsxinc"
+#include "scripts/address_review.jsxinc"
 #include "scripts/core.jsxinc"
 #include "scripts/repair.jsxinc"
+#include "scripts/redraw_tools.jsxinc"
+#include "scripts/batch_editor.jsxinc"
 /* Manga Typesetter — UI 1107-ui.6. File > Scripts > Browse. UTF-8. */
 (function () {
     var root = new File($.fileName).parent;
@@ -188,7 +191,17 @@
         var dialogueFile=new File(Folder.userData.fsName+'/MangaTypesetterLite/dialogue_profiles.json'),dialogueLibrary={schema:1,profiles:[]},dialogueLoadError='';
         try{if(dialogueFile.exists)dialogueLibrary=MTADialogue.library(MJSON.parse(MTA.read(dialogueFile)));}catch(dialogueError){dialogueLoadError=String(dialogueError.message||dialogueError);}
         var dialoguePolicyButton=easyStyleRow.add('button',undefined,'Văn phong / xưng hô');
-        function dialogueSeriesName(){var selected=selectedStyleProfile();return selected?selected.name:easyName.text;}
+        var reviewPolicyRow=easyTab.add('group');
+        var dialogueChoice=reviewPolicyRow.add('dropdownlist',undefined,[]);dialogueChoice.preferredSize.width=240;
+        function refillDialogueChoice(selected){dialogueChoice.removeAll();dialogueChoice.add('item','Quy tắc dịch: theo tên bộ');dialogueChoice.selection=0;
+            for(var dc=0;dc<dialogueLibrary.profiles.length;dc++){var entry=dialogueChoice.add('item',dialogueLibrary.profiles[dc].name);if(entry.text===selected)dialogueChoice.selection=dc+1;}}
+        refillDialogueChoice(null);
+        var addressReviewButton=reviewPolicyRow.add('button',undefined,'Rà xưng hô vol đã dịch (API)');
+        var bilingualButton=reviewPolicyRow.add('button',undefined,'Nhật–Việt đã lưu');
+        bilingualButton.onClick=function(){run(function(){var project=File.openDialog('Chọn project_*.json để mở bản đối chiếu Nhật–Việt','*.json');if(!project)return;
+            var result=rpc({operation:'translation_bilingual_overview',project:project.fsName});if(!(new File(result.path)).execute())throw Error('Không mở được trình duyệt. Bản đối chiếu: '+result.path);});};
+        addressReviewButton.onClick=function(){run(function(){MTAAddressReview.open({rpc:rpc,rulesLibrary:dialogueLibrary.profiles,setDialog:function(dialog){activeTaskDialog=dialog;}});});};
+        function dialogueSeriesName(){if(dialogueChoice.selection&&dialogueChoice.selection.index>0)return dialogueLibrary.profiles[dialogueChoice.selection.index-1].name;var selected=selectedStyleProfile();return selected?selected.name:easyName.text;}
         dialoguePolicyButton.onClick=function(){
             if(dialogueLoadError){alert('Không đọc được thư viện văn phong; chưa ghi đè file cũ. '+dialogueLoadError);return;}
             try{
@@ -198,6 +211,7 @@
                     for(var i=0;i<dialogueLibrary.profiles.length;i++){var p=dialogueLibrary.profiles[i];if(p.name.toLowerCase()===value.name.toLowerCase()){next.profiles.push(value);found=true;}else next.profiles.push(p);}
                     if(!found)next.profiles.push(value);next=MTADialogue.library(next);
                     MTA.mkdir(dialogueFile.parent.fsName);MTA.writeCheckpoint(dialogueFile,MJSON.stringify(next));dialogueLibrary=next;
+                    refillDialogueChoice(value.name);
                     status.text='Đã lưu văn phong và xưng hô: '+value.name+'. Dùng cho vol/project mới.';
                 });
             }catch(e){alert(String(e.message||e));}
@@ -212,10 +226,8 @@
         savePdf.helpTip = 'PDF nén JPEG, không giữ layer — dung lượng gần lưu tay. Cần chỉnh sửa lại thì dùng PSD.';
         var pdfLayers = formatRow.add('checkbox', undefined, 'PDF giữ layer (rất nặng)');
         pdfLayers.helpTip = 'Nhúng toàn bộ PSD vào PDF nên file có thể lớn gấp nhiều lần. Chỉ bật khi thật sự cần.';
-        var repairExisting=typesetTab.add('button',undefined,'Sửa hàng loạt PDF/PSD: khung thoại + cỡ chữ + giãn dòng');
-        repairExisting.helpTip='Chọn thư mục kết quả có draft_*.json. Dùng layer chữ và bản dịch sẵn có; lưu bản sửa trong SUA_THOAI. Có thể chạy lại để tiếp tục.';
-        var renameNames=typesetTab.add('button',undefined,'Đổi tên nhân vật hàng loạt (tối đa 3 tên)');
-        renameNames.helpTip='Đặt tối đa 3 cặp tên cũ → tên mới; đổi trong layer thoại PDF/PSD, không gọi API dịch lại.';
+        var repairExisting=typesetTab.add('button',undefined,'Sửa PDF/PSD hàng loạt: khung / font / giãn dòng / 5 tên / dấu câu');
+        repairExisting.helpTip='Gộp mọi thao tác trong một lần xuất. Có tùy chọn ghi đè trực tiếp file gốc.';
         var colorRow = typesetTab.add('group'); colorRow.add('statictext', undefined, 'Màu xuất PSD/PDF/JPG:');
         var colorChoices = ['Giữ nguyên như ảnh gốc (khuyên dùng)', 'RGB', 'CMYK (theo Color Settings, nặng hơn khoảng 33%)'];
         var colorMode = colorRow.add('dropdownlist', undefined, colorChoices); colorMode.selection = 0; colorMode.preferredSize.width = 340;
@@ -225,12 +237,23 @@
         var engineRow=engineTab.add('group');engineRow.add('statictext',undefined,'Engine clean:');
         var engineChoice=engineRow.add('dropdownlist',undefined,['Baseline']);engineChoice.selection=0;
         var engines=[{id:'baseline',version:'baseline-1',label:'Baseline',ready:true}],uiFeatures={};
+        var defaultVolumeBatchSize=4;
         var reviewAll = engineTab.add('checkbox', undefined, 'Duyệt từng trang trước khi áp dụng (clean hoặc typeset)'); reviewAll.value = false;
         var batchCleanOnly=engineTab.add('checkbox',undefined,'Chỉ clean cả chương — không cần bản dịch, không typeset');
         var skipMismatch=engineTab.add('checkbox',undefined,'Chương: bỏ trang lệch số câu, lưu dữ liệu để duyệt sau'); skipMismatch.value=true;
         var previewEngine=engineTab.add('button',undefined,'Xem thử clean theo engine đang chọn');
+        var engineGuide=engineTab.add('statictext',undefined,
+            'Baseline: xóa chữ trên nền phẳng. Art Draft: phục hồi nền phức tạp, cần duyệt bản nháp. 1107: dùng mask AI để kiểm tra chữ và nét vẽ.',
+            {multiline:true});engineGuide.preferredSize=[720,32];
         var engineNote=engineTab.add('statictext',undefined,'',{multiline:true});engineNote.preferredSize=[720,60];
         var advancedNote=advancedTab.add('statictext',undefined,'',{multiline:true});advancedNote.preferredSize=[720,55];
+        var redrawGuide=advancedTab.add('statictext',undefined,
+            'Redraw chữ bìa: tách chữ trắng hoặc màu nổi. Redraw tiêu đề: dùng vùng chọn để xóa tên chương, chừa dòng MENU.',
+            {multiline:true});redrawGuide.preferredSize=[720,32];
+        var coverRedraw=advancedTab.add('group').add('button',undefined,'Redraw chữ bìa…');
+        coverRedraw.helpTip='Trước khi mở script, dùng Rectangular Marquee khoanh sát chữ trắng hoặc chữ màu nổi trên trang đã chọn.';
+        var titleRedraw=advancedTab.add('group').add('button',undefined,'Redraw tiêu đề từ vùng chọn…');
+        titleRedraw.helpTip='Dùng Lasso hoặc Marquee khoanh tên chương, chừa số MENU. Có chế độ cho nền sáng, Content-Aware Fill và Remove Tool.';
         var actions = win.add('group');
         var scan = actions.add('button', undefined, 'Nhận diện và xem trước');
         var clean = actions.add('button', undefined, 'Clean');
@@ -243,64 +266,35 @@
         var bottom = win.add('group'); bottom.alignment = 'right';
         var cancelButton = bottom.add('button', undefined, 'Hủy tác vụ');
         var close = bottom.add('button', undefined, 'Đóng');
-        var controls = [dialoguePolicyButton, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, sizePolicy, standardSize, leadingAuto,
-                        minSize, maxSize, leading, translation, setOutput, png, jpg, savePsd, savePdf, pdfLayers, repairExisting, renameNames, colorMode, alreadyClean, engineChoice, reviewAll, batchCleanOnly, skipMismatch, scan, clean, typeset, chapter, pendingButton];
-        repairExisting.onClick=function(){var folder=Folder.selectDialog('Chọn thư mục PDF/PSD đã xuất, có checkpoint draft_*.json');if(!folder)return;
-            run(function(){var sizing=options(),result=MTARepair.runFolder(folder,tick,{sizing:{sizePolicy:sizing.sizePolicy,standardSize:sizing.standardSize}}),done=0,failed=0;
-                for(var i=0;i<result.log.pages.length;i++)if(result.log.pages[i].status==='complete')done++;else failed++;
-                alert((result.log.cancelled?'Đã dừng tại checkpoint. ':'')+'Đã sửa '+done+' file; cần xem lại '+failed+' file.\nKết quả: '+result.folder.fsName+'\nChi tiết: repair_log.json. Chạy lại cùng thư mục để tiếp tục.');});};
-        function chooseNameRules(){
-            var settings=new File(Folder.userData.fsName+'/MangaTypesetterLite/name_replacements.json'),
-                saved=[{from:'Ajisawa',to:'Shinjuku',dropAfter:'Takumi'}],stripSaved=true,allSaved=true;
-            try{if(settings.exists){var stored=MJSON.parse(MTA.read(settings));
-                saved=MTARepair.nameRules(stored.names||stored);if(stored.names)stripSaved=stored.stripHonorifics===true;
-                if(stored.names && stored.allNames!==undefined)allSaved=stored.allNames===true;
-            }}catch(_){}
-            var dialog=new Window('dialog','Đổi tên nhân vật — tối đa 3 tên');dialog.orientation='column';dialog.alignChildren='fill';
-            dialog.add('statictext',undefined,'Tên cũ → tên mới. Không phân biệt hoa/thường; chỉ thay trọn tên.');
-            var inputs=[],result=null;
-            for(var i=0;i<3;i++){
-                var line=dialog.add('group');line.add('statictext',undefined,String(i+1)+'.');
-                var from=line.add('edittext',undefined,saved[i]?saved[i].from:'');from.characters=18;
-                line.add('statictext',undefined,'→');
-                var to=line.add('edittext',undefined,saved[i]?saved[i].to:'');to.characters=18;
-                line.add('statictext',undefined,'Bỏ phần sau:');
-                var drop=line.add('edittext',undefined,saved[i]?(saved[i].dropAfter||''):'');drop.characters=12;
-                inputs.push({from:from,to:to,dropAfter:drop});
+        var controls = [dialoguePolicyButton, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, sizePolicy, standardSize, leadingAuto,
+                        minSize, maxSize, leading, translation, setOutput, png, jpg, savePsd, savePdf, pdfLayers, repairExisting, colorMode, alreadyClean, engineChoice, reviewAll, batchCleanOnly, skipMismatch, scan, clean, typeset, chapter, pendingButton];
+        repairExisting.onClick=function(){var selection=MTABatchEditor.choose({fontNames:fontNames,fontIds:fontIds});if(!selection)return;
+            var folder,files=null;
+            if(selection.pickFiles){
+                files=File.openDialog('Chọn một hoặc nhiều PDF/PSD trong cùng thư mục',undefined,true);
+                if(!files || !files.length)return;
+                folder=files[0].parent;
+            }else{
+                folder=Folder.selectDialog('Chọn thư mục PDF/PSD có checkpoint của tool');if(!folder)return;
             }
-            var strip=dialog.add('checkbox',undefined,'Bỏ kính ngữ có gạch nối: -san, -kun, -chan, -sama, -senpai, -sensei, -dono');strip.value=stripSaved;
-            var allNames=dialog.add('checkbox',undefined,'Áp dụng bỏ kính ngữ cho MỌI tên, kể cả tên không nằm trong 3 cặp');allNames.value=allSaved;
-            dialog.add('statictext',undefined,'Ví dụ: Bỏ phần sau = Takumi → Shinjuku Takumi-san thành Shinjuku.');
-            dialog.add('statictext',undefined,'Muốn chỉ rút tên đã đúng: nhập Shinjuku → Shinjuku, Bỏ phần sau = Takumi.');
-            dialog.add('statictext',undefined,'Giữ kiểu HOA/thường; bản kết quả nằm trong thư mục DOI_TEN.');
-            var buttons=dialog.add('group');buttons.alignment='right';
-            buttons.add('button',undefined,'Hủy',{name:'cancel'});
-            var start=buttons.add('button',undefined,'Chọn thư mục và đổi tên',{name:'ok'});
-            start.onClick=function(){try{
-                var rows=[];for(var n=0;n<inputs.length;n++)rows.push({from:inputs[n].from.text,to:inputs[n].to.text,dropAfter:inputs[n].dropAfter.text});
-                var rules=MTARepair.nameRules(rows);if(!rules.length && !(strip.value && allNames.value))throw Error('Hãy nhập một cặp tên hoặc bật bỏ kính ngữ cho mọi tên.');
-                result={names:rules,stripHonorifics:strip.value===true,allNames:allNames.value===true};
-                MTA.mkdir(settings.parent.fsName);MTA.write(settings,MJSON.stringify(result));dialog.close(1);
-            }catch(e){alert(String(e.message||e));}};
-            return dialog.show()===1?result:null;
-        }
-        renameNames.onClick=function(){var selection=chooseNameRules();if(!selection)return;
-            var rules=selection.names||selection;
-            var folder=Folder.selectDialog('Chọn thư mục PDF/PSD: PDF 2 hoặc thư mục SUA_THOAI đã sửa');if(!folder)return;
-            run(function(){var result=MTARepair.runFolder(folder,tick,{names:rules,stripHonorifics:selection.stripHonorifics===true,allNames:selection.allNames===true}),done=0,failed=0,count=0,honorifics=0,trimmed=0;
-                for(var i=0;i<result.log.pages.length;i++){var page=result.log.pages[i];if(page.status==='complete')done++;else failed++;count+=page.replacements||0;honorifics+=page.honorifics||0;trimmed+=page.trimmed||0;}
-                alert((result.log.cancelled?'Đã dừng tại checkpoint. ':'')+'Đã xử lý '+done+' file; đổi '+count+' lượt tên; bỏ '+honorifics+' kính ngữ; rút '+trimmed+' phần tên; cần xem lại '+failed+' file.\nKết quả: '+result.folder.fsName+'\nChi tiết: rename_log.json. Chạy lại cùng thiết lập để tiếp tục.');});};
-        var activeTaskDialog=null, volumeProgress='';
+            run(function(){var result=MTARepair.runFolder(folder,tick,selection,{files:files,pageRanges:selection.pageRanges}),saved=0,failed=0,names=0,dots=0,recovered=0;
+                for(var i=0;i<result.pages.length;i++){var p=result.pages[i];if(p.output&&MTA.validOutput(p.output))saved++;if(p.status!=='complete')failed++;names+=p.replacements||0;dots+=p.dots||0;recovered+=(p.recovered||[]).length;}
+                alert((result.log.cancelled?'Đã dừng. ':'')+'Đã lưu '+saved+'/'+result.total+' file đã chọn; tự sửa '+recovered+' vùng lỗi; đổi '+names+' lượt tên; chuẩn hóa '+dots+' chuỗi dấu chấm.\nCòn '+failed+' file cần xem log; vùng chưa sửa được vẫn giữ nguyên.\nKết quả: '+result.folder.fsName+'\nLog: batch_edit_log.json');});};
+        var activeTaskDialog=null, volumeProgress='', lastUiUpdateAt=0;
         function tick(message, fraction) {
             if(supervisedJob && (new File(supervisedJob.cancel)).exists)cancelled=true;
             if(message)supervisedLastMessage=(volumeProgress?volumeProgress+' — ':'')+message;
-            if(supervisedJob && supervisedJob.progress && (new Date()).getTime()-supervisedProgressAt>5000){
-                try{MTA.write(new File(supervisedJob.progress),MJSON.stringify({message:supervisedLastMessage,at:(new Date()).getTime()}));supervisedProgressAt=(new Date()).getTime();}catch(_){}
+            var now=(new Date()).getTime();
+            if(supervisedJob && supervisedJob.progress && now-supervisedProgressAt>5000){
+                try{MTA.write(new File(supervisedJob.progress),MJSON.stringify({message:supervisedLastMessage,at:now}));supervisedProgressAt=now;}catch(_){}
             }
             if (message) status.text = (volumeProgress ? volumeProgress+' — ' : '')+message;
             if (fraction !== undefined) progress.value = fraction;
-            if(!supervisedPath)win.update();
-            if(activeTaskDialog)activeTaskDialog.update();
+            if (fraction !== undefined || now - lastUiUpdateAt >= 250) {
+                lastUiUpdateAt = now;
+                if(!supervisedPath)try{win.update();}catch(_){}
+                if(activeTaskDialog)try{activeTaskDialog.update();}catch(_){}
+            }
             return !cancelled;
         }
         function run(fn) {
@@ -335,6 +329,7 @@
             if(busy)return;
             var p=MTA.inputPolicy(currentEngineId(),{alreadyClean:alreadyClean.value,cleanOnly:batchCleanOnly.value,modelBatch:modelBatch.value,reviewAll:reviewAll.value,aiDetector:aiDetector.value});
             var e=engineChoice.selection?engines[engineChoice.selection.index]:null;
+            coverRedraw.enabled=titleRedraw.enabled=docs.length>0;
             previewEngine.enabled=p.preview && !!(e && e.ready) && docs.length>0;
             clean.enabled=p.clean && docs.length>0;typeset.enabled=p.typeset && !modelBatch.value && docs.length>0;
             scan.enabled=docs.length>0;alreadyClean.enabled=!batchCleanOnly.value && !modelBatch.value;
@@ -351,6 +346,7 @@
             minSize.enabled=maxSize.enabled=autoSize.enabled=p.typeset && flexible;standardSize.enabled=p.typeset && !flexible;
             pendingButton.enabled=pendingPages.length>0;
             if(typeof easyReport!=='undefined' && easyReport)easyReport.enabled=!!lastReportHtml;
+            if(typeof easyPickPages!=='undefined' && easyPickPages)easyPickPages.enabled=!!easyFolder;
             engineNote.text=alreadyClean.value?'Chỉ typeset ảnh đã clean; không gọi engine clean.':(modelBatch.value?'Đang dùng công cụ mask toàn trang riêng, không dùng clean từng region.':'Preview và clean dùng engine '+currentEngineId()+'. '+(currentEngineId()==='baseline'?'Baseline giữ các safety gate hiện tại.':(currentEngineId()==='art_draft'?'AI tái tạo nền, kết quả cần kiểm tra; ảnh gốc được giữ.':'Engine kiểm tra mask/artwork; checkbox thử model bên tab 4 không thay đổi engine.')));
             advancedNote.text=currentEngineId()!=='baseline'?'Đã khóa công cụ legacy khi dùng '+currentEngineId()+'. Dùng preview ở tab Engine clean.':(modelExperimentReady()?'Công cụ riêng sẵn sàng. Kết quả cần kiểm tra; backend vẫn xác minh weights khi chạy.':'Thiếu model hoặc dependency cho tổ hợp đang chọn. Không tự tải thêm weights.');
         }
@@ -371,7 +367,7 @@
         function loadEngines() {
             try {
                 var data=rpc({operation:'list_engines'});if(!data.engines || !data.engines.length)throw Error('Danh sách engine rỗng');
-                engines=data.engines;uiFeatures=data.ui_features || {};if(!featureReady('scan_ai'))aiDetector.value=false;
+                engines=data.engines;uiFeatures=data.ui_features || {};defaultVolumeBatchSize=data.default_batch_size===2?2:4;if(!featureReady('scan_ai'))aiDetector.value=false;
                 // MAGI is optional, but when installed its panel reading order
                 // is more reliable on multi-column manga than spatial sorting.
                 magiOrder.value=featureReady('magi');engineChoice.removeAll();var defaultIndex=0;
@@ -461,8 +457,17 @@
             reviewActions.add('button', undefined, 'Hủy', {name: 'cancel'});
             var ok = reviewActions.add('button', undefined, 'Áp dụng', {name: 'ok'});
             var body = dlg.add('group'); body.alignChildren = 'top';
-            var previewFile = new File(s.folder.fsName + '/preview_small.png');
-            if (previewFile.exists) { var picture = body.add('image', undefined, previewFile); picture.maximumSize = [440, 520]; }
+            var picture=null, basePreview=null, reviewPreviewFile=null;
+            var previewNames=['review_small.png','preview_small.png','original_small.png'];
+            for(j=0;j<previewNames.length && !basePreview;j++){
+                var previewFile=new File(s.folder.fsName+'/'+previewNames[j]);
+                try{if(previewFile.exists)basePreview=ScriptUI.newImage(previewFile);}catch(_){}
+            }
+            if(basePreview){
+                picture=body.add('image',undefined,basePreview);
+                picture.preferredSize=[basePreview.size[0],basePreview.size[1]];
+                picture.maximumSize=[440,520];
+            }
             var editor = body.add('group'); editor.orientation = 'column'; editor.alignChildren = 'fill'; editor.spacing = 2;
             var list = editor.add('listbox', undefined, [], {multiselect: false}); list.preferredSize = [390, 65];
             var note = editor.add('statictext', undefined, '', {multiline: true}); note.preferredSize = [390, 60];
@@ -470,7 +475,7 @@
             var aiRow=editor.add('group'); var aiChoices=aiRow.add('dropdownlist',undefined,[]); aiChoices.preferredSize.width=240;
             var applyAi=aiRow.add('button',undefined,'Dùng câu gợi ý');applyAi.enabled=false;
             var aiResults=null;
-            var trialClean = editor.add('button', undefined, 'Xem thử clean vùng đang chọn'); trialClean.enabled = !alreadyClean.value && !s.offline && !s.experimentalClean;
+            var trialClean = editor.add('button', undefined, 'Xem thử clean vùng đang chọn'); trialClean.enabled = !!picture && !alreadyClean.value && !s.offline && !s.experimentalClean;
             var reviewTools=editor.add('panel',undefined,'Nâng cao — thử guard riêng, không phải preview engine');reviewTools.alignChildren='fill';
             var guardPreview = reviewTools.add('button', undefined, 'Thử mask bảo vệ riêng (Baseline)'); guardPreview.enabled = false;
             var undoGuardPreview = reviewTools.add('button', undefined, 'Gỡ layer thử vừa thêm'); undoGuardPreview.enabled = false;
@@ -483,8 +488,8 @@
             var applyRect = geometry.add('button', undefined, 'Sửa khung đặt chữ');
             var addRegion = geometry.add('button', undefined, 'Thêm vùng thủ công');
             var regionUp = geometry.add('button', undefined, 'Vùng ↑'), regionDown = geometry.add('button', undefined, 'Vùng ↓');
-            var refreshPreview = editor.add('button', undefined, 'Cập nhật hình xem trước / thứ tự');
-            refreshPreview.enabled = !s.offline;
+            var refreshPreview = editor.add('button', undefined, 'Xem lại ảnh gốc');
+            refreshPreview.enabled = false;
             var cleanBox = editor.add('checkbox', undefined, 'Clean vùng này (bật để thử cả vùng thiếu tin cậy)');
             var roleRow = editor.add('group'); roleRow.add('statictext', undefined, 'Kiểu chữ vùng:');
             var roleChoice = roleRow.add('dropdownlist', undefined, ['Tự chọn', 'Thoại thường', 'Ô vuông / lời dẫn', 'Chữ hét']);
@@ -571,27 +576,45 @@
                 }}
                 coverage();
             }
-            function updatePicture() {
-                if(s.offline || !picture) return;
-                var previewData=MJSON.parse(MJSON.stringify(s.data));previewData.regions=regions;
-                var result=rpc({operation:'preview',data:previewData,folder:s.folder.fsName,selected:selected>=0?regions[selected].id:null});
-                picture.image=ScriptUI.newImage(new File(result.preview)); dlg.layout.layout(true);
+            function updatePicture(cleanPath) {
+                if(!picture || s.offline)return;
+                var prior=reviewPreviewFile;
+                try {
+                    var selector=selected>=0?regions[selected].id:null;
+                    var previewData={schema:s.data.schema,width:s.data.width,height:s.data.height,
+                                     analysis_size:s.data.analysis_size || [s.data.width,s.data.height],regions:regions};
+                    var result=rpc({operation:'preview',data:previewData,folder:s.folder.fsName,selected:selector,
+                                    clean_preview:cleanPath?String((new File(cleanPath)).name):null});
+                    reviewPreviewFile=new File(result.preview);
+                    picture.image=ScriptUI.newImage(reviewPreviewFile);
+                    refreshPreview.enabled=!!cleanPath;
+                    if(dlg.visible)dlg.update();
+                } catch(e) {
+                    if(cleanPath)picture.image=ScriptUI.newImage(new File(cleanPath));
+                    else picture.image=basePreview;
+                    if(dlg.visible)dlg.update();
+                } finally {
+                    if(prior){try{prior.remove();}catch(_){}}
+                }
             }
-            function selectAt(x,y) {
-                var imageSize=picture.image.size;
-                var hit=MTA.hitRegion(regions,s.data.width,s.data.height,imageSize[0],imageSize[1],picture.size[0],picture.size[1],x,y);
-                if(hit>=0){commit();list.selection=hit;load();updatePicture();}
-                return hit;
-            }
-            if(picture) picture.addEventListener('mousedown',function(event){try{selectAt(event.clientX,event.clientY);}catch(e){alert(e.message);}});
-            list.onChange = function () { commit(); load(); try{updatePicture();}catch(e){alert(e.message);} };
+            if(picture)picture.addEventListener('click',function(event){
+                var image=picture.image.size, width=picture.size[0], height=picture.size[1];
+                var hit=MTA.hitRegion(regions,s.data.width,s.data.height,image[0],image[1],
+                                      width,height,event.clientX,event.clientY);
+                if(hit<0 || hit===selected)return;
+                commit();
+                list.selection=hit;
+                load();
+                updatePicture();
+            });
+            list.onChange = function () { commit(); load(); updatePicture(); };
             trialClean.onClick=function(){
                 try{
                     if(selected<0)return; commit(); var region=regions[selected];
                     if(reviewEngine.id==='baseline' && !region.auto_clean && !mapping[selected].force){note.text='Để thử clean '+region.id+', bật ô Clean vùng này bên dưới rồi bấm lại. Có thể cần sửa tay.';return;}
                     var chosen=reviewEngine;
                     var result=rpc({operation:'run_engine',engine_id:chosen.id,engine_version:chosen.version,manifest:s.manifestPath,mapping:[{id:region.id,translation:'Xem thử',clean:true,force:mapping[selected].force === true}],preview:true});
-                    picture.image=ScriptUI.newImage(new File(result.images?result.images.clean:result.preview));dlg.layout.layout(true);
+                    updatePicture(result.images?result.images.clean:result.preview);
                     if(result.experimental){note.text='XEM THỬ '+region.id+' — cần duyệt: '+((result.blocked||{})[region.id]||'kiểm tra mask');return;}
                     if(result.blocked && result.blocked[region.id]){note.text='KHÔNG CLEAN '+region.id+': '+result.blocked[region.id];return;}
                     note.text='ĐÃ XEM THỬ CLEAN: '+result.applied.join(', ')+'\nChỉ ảnh xem trước; chưa thêm layer vào Photoshop. Nhấn Clean ở cửa sổ chính để tạo bản sao.';
@@ -625,11 +648,11 @@
                 selected = -1; // ignore selection-change events while rebuilding
                 list.removeAll();
                 for (var n = 0; n < regions.length; n++) list.add('item', (n+1) + '. ' + regions[n].id + ' | ' + MTA.cleanRegionStatus(regions[n],reviewEngine.id) + ' | ' + regions[n].source.substr(0,24));
-                selected = -1; if (regions.length) list.selection = index; load();
+                selected = -1; if (regions.length) list.selection = index; load(); updatePicture();
             }
             applyRect.onClick = function () {
                 try { commit(); var rect = []; for (var c = 0; c < 4; c++) rect.push(Number(fields[c].text));
-                    MTA.editSafe(regions[selected], rect); load();
+                    MTA.editSafe(regions[selected], rect); load(); updatePicture();
                 } catch (e) { alert(e.message); }
             };
             addRegion.onClick = function () {
@@ -644,16 +667,14 @@
                 var r = regions[selected], m = mapping[selected]; regions[selected]=regions[target]; mapping[selected]=mapping[target]; regions[target]=r; mapping[target]=m; rebuild(target);
             }
             regionUp.onClick=function(){moveRegion(-1);}; regionDown.onClick=function(){moveRegion(1);};
-            refreshPreview.onClick=function(){
-                try { commit(); var previewData=MJSON.parse(MJSON.stringify(s.data));previewData.regions=regions;
-                    var result=rpc({operation:'preview',data:previewData,folder:s.folder.fsName});
-                    picture.image=ScriptUI.newImage(new File(result.preview)); dlg.layout.layout(true);
-                } catch(e){alert(e.message);}
-            };
+            refreshPreview.onClick=function(){updatePicture();};
 
             rebuild(0);
             ok.onClick = function () { commit(); if(!onlyClean && coverage().length && !omitPending.value){alert('Vẫn còn câu chưa ghép. Chọn câu trong danh sách và bấm Ghép vào vùng, hoặc thêm vùng thủ công.');return;} if (!accept.value) { alert('Hãy kiểm tra và đánh dấu xác nhận mapping.'); return; } dlg.close(1); };
-            if (dlg.show() !== 1) { cancelled = true; throw Error('Đã hủy kiểm tra mapping'); }
+            var accepted;
+            try {accepted=dlg.show()===1;}
+            finally {if(reviewPreviewFile){try{reviewPreviewFile.remove();}catch(_){}}}
+            if(!accepted){cancelled=true;throw Error('Đã hủy kiểm tra mapping');}
             s.mapping = mapping; s.translationText = translation.text;
             s.reviewLines=lines.slice(0);s.allowOmitted=omitPending.value;
             // Offline mapping edits are persisted without requiring Python.
@@ -872,10 +893,9 @@
             try{
                 if(!lang.selection || !/^jpn/.test(lang.selection.text))throw Error('Hãy chọn OCR Nhật trước khi chạy volume.');
                 if(!savePsd.value && !savePdf.value)throw Error('Hãy bật lưu PSD hoặc PDF ở phần xuất.');
-                var chosen=cfg.engine||selectedEngine();rpc({operation:'translation_profile',project:project,profile:cfg.profile});
-                var sources=srcFolder?srcFolder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}):docs.slice(0);
+                var chosen=cfg.engine||selectedEngine();if(!cfg.streamLimit)rpc({operation:'translation_profile',project:project,profile:cfg.profile});
+                var sources=srcFolder?MTA.volumeSourceFiles(srcFolder,cfg.pageNames):docs.slice(0);
                 if(!sources.length)throw Error('Không có trang để xử lý.');
-                if(srcFolder)sources.sort(function(a,b){var aa=decodeURI(a.name).match(/\d+|\D+/g),bb=decodeURI(b.name).match(/\d+|\D+/g);for(var z=0;z<Math.min(aa.length,bb.length);z++){var av=/^\d+$/.test(aa[z])?Number(aa[z]):aa[z].toLowerCase(),bv=/^\d+$/.test(bb[z])?Number(bb[z]):bb[z].toLowerCase();if(av<bv)return -1;if(av>bv)return 1;}return aa.length-bb.length;});
                 var names={};for(var ck=0;ck<sources.length;ck++){var nm=decodeURI(sources[ck].name);if(names[nm])throw Error('Tên trang bị trùng: '+nm);names[nm]=true;}
                 var order=[];if(cfg.indices){for(var oi=0;oi<cfg.indices.length;oi++)if(cfg.indices[oi]>=0&&cfg.indices[oi]<sources.length)order.push(cfg.indices[oi]);}else{for(var oj=0;oj<sources.length;oj++)order.push(oj);}
                 var chunkPageIds=[];for(var cp=0;cp<order.length;cp++)chunkPageIds.push(decodeURI(sources[order[cp]].name));
@@ -1049,23 +1069,32 @@
             return end;
         }
         function runStreamingVolume(cfg){
-            var files=cfg.folder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);});
-            files.sort(function(a,b){var aa=decodeURI(a.name).match(/\d+|\D+/g),bb=decodeURI(b.name).match(/\d+|\D+/g);for(var z=0;z<Math.min(aa.length,bb.length);z++){var av=/^\d+$/.test(aa[z])?Number(aa[z]):aa[z].toLowerCase(),bv=/^\d+$/.test(bb[z])?Number(bb[z]):bb[z].toLowerCase();if(av<bv)return -1;if(av>bv)return 1;}return aa.length-bb.length;});
+            var files=MTA.volumeSourceFiles(cfg.folder,cfg.pageNames);
             if(!files.length)throw Error('Không có trang để xử lý.');
-            rpc({operation:'translation_profile',project:cfg.project,profile:cfg.profile});
-            var state=rpc({operation:'translation_load',project:cfg.project}),previous=state.runs.length?state.runs[state.runs.length-1]:null;
-            if(previous && previous.streaming && state.profiles[state.profiles.length-1].revision!==previous.profile_revision)throw Error('Cấu hình dịch đã thay đổi; hãy chọn thư mục lưu mới để bắt đầu lượt mới.');
+            var state,previous;
+            if(cfg.resumeSavedProfile){
+                state=rpc({operation:'translation_load',project:cfg.project});
+                previous=state.runs.length?state.runs[state.runs.length-1]:null;
+            }
+            if(!previous || !previous.streaming){
+                rpc({operation:'translation_profile',project:cfg.project,profile:cfg.profile});
+                state=rpc({operation:'translation_load',project:cfg.project});
+                previous=state.runs.length?state.runs[state.runs.length-1]:null;
+            }
+            if(previous && previous.streaming && state.profiles[state.profiles.length-1].revision!==previous.profile_revision)
+                rpc({operation:'translation_stream_profile',project:cfg.project});
             var shared=[],sharedFailures=[],last=null,old=latestDraftLog(cfg.output,cfg.project,previous && previous.streaming?previous.id:null);
             if(old && previous && previous.streaming){
                 try{var saved=MJSON.parse(MTA.read(old));if(saved.run_id===previous.id){shared=saved.pages||[];sharedFailures=saved.translation_failures||[];}}catch(_){}
             }
-            var count=0,size=(cfg.batchSize===1 || cfg.batchSize===2 || cfg.batchSize===4)?cfg.batchSize:4,batches=0;
+            var size=(cfg.batchSize===1 || cfg.batchSize===2 || cfg.batchSize===4)?cfg.batchSize:
+                (typeof defaultVolumeBatchSize!=='undefined' && defaultVolumeBatchSize===2?2:4);
+            var count=0,batches=0;
             for(var start=cfg.startIndex||0;start<files.length;){
-                if(cfg.sourceKey && MTA.sourceProjectKey(cfg.folder.fsName,cfg.folder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}))!==cfg.sourceKey){
+                if(cfg.sourceKey && MTA.sourceProjectKey(cfg.folder.fsName,MTA.volumeSourceFiles(cfg.folder,cfg.pageNames))!==cfg.sourceKey){
                     if(!cfg.reconcileSource)throw Error('Ảnh đầu vào đã thay đổi trong khi chạy; dừng để tránh ghép nhầm. Các PDF đã xuất vẫn được giữ.');
                     var updated=cfg.reconcileSource();cfg.sourceKey=updated.sourceKey;cfg.heavyPages=updated.heavyPages;
-                    files=cfg.folder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);});
-                    files.sort(function(a,b){var aa=decodeURI(a.name).match(/\d+|\D+/g),bb=decodeURI(b.name).match(/\d+|\D+/g);for(var z=0;z<Math.min(aa.length,bb.length);z++){var av=/^\d+$/.test(aa[z])?Number(aa[z]):aa[z].toLowerCase(),bv=/^\d+$/.test(bb[z])?Number(bb[z]):bb[z].toLowerCase();if(av<bv)return -1;if(av>bv)return 1;}return aa.length-bb.length;});
+                    files=MTA.volumeSourceFiles(cfg.folder,cfg.pageNames);
                 }
                 var end=memoryBatchEnd(files,start,size,cfg.heavyPages),indices=[];
                 for(var i=start;i<end;i++){
@@ -1257,7 +1286,7 @@
             bLeft.onClick=function(){move(-1,0);};bRight.onClick=function(){move(1,0);};bUp.onClick=function(){move(0,-1);};bDown.onClick=function(){move(0,1);};
             bBig.onClick=function(){scale(106);};bSmall.onClick=function(){scale(94);};
             openBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var at=reviewFocus(it);msg.text=at.text?'Đã mở trang và chọn layer chữ '+it.region+'.':'Đã mở trang (không thấy layer chữ riêng của vùng này).';});};
-            applyBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var t=textBox.text.replace(/^\s+|\s+$/g,'');if(!t)throw Error('Câu trống.');reviewRelayout(it,t,queue.run_id,project,styleChoice(),chosenProposal&&chosenProposal.text===t?chosenProposal.lines:0);it.vi=t;resetProposals();msg.text='Đã áp dụng lời sửa, style và lưu file Photoshop.';});};
+            applyBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var t=textBox.text.replace(/^\s+|\s+$/g,'');if(!t)throw Error('Câu trống.');reviewRelayout(it,t,it.source_run_id||queue.run_id,it.source_project||project,styleChoice(),chosenProposal&&chosenProposal.text===t?chosenProposal.lines:0);it.vi=t;resetProposals();msg.text='Đã áp dụng lời sửa, style và lưu file Photoshop.';});};
             function markDone(items){
                 var keys=[],i;for(i=0;i<items.length;i++){items[i].done=true;keys.push(items[i].key);}
                 rpc({operation:'review_mark',state:stateFile.fsName,keys:keys,status:'done'});
@@ -1332,7 +1361,7 @@
             var localization=field('Quy tắc Việt hóa',prior.localization_policy,true);
             var glossary=field('Glossary / nhân vật',prior.glossary,true);
             var addressPolicy=field('Quy tắc xưng hô theo cặp nhân vật (chỉ quan hệ đã xác nhận)',prior.address_policy,true);
-            var dialogueReview=dlg.add('checkbox',undefined,'Kiểm tra ngữ cảnh/xưng hô thêm sau mỗi nhóm (thêm 1 lượt API)');dialogueReview.value=prior.dialogue_review!==false;
+            var dialogueReview=dlg.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');dialogueReview.value=prior.dialogue_review!==false;
             var stripJapaneseSuffixes=dlg.add('checkbox',undefined,'Tự bỏ hậu tố Nhật -san/-kun/-chan… trong bản dịch mới');stripJapaneseSuffixes.value=prior.strip_honorifics!==false;
             var url=field('API base URL',prior.base_url || 'https://api.vilao.ai/v1',false);
             var model=field('Model ID',prior.model || 'deepseek-ai/deepseek-v4.1-flash-1017',false);
@@ -1347,8 +1376,10 @@
             pricing.add('statictext',undefined,'Giá / triệu token vào:');var priceIn=pricing.add('edittext',undefined,prior.input_price_per_million===null || prior.input_price_per_million===undefined?'':String(prior.input_price_per_million));priceIn.characters=6;
             pricing.add('statictext',undefined,'ra:');var priceOut=pricing.add('edittext',undefined,prior.output_price_per_million===null || prior.output_price_per_million===undefined?'':String(prior.output_price_per_million));priceOut.characters=6;
             var capabilities=dlg.add('group');var jsonMode=capabilities.add('checkbox',undefined,'API hỗ trợ JSON mode');jsonMode.value=!!prior.json_mode;
-            capabilities.add('statictext',undefined,'Thinking:');var thinking=capabilities.add('dropdownlist',undefined,['default','disabled','enabled']);
-            thinking.selection=prior.thinking==='disabled'?1:(prior.thinking==='enabled'?2:0);
+            var thinkingModes=['default','disabled','enabled','adaptive','adaptive_max'];
+            capabilities.add('statictext',undefined,'Thinking:');var thinking=capabilities.add('dropdownlist',undefined,thinkingModes);
+            thinking.selection=0;
+            for(var ti=0;ti<thinkingModes.length;ti++)if(thinkingModes[ti]===prior.thinking)thinking.selection=ti;
             capabilities.add('statictext',undefined,'Ảnh:');var vision=capabilities.add('dropdownlist',undefined,['off','target_crop','page']);
             vision.selection=prior.vision_mode==='target_crop'?1:(prior.vision_mode==='page'?2:0);
             vision.helpTip='Chỉ bật nếu provider hỗ trợ ảnh. Crop có thể chứa nội dung lân cận; page gửi cả trang và có thể lộ diễn biến.';
@@ -1544,6 +1575,9 @@
             var result=rpc({operation:'run_engine',engine_id:chosen.id,engine_version:chosen.version,manifest:s.manifestPath,mapping:mapping,preview:true});
             showEnginePreview(result);tick('Đã xem thử '+chosen.id+MTA.cleanResultSummary(result),100);
         });};
+        MTARedrawTools.install({root:root,rpc:rpc,tick:tick,run:run,selectedDoc:selectedDoc,
+            coverButton:coverRedraw,titleButton:titleRedraw,invalidate:function(){state=null;},
+            closeWindow:function(){win.close();}});
         testModel.onClick = function () { run(function () {
             if(currentEngineId()!=='baseline' || alreadyClean.value || !modelExperimentReady())throw Error('Công cụ thử model chỉ dùng với Baseline và đủ model/dependency.');
             var doc=selectedDoc(), folder=MTA.mkdir(root.fsName+'/work/model_previews/'+MTA.unique());
@@ -1787,12 +1821,13 @@
         // ---------- Tab "Tự động": the one screen a non-technical user needs ----------
         // Choose a folder, press Start, do something else. The machine tries three sample pages first
         // (a hopeless run is caught in minutes), then runs the whole volume unattended and reports.
-        var EASY_KEY_ENV='MANGA_TRANSLATION_API_KEY', easyFolder=null, lastReportHtml=null, easySuggestedName='';
-        var easyIntro=easyTab.add('statictext',undefined,'Dịch và chèn chữ cả tập truyện. Chọn thư mục ảnh, bấm Bắt đầu rồi làm việc khác: máy tự thử 3 trang, tự chọn cách xuống dòng, chạy cả tập và báo khi xong. Bản gốc luôn được giữ nguyên.',{multiline:true});
+        var EASY_KEY_ENV='MANGA_TRANSLATION_API_KEY', easyFolder=null, easyPageNames=null, lastReportHtml=null, easySuggestedName='';
+        var easyIntro=easyTab.add('statictext',undefined,'Dịch và chèn chữ cho cả thư mục hoặc các trang đã chọn. Bấm Bắt đầu để chạy thử tối đa 3 trang, rồi xử lý phạm vi đã chọn.',{multiline:true});
         easyIntro.preferredSize=[740,42];
         var easyFolderRow=easyTab.add('group');
         var easyChoose=easyFolderRow.add('button',undefined,'1. Chọn thư mục truyện');
-        var easyFolderInfo=easyFolderRow.add('statictext',undefined,'Chưa chọn thư mục');easyFolderInfo.characters=62;
+        var easyPickPages=easyFolderRow.add('button',undefined,'Chọn trang…');easyPickPages.enabled=false;
+        var easyFolderInfo=easyFolderRow.add('statictext',undefined,'Chưa chọn thư mục');easyFolderInfo.characters=52;
         var easyOutRow=easyTab.add('group');
         var easyOutChoose=easyOutRow.add('button',undefined,'Đổi thư mục lưu kết quả');
         var easyOutInfo=easyOutRow.add('statictext',undefined,'Kết quả sẽ lưu cạnh thư mục truyện (chưa chọn thư mục truyện)');easyOutInfo.characters=62;
@@ -1800,7 +1835,7 @@
         var easyName=easyNameRow.add('edittext',undefined,'');easyName.characters=30;
         easyName.onChange=function(){selectSeriesByName(easyName.text);};
         easyNameRow.add('statictext',undefined,'Chế độ:');
-        var easyMode=easyNameRow.add('dropdownlist',undefined,['Nhanh (khuyên dùng)','Chất lượng (kèm ảnh vùng thoại, tốn hơn)']);easyMode.selection=0;
+        var easyMode=easyNameRow.add('dropdownlist',undefined,['Nhanh (khuyên dùng)','Chất lượng (ảnh cả trang, tốn hơn)']);easyMode.selection=0;
         var easyEngineRow=easyTab.add('group');easyEngineRow.add('statictext',undefined,'Engine xoá chữ:');
         var easyEngineChoice=easyEngineRow.add('dropdownlist',undefined,['Tự động (khuyên dùng)']);easyEngineChoice.selection=0;easyEngineChoice.preferredSize.width=430;
         var easyEnvButton=easyEngineRow.add('button',undefined,'Kiểm tra môi trường');
@@ -1809,12 +1844,16 @@
         var easyHost=easyHostRow.add('edittext',undefined,'https://api.vilao.ai/v1');easyHost.characters=48;
         var easyModelRow=easyTab.add('group');var easyModelLabel=easyModelRow.add('statictext',undefined,'Tên model:');easyModelLabel.characters=17;
         var easyModelName=easyModelRow.add('edittext',undefined,'deepseek-ai/deepseek-v4.1-flash-1017');easyModelName.characters=48;
+        easyModelRow.add('statictext',undefined,'Lý luận:');
+        var easyThinkingModes=['auto','adaptive','disabled','default','enabled','adaptive_max'];
+        var easyThinking=easyModelRow.add('dropdownlist',undefined,['Tự động theo model','Bật thích ứng','Tắt','Theo mặc định API','Bật kiểu cũ','Thích ứng · Max']);easyThinking.selection=0;
+        easyThinking.helpTip='Max tăng mức lý luận và có thể tốn thêm token. Đã thử với Haiku 5.5 qua Vilao. Lượt đang chạy dùng cấu hình đã lưu.';
         var easyKeyRow=easyTab.add('group');var easyKeyLabel=easyKeyRow.add('statictext',undefined,'API key:');easyKeyLabel.characters=17;
         var easyKey=easyKeyRow.add('edittext',undefined,'',{noecho:true});easyKey.characters=48;
         var easyKeyInfo=easyTab.add('statictext',undefined,'Đang kiểm tra API key…');easyKeyInfo.characters=90;
         var easyActions=easyTab.add('group');
-        var easyStart=easyActions.add('button',undefined,'2. Bắt đầu: thử 3 trang rồi chạy cả tập');
-        var easyTry=easyActions.add('button',undefined,'Chỉ thử 3 trang');
+        var easyStart=easyActions.add('button',undefined,'2. Bắt đầu: thử rồi chạy');
+        var easyTry=easyActions.add('button',undefined,'Chỉ thử tối đa 3 trang');
         var easyDirect=easyActions.add('button',undefined,'Chạy cả chương ngay');
         easyDirect.helpTip='Chạy OCR, dịch, clean và chèn ngay, không chạy thử ba trang hay chấm preflight.';
         var easySupervised=easyActions.add('button',undefined,'Chạy dài tự phục hồi (macOS)');
@@ -1830,7 +1869,7 @@
         easyColor.helpTip=colorMode.helpTip;
         var easyKeepPsd=easyTab.add('checkbox',undefined,'Lưu thêm file PSD (nặng hơn; mặc định chỉ lưu Photoshop PDF giữ layer)');easyKeepPsd.value=false;
         var easyNote=easyTab.add('statictext',undefined,'',{multiline:true});easyNote.preferredSize=[740,84];
-        controls.push(easyPdfKind,easyColor,easyChoose,easyOutChoose,easyEngineChoice,easyEnvButton,easyName,easyMode,easyHost,easyModelName,easyKey,easyStart,easyTry,easyDirect,easySupervised,easyReport,easyReview,easyKeepPsd);
+        controls.push(easyPdfKind,easyColor,easyChoose,easyPickPages,easyOutChoose,easyEngineChoice,easyEnvButton,easyName,easyMode,easyHost,easyModelName,easyThinking,easyKey,easyStart,easyTry,easyDirect,easySupervised,easyReport,easyReview,easyKeepPsd);
         function easySay(text){easyNote.text=text;status.text=text;if(!supervisedPath)win.update();}
         function easyRefreshKey(){
             try{
@@ -1840,14 +1879,14 @@
         }
         // Host and model are remembered (not secret); the key goes only to the per-user key file.
         var easySettingsFile=new File('~/.manga_typesetter/easy_settings.json');
-        try{if(easySettingsFile.exists){var es=MJSON.parse(MTA.read(easySettingsFile));if(es.base_url)easyHost.text=es.base_url;if(es.model)easyModelName.text=es.model;}}catch(_){}
+        try{if(easySettingsFile.exists){var es=MJSON.parse(MTA.read(easySettingsFile));if(es.base_url)easyHost.text=es.base_url;if(es.model)easyModelName.text=es.model;for(var et=0;et<easyThinkingModes.length;et++)if(es.thinking===easyThinkingModes[et])easyThinking.selection=et;}}catch(_){}
         function easySaveApi(){
             var host=easyHost.text.replace(/^\s+|\s+$/g,''),model=easyModelName.text.replace(/^\s+|\s+$/g,'');
             if(!/^https:\/\/[^\s\/]+/.test(host))throw Error('Host phải bắt đầu bằng https:// (ví dụ https://api.vilao.ai/v1).');
             if(!model)throw Error('Hãy nhập tên model.');
             easyHost.text=host;easyModelName.text=model;
             var dir=new Folder('~/.manga_typesetter');if(!dir.exists)dir.create();
-            MTA.write(easySettingsFile,MJSON.stringify({base_url:host,model:model}));
+            MTA.write(easySettingsFile,MJSON.stringify({base_url:host,model:model,thinking:easyThinkingModes[easyThinking.selection.index]}));
             var value=easyKey.text.replace(/^\s+|\s+$/g,'');
             if(value){
                 var keyFile=new File(dir.fsName+'/'+EASY_KEY_ENV+'.key');MTA.write(keyFile,value);
@@ -1858,11 +1897,18 @@
             if(lastEnv)easyRenderPlan(lastEnv);
         }
         easyHost.onChange=function(){try{easySaveApi();}catch(e){easySay(e.message);}};
-        easyModelName.onChange=easyHost.onChange;
+        easyModelName.onChange=easyThinking.onChange=easyHost.onChange;
         easyKey.onChange=easyHost.onChange;
         var easyOutput=null, lastEnv=null;
-        function easyOutFolder(){return easyOutput||new Folder(easyFolder.fsName+'/_MangaTypesetter');}
-        function easyShowOut(){easyOutInfo.text=easyFolder?'Kết quả lưu vào: '+easyOutFolder().fsName:'Kết quả sẽ lưu cạnh thư mục truyện (chưa chọn thư mục truyện)';}
+        function easyOutFolder(sourceKey){
+            var base=easyOutput||new Folder(easyFolder.fsName+'/_MangaTypesetter');
+            if(!easyPageNames)return base;
+            return new Folder(base.fsName+'/trang_da_chon_'+(sourceKey||MTA.sourceProjectKey(easyFolder.fsName,easyFiles())));
+        }
+        function easyShowOut(){
+            try{easyOutInfo.text=easyFolder?'Kết quả lưu vào: '+easyOutFolder().fsName:'Kết quả sẽ lưu cạnh thư mục truyện (chưa chọn thư mục truyện)';}
+            catch(e){easyOutInfo.text=e.message;}
+        }
         function easyFillEngines(){
             easyEngineChoice.removeAll();
             easyEngineChoice.add('item','Tự động (khuyên dùng): AI vẽ lại nền nếu có model, không thì engine thường');
@@ -1893,7 +1939,7 @@
         });};
         easyEngineChoice.onChange=function(){if(lastEnv)easyRenderPlan(lastEnv);};
         easyMode.onChange=easyEngineChoice.onChange;
-        function easyFiles(){return easyFolder?easyFolder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}):[];}
+        function easyFiles(){return easyFolder?MTA.volumeSourceFiles(easyFolder,easyPageNames):[];}
         // Prefer the AI redraw engine so ordinary bubbles are cleaned, not skipped; redrawn areas are flagged for review.
         function easyEngineById(id){for(var i=0;i<engines.length;i++)if(engines[i].id===id&&engines[i].ready)return {id:id,version:engines[i].version};return null;}
         function easyEngine(){
@@ -1919,12 +1965,15 @@
             var seriesName=dialogueSeriesName(),saved=MTADialogue.find(dialogueLibrary,seriesName);
             var p=MTADialogue.merge(prior,!!(st&&st.runs&&st.runs.length),saved);
             p.series_name=seriesName;p.base_url=easyHost.text;p.model=easyModelName.text;
-            p.group_size=7;p.max_tokens=24576;p.timeout=150;p.retries=1;p.json_mode=true;p.thinking='disabled';p.context_segments=prior.context_segments===undefined?6:prior.context_segments;
-            p.vision_mode=mode===1?'target_crop':'off';p.key_env=p.key_env||EASY_KEY_ENV;p.auto_accept=false;
+            p.group_size=prior.group_size||20;p.max_input_chars=prior.max_input_chars||64000;p.max_tokens=prior.max_tokens||8192;p.timeout=prior.timeout||90;p.retries=prior.retries===undefined?0:prior.retries;p.json_mode=true;p.context_segments=prior.context_segments===undefined?12:prior.context_segments;
+            var picked=typeof easyThinking!=='undefined'&&easyThinking.selection?easyThinkingModes[easyThinking.selection.index]:'auto';
+            var isAdaptiveHaiku=/(^|\/)claude-haiku-5-5$/i.test(p.model);
+            p.thinking=picked==='auto'?(isAdaptiveHaiku?'adaptive':'disabled'):picked;
+            if(isAdaptiveHaiku&&p.thinking==='enabled')throw Error('Claude Haiku 5.5 cần Bật thích ứng ở mục Lý luận.');
+            p.vision_mode=mode===1?'page':'off';p.key_env=p.key_env||EASY_KEY_ENV;p.auto_accept=false;
             return p;
         }
-        // Resuming must keep the frozen profile and clean engine of the
-        // streaming run, even when the panel has reverted to default choices.
+        // Resuming must keep the saved streaming settings and last clean engine.
         function savedStreamingSettings(projectFile,folder){
             if(!projectFile.exists)return null;
             var data=rpc({operation:'translation_load',project:projectFile.fsName});
@@ -1933,6 +1982,8 @@
             var profile=null,i;
             for(i=0;i<data.profiles.length;i++)if(data.profiles[i].revision===run.profile_revision)profile=data.profiles[i].values;
             if(!profile)throw Error('Không tìm thấy cấu hình gốc của lượt dịch đang tiếp tục.');
+            if(data.profiles[data.profiles.length-1].revision!==run.profile_revision)
+                profile=rpc({operation:'translation_stream_profile',project:projectFile.fsName});
             var log=latestDraftLog(folder,projectFile.fsName,run.id),engine=null;
             if(log){
                 var pages=MJSON.parse(MTA.read(log)).pages||[];
@@ -1981,14 +2032,14 @@
             return result||{project:direct,rename:null};
         }
         function reconcileSupervisedSource(job,jobPath,folder,out){
-            var files=folder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);});
+            var files=MTA.volumeSourceFiles(folder,job.pageNames);
             var key=MTA.sourceProjectKey(folder.fsName,files);
             if(key===job.sourceKey)return {sourceKey:key,heavyPages:job.heavyPages||[]};
             var found=recoverSupervisedProject(folder,out,files,key);
             if(found.project.fsName!==job.project || !found.rename)throw Error('Ảnh đầu vào đã đổi; không xác minh được an toàn để tiếp tục. Các trang đã xuất vẫn được giữ.');
             var heavy=(job.heavyPages||[]).slice(0);
             for(var h=0;h<heavy.length;h++)if(heavy[h]===found.rename.from)heavy[h]=found.rename.to;
-            if(MTA.sourceProjectKey(folder.fsName,folder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}))!==key)
+            if(MTA.sourceProjectKey(folder.fsName,MTA.volumeSourceFiles(folder,job.pageNames))!==key)
                 throw Error('Ảnh đầu vào tiếp tục thay đổi trong khi kiểm tra; đã dừng an toàn.');
             job.sourceKey=key;job.heavyPages=heavy;
             job.sourceRename={from:found.rename.from,to:found.rename.to};
@@ -1996,18 +2047,64 @@
             return {sourceKey:key,heavyPages:heavy};
         }
         function syncEasyFolder(f){
-            if(!easyFolder || !f || easyFolder.fsName!==f.fsName){lastReportHtml=null;easyReport.enabled=false;}
+            if(!easyFolder || !f || easyFolder.fsName!==f.fsName){easyPageNames=null;lastReportHtml=null;easyReport.enabled=false;}
             easyFolder=f;
-            var n=easyFiles().length;
-            easyFolderInfo.text=f?f.fsName+' — '+n+' trang':'Chưa chọn thư mục';easyShowOut();
+            refreshEasyScope();
             if(f && (!easyName.text || easyName.text===easySuggestedName))easyName.text=decodeURI(f.name);
             easySuggestedName=f?decodeURI(f.name):'';
             selectSeriesByName(f?easyName.text:'');
-            if(f)easySay(n?'Đã chọn '+n+' trang. Bấm "Bắt đầu" khi sẵn sàng.':'Thư mục này không có ảnh JPG, PNG hoặc PSD.');
+        }
+        function refreshEasyScope(){
+            var total=easyFolder?MTA.volumeSourceFiles(easyFolder,null).length:0;
+            var n=easyPageNames?easyPageNames.length:total;
+            easyPickPages.enabled=!!easyFolder;
+            var label=easyFolder?decodeURI(easyFolder.name):'';
+            if(label.length>34)label=label.substr(0,31)+'…';
+            easyFolderInfo.text=easyFolder?(easyPageNames?n+'/'+total+' trang':total+' trang')+' · '+label:'Chưa chọn thư mục';
+            easyFolderInfo.helpTip=easyFolder?easyFolder.fsName:'';
+            easyDirect.text=easyPageNames?'Chạy các trang đã chọn':'Chạy cả chương ngay';
+            easyShowOut();
+            if(easyFolder)easySay(n?'Đã chọn '+n+' trang. Bấm "Bắt đầu" khi sẵn sàng.':'Thư mục này không có ảnh JPG, PNG hoặc PSD.');
+        }
+        function chooseEasyPages(files,previous){
+            var d=new Window('dialog','Chọn trang truyện');d.orientation='column';d.alignChildren='fill';
+            d.add('statictext',undefined,'Giữ Shift để chọn một dải. Giữ ⌘ trên Mac hoặc Ctrl trên Windows để chọn trang rời.');
+            var list=d.add('listbox',undefined,[],{multiselect:true});list.preferredSize=[545,365];
+            var chosen={},selected=[],result=null;
+            for(var i=0;previous && i<previous.length;i++)chosen['$'+previous[i]]=true;
+            for(var j=0;j<files.length;j++){
+                var name=decodeURI(files[j].name),item=list.add('item',name);
+                if(chosen['$'+name])selected.push(item);
+            }
+            if(selected.length)list.selection=selected;
+            var count=d.add('statictext',undefined,'');count.characters=38;
+            var actions=d.add('group'),all=actions.add('button',undefined,'Dùng cả thư mục'),
+                apply=actions.add('button',undefined,'Dùng trang đã chọn',{name:'ok'});
+            actions.add('button',undefined,'Hủy',{name:'cancel'});
+            list.onChange=function(){
+                var n=list.selection?list.selection.length:0;
+                count.text='Đã chọn '+n+'/'+files.length+' trang';apply.enabled=n>0;
+            };list.onChange();
+            all.onClick=function(){result={names:null};d.close(1);};
+            apply.onClick=function(){
+                var items=list.selection,names=[];
+                for(var k=0;items && k<items.length;k++)names.push(decodeURI(files[items[k].index].name));
+                if(names.length){result={names:names};d.close(1);}
+            };
+            return d.show()===1?result:null;
         }
         easyChoose.onClick=function(){
             var f=Folder.selectDialog('Chọn thư mục chứa ảnh truyện (JPG, PNG hoặc PSD)');if(!f)return;
             inputFolder=f;sourceInfo.text=f.fsName+' (dùng cho cả chương)';syncEasyFolder(f);
+        };
+        easyPickPages.onClick=function(){
+            if(!easyFolder)return;
+            try{
+                var files=MTA.volumeSourceFiles(easyFolder,null);
+                if(!files.length)throw Error('Thư mục không có ảnh JPG, PNG hoặc PSD.');
+                var selection=chooseEasyPages(files,easyPageNames);
+                if(selection){easyPageNames=selection.names;lastReportHtml=null;easyReport.enabled=false;refreshEasyScope();}
+            }catch(e){alert(e.message);}
         };
         easyReport.onClick=function(){if(lastReportHtml){try{(new File(lastReportHtml)).execute();}catch(e){alert('Không mở được báo cáo: '+e.message);}}};
         var easyRunning=false, easyLastEnd=0, easyLastAction=null;
@@ -2040,7 +2137,7 @@
                     if(comic){chooseFontById(boxFont,comic);chooseFontById(shoutFont,comic);}
                     else easySay('Chưa cài font comic (Pangolin hoặc Itim) nên chữ sẽ dùng '+font.selection.text+'. Cài font trong thư mục assets/fonts rồi mở lại script để đẹp hơn.');
                 }
-                var out=MTA.mkdir(easyOutFolder().fsName);outputFolder=out;outInfo.text=out.fsName;
+                var out=MTA.mkdir(easyOutFolder(sourceKey).fsName);outputFolder=out;outInfo.text=out.fsName;
                 var mode=easyMode.selection?easyMode.selection.index:0;
                 var engine=easyEngine(),escalated=false,decision=null,trial=null;
                 var pick=null;
@@ -2050,7 +2147,7 @@
                 for(var attempt=0;attempt<2;attempt++){
                     var sub=MTA.mkdir(out.fsName+'/chay_thu_'+(attempt===0?'1':'2_AI')+'/'+MTA.unique());
                     var pf=new File(sub.fsName+'/project.json');
-                    trial=runVolume({project:pf.fsName,profile:easyProfile(pf.fsName,mode),title:'Báo cáo chạy thử',note:easySay,label:'[Chạy thử '+(attempt+1)+'] ',engine:engine,folder:easyFolder,indices:pick,output:sub,openReport:false});
+                    trial=runVolume({project:pf.fsName,profile:easyProfile(pf.fsName,mode),title:'Báo cáo chạy thử',note:easySay,label:'[Chạy thử '+(attempt+1)+'] ',engine:engine,folder:easyFolder,pageNames:easyPageNames,indices:pick,output:sub,openReport:false});
                     decision=rpc({operation:'translation_preflight_decide',pages:trial.log,engine:engine.id,escalated:escalated});
                     if(trial.html)lastReportHtml=trial.html;
                     if(decision.action==='escalate'){
@@ -2061,11 +2158,11 @@
                     break;
                 }
                 easyReport.enabled=!!lastReportHtml;easySay(decision.message);
-                if(decision.action==='stop'){alert('Chưa nên chạy cả tập.\n\n'+decision.message+(lastReportHtml?'\n\nBáo cáo chạy thử có ở nút "Mở báo cáo gần nhất".':''));return;}
+                if(decision.action==='stop'){alert('Chưa nên chạy toàn bộ trang đã chọn.\n\n'+decision.message+(lastReportHtml?'\n\nBáo cáo chạy thử có ở nút "Mở báo cáo gần nhất".':''));return;}
                 if(sampleOnly){
-                    var sampleMessage=decision.message.replace(/Bắt đầu chạy cả tập\.?/g,'Chạy thử đã kết thúc. Bấm "Bắt đầu" để chạy cả tập.');
+                    var sampleMessage=decision.message.replace(/Bắt đầu chạy cả tập\.?/g,'Chạy thử đã kết thúc. Bấm "Bắt đầu" để chạy phạm vi đã chọn.');
                     easySay(sampleMessage);
-                    alert('Đã chạy xong '+trial.log.length+' trang thử. Chưa chạy cả tập.\n\n'+sampleMessage);
+                    alert('Đã chạy xong '+trial.log.length+' trang thử.\n\n'+sampleMessage);
                     if(lastReportHtml){try{(new File(lastReportHtml)).execute();}catch(_){}}return;
                 }
                 }
@@ -2073,7 +2170,7 @@
                 if(MTA.sourceProjectKey(easyFolder.fsName,easyFiles())!==sourceKey)throw Error('Danh sách hoặc nội dung ảnh đầu vào đã thay đổi trong khi chạy thử. Hãy chạy lại với bộ ảnh ổn định.');
                 easySay((direct?'Bắt đầu trực tiếp. ':'Đã xong chạy thử. ')+'Đang nhận diện và đọc chữ toàn bộ '+count+' trang; bước này có thể mất thời gian.');
                 var projectFile=new File(out.fsName+'/project_'+sourceKey+'.json');
-                var res=runStreamingVolume({project:projectFile.fsName,profile:easyProfile(projectFile.fsName,mode),title:'Báo cáo: '+(easyName.text||'bộ truyện'),note:easySay,label:'',engine:engine,folder:easyFolder,output:out,sourceKey:sourceKey});
+                var res=runStreamingVolume({project:projectFile.fsName,profile:easyProfile(projectFile.fsName,mode),title:'Báo cáo: '+(easyName.text||'bộ truyện'),note:easySay,label:'',engine:engine,folder:easyFolder,pageNames:easyPageNames,output:out,sourceKey:sourceKey});
                 if(res.html){lastReportHtml=res.html;easyReport.enabled=true;}
                 var sm=res.summary||{ok:0,look:0,fix:0,pages:0};
                 var done='ĐÃ XỬ LÝ '+sm.pages+' trang: '+sm.ok+' trang ổn, '+sm.look+' nên xem lại, '+sm.fix+' cần sửa.';
@@ -2084,7 +2181,7 @@
         }
         easyReview.onClick=function(){try{
             if(!easyFolder)throw Error('Hãy chọn thư mục truyện trước.');
-            var folder=easyOutFolder(),key=MTA.sourceProjectKey(easyFolder.fsName,easyFiles());
+            var key=MTA.sourceProjectKey(easyFolder.fsName,easyFiles()),folder=easyOutFolder(key);
             openReview((new File(folder.fsName+'/project_'+key+'.json')).fsName,folder);
         }catch(e){alert('Không mở được rà soát: '+(e.message||e));}};
         easyStart.onClick=function(){easyRun('preflight');};
@@ -2113,7 +2210,7 @@
                     for(hi=0;hi<inputFiles.length;hi++)heavyPages.push(decodeURI(inputFiles[hi].name));
                 }
                 if(MTA.sourceProjectKey(easyFolder.fsName,easyFiles())!==sourceKey)throw Error('Ảnh đầu vào đã đổi trong khi kiểm tra kích thước; hãy bắt đầu lại.');
-                var out=MTA.mkdir(easyOutFolder().fsName);
+                var out=MTA.mkdir(easyOutFolder(sourceKey).fsName);
                 var recovered=recoverSupervisedProject(easyFolder,out,inputFiles,sourceKey),project=recovered.project;
                 var resume=savedStreamingSettings(project,out),engine=null;
                 if(resume && resume.engine){
@@ -2130,7 +2227,7 @@
                 var dir=MTA.mkdir(root.fsName+'/work/supervised/'+MTA.unique());
                 app.system('/bin/chmod 700 '+MTA.shell(dir.fsName));
                 var job={schema:1,script:(new File(root.fsName+'/Photoshop_Typeset.jsx')).fsName,
-                    folder:easyFolder.fsName,output:out.fsName,project:project.fsName,sourceKey:sourceKey,
+                    folder:easyFolder.fsName,output:out.fsName,project:project.fsName,sourceKey:sourceKey,pageNames:easyPageNames,
                     profile:profile,title:'Báo cáo: '+(profile.series_name||easyName.text||'bộ truyện'),engine:engine,scanEngine:scanEngine,
                     cancel:dir.fsName+'/cancel',progress:dir.fsName+'/progress.json',heavyPages:heavyPages,settings:{pdfLayers:(easyPdfKind.selection?easyPdfKind.selection.index:0)===0,
                     psd:easyKeepPsd.value===true,color:easyColor.selection?easyColor.selection.index:0,png:png.value,jpg:jpg.value,
@@ -2147,7 +2244,8 @@
                 MTA.write(retryFile,'#!/bin/sh\ntouch '+MTA.shell(dir.fsName+'/resume')+'\n');
                 app.system('/bin/chmod 700 '+MTA.shell(retryFile.fsName));
                 var python=new File(root.fsName+'/.venv/bin/python');if(!python.exists)throw Error('Thiếu Python trong .venv.');
-                var command='cd '+MTA.shell(root.fsName)+' && '+MTA.shell(python.fsName)+' -m manga_ai.photoshop_supervisor '+MTA.shell(jobFile.fsName)+' > '+MTA.shell(dir.fsName+'/supervisor.log')+' 2>&1 &';
+                var keepAwake=(new File('/usr/bin/caffeinate')).exists?'/usr/bin/caffeinate -di ':'';
+                var command='cd '+MTA.shell(root.fsName)+' && '+keepAwake+MTA.shell(python.fsName)+' -m manga_ai.photoshop_supervisor '+MTA.shell(jobFile.fsName)+' > '+MTA.shell(dir.fsName+'/supervisor.log')+' 2>&1 &';
                 alert('Sẽ khởi động bộ giám sát khi bạn đóng thông báo. Photoshop sẽ chạy theo từng nhóm và tự mở lại khi cần.'+
                     (resume?'\n\nTiếp tục project cũ với cấu hình đã lưu: '+profile.model+', chế độ ảnh '+profile.vision_mode+', engine '+engine.id+'.':'')+
                     (recovered.rename?'\nNhận diện ảnh chưa xử lý đã đổi tên: '+recovered.rename.from+' → '+recovered.rename.to+'.':'')+
@@ -2185,8 +2283,8 @@
                     reconcileSupervisedSource(supervisedJob,supervisedPath,folder,out);
                     busy=true;for(var ci=0;ci<controls.length;ci++)controls[ci].enabled=false;close.enabled=false;
                     var res=runStreamingVolume({project:supervisedJob.project,profile:supervisedJob.profile,title:supervisedJob.title,
-                        note:easySay,engine:supervisedJob.engine,folder:folder,output:out,sourceKey:supervisedJob.sourceKey,
-                        startIndex:supervisedCursor,batchSize:supervisedBatchSize,pressureFile:supervisedPressure,heavyPages:supervisedJob.heavyPages||[],
+                        note:easySay,engine:supervisedJob.engine,folder:folder,pageNames:supervisedJob.pageNames,output:out,sourceKey:supervisedJob.sourceKey,
+                        startIndex:supervisedCursor,batchSize:supervisedBatchSize,pressureFile:supervisedPressure,heavyPages:supervisedJob.heavyPages||[],resumeSavedProfile:true,
                         reconcileSource:function(){return reconcileSupervisedSource(supervisedJob,supervisedPath,folder,out);},maxBatches:1,openFinalReport:false});
                     response=res.recycle?{state:'recycle',next_cursor:res.nextStart}:{state:res.pendingPages.length?'needs_attention':'complete',
                         message:res.pendingPages.length?'Còn '+res.pendingPages.length+' trang chưa hoàn tất; xem báo cáo và chạy lại để tiếp tục.':'Đã chạy hết các nhóm. Xem báo cáo trong '+out.fsName,

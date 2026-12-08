@@ -112,4 +112,41 @@ MTARepair.repairDocument(doc,{width:200,height:180,regions:[region]},null,{sizin
 var protectedLayer=null;for(var i=0;i<doc.layers.length;i++)if(doc.layers[i].name.indexOf('[CẦN CLEAN — CHỮ ẨN]')===0)protectedLayer=doc.layers[i];
 `,ctx);
 assert.strictEqual(get('protectedLayer.visible'),false,'PDF import or text edits cannot reveal a layer explicitly marked as uncleaned and hidden');
+vm.runInContext(`
+doc.layers=[];
+var nameOriginal=MTA.addText(doc,doc,region,'Anh Ajisawa',{font:'Test',min:12,max:18,leading:1.3,autoLeading:false});
+nameOriginal.textItem.fauxBold=true;nameOriginal.opacity=65;
+var addressResult=MTARepair.repairDocument(doc,{width:200,height:180,regions:[region]},null,{
+ edits:[{region_id:'B001',before:'Anh Ajisawa',vi:'Anh Shinjuku'}],nameAliases:[{from:'Ajisawa',to:'Shinjuku'}]});
+`,ctx);
+assert.strictEqual(get('addressResult.fixed'),1);
+assert.strictEqual(get('addressResult.errors.length'),0);
+assert.strictEqual(get('addressResult.layouts[0].selection.method'),'native-name-preserved');
+assert.strictEqual(get('doc.layers[0].textItem.fauxBold'),true,'A native name replacement retains original character styling');
+assert.strictEqual(get('doc.layers[0].opacity'),65);
+assert.strictEqual(get('doc.layers[0].textItem.contents').replace(/\s/g,''),'AnhShinjuku');
+vm.runInContext(`
+doc.layers=[];
+var batchOriginal=MTA.addText(doc,doc,region,'A......',{font:'Test',min:12,max:18,leading:1.3,autoLeading:false});
+var combined=MTARepair.batchOptions({layout:true,names:[{from:'A',to:'B'}],normalizeDots:true,
+ fontSizes:[{font:'Test',size:24}],leading:1.1,autoLeading:false});
+var batchResult=MTARepair.repairDocument(doc,{width:200,height:180,regions:[region]},null,combined);
+`,ctx);
+assert.strictEqual(get('batchResult.errors.length'),0);
+assert.strictEqual(get('batchResult.replacements'),1);
+assert.strictEqual(get('batchResult.dots'),1);
+assert.strictEqual(get('doc.layers[0].textItem.contents'),'B...');
+assert.strictEqual(get('doc.layers[0].textItem.size.value'),24,'A per-font size is applied in Photoshop points');
+assert(Math.abs(get('doc.layers[0].textItem.leading.value')-26.4)<0.01,'Manual leading is applied as the chosen font-size ratio');
+vm.runInContext(`
+doc.layers=[];
+var tight={id:'B001',safe:[0,0,80,180]};
+MTA.addText(doc,doc,tight,'abcdefghij',{font:'Test',min:12,max:12,leading:1.3,autoLeading:false});
+var rescueBatch=MTARepair.batchOptions({layout:true,names:[],fontSizes:[{font:'Test',size:24}],repairFailures:true});
+var rescuedBatch=MTARepair.repairDocument(doc,{width:200,height:180,regions:[tight]},null,rescueBatch);
+`,ctx);
+assert.strictEqual(get('rescuedBatch.fixed'),1);assert.strictEqual(get('rescuedBatch.errors.length'),0);
+assert.strictEqual(get('rescuedBatch.recovered.length'),1);
+assert(get('doc.layers[0].textItem.size.value')<24&&get('doc.layers[0].textItem.size.value')>=14.4);
+assert.strictEqual(get('doc.layers[0].textItem.contents'),'Abcdefghij','Rescue must retain every letter without shortening the translation');
 console.log('Review lettering: native probe cleanup, unique proposals, content preservation, final application and styled measurements PASS (mocked Photoshop)');

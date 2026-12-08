@@ -8,5 +8,6 @@ const context={File,Folder,$:{os:'Windows 11',sleep(){}},app:{system(cmd){comman
 vm.runInNewContext(fs.readFileSync('scripts/core.jsxinc','utf8'),context);
 const result=context.MTA.request(new Folder('C:/Công việc/Manga'),{operation:'doctor'});assert(result.worked);assert(commands[0].startsWith('wscript.exe //B "'));
 const vb=[...files.entries()].find(([k])=>k.endsWith('/launch.vbs'));assert(vb);assert(vb[1].includes('C:/Công việc/Manga/.venv/Scripts/python.exe'));assert(vb[1].includes('sh.Run cmd, 0, False'));assert(!vb[1].includes('cmd.exe'));
+assert(vb[1].includes(' --prefer-daemon --request '));
 assert.throws(()=>context.MTA.request(new Folder('C:/bad%value/Manga'),{operation:'doctor'}),/đường dẫn|Đường dẫn/);
 console.log('Windows launcher command construction OK (mocked; not native Windows)');

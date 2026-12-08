@@ -184,12 +184,12 @@ var MTA = (function () {
             try { launcher.write('Set sh = CreateObject("WScript.Shell")\r\n' +
                 'sh.Environment("PROCESS")("OMP_THREAD_LIMIT") = "1"\r\nsh.Environment("PROCESS")("OPENBLAS_NUM_THREADS") = "1"\r\n' +
                 'sh.Environment("PROCESS")("MANGA_ACCEL") = "' + accel + '"\r\n' +
-                'q = Chr(34)\r\ncmd = q & '+vbLiteral(paths[0])+' & q & " " & q & '+vbLiteral(paths[1])+' & q & " --request " & q & '+vbLiteral(paths[2])+' & q & " --response " & q & '+vbLiteral(paths[3])+' & q\r\nsh.Run cmd, 0, False\r\n'); }
+                'q = Chr(34)\r\ncmd = q & '+vbLiteral(paths[0])+' & q & " " & q & '+vbLiteral(paths[1])+' & q & " --prefer-daemon --request " & q & '+vbLiteral(paths[2])+' & q & " --response " & q & '+vbLiteral(paths[3])+' & q\r\nsh.Run cmd, 0, False\r\n'); }
             finally { launcher.close(); }
             app.system('wscript.exe //B "'+launcher.fsName+'"');
         } else {
             var command = 'OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 MANGA_ACCEL=' + shell(accel) + ' ' + shell(python.fsName) + ' ' +
-                shell(root.fsName + '/manga_typesetter.py') + ' --request ' + shell(input.fsName) +
+                shell(root.fsName + '/manga_typesetter.py') + ' --prefer-daemon --request ' + shell(input.fsName) +
                 ' --response ' + shell(output.fsName) + ' > ' + shell(dir.fsName + '/worker.log') + ' 2>&1 &';
             app.system('/bin/sh -c ' + shell(command));
         }
@@ -226,6 +226,7 @@ var MTA = (function () {
             if (input.remove) input.remove();
             if (output.remove) output.remove();
             if (cancel.remove) cancel.remove();
+            var claimFile = new File(dir.fsName + '/worker.claim'); if (claimFile.exists && claimFile.remove) claimFile.remove();
             var beatFile = new File(heartbeatPath); if (beatFile.exists && beatFile.remove) beatFile.remove();
             var logFile = new File(dir.fsName + '/worker.log'); if (logFile.exists && logFile.remove) logFile.remove();
             var vbsFile = new File(dir.fsName + '/launch.vbs'); if (vbsFile.exists && vbsFile.remove) vbsFile.remove();
@@ -523,7 +524,7 @@ var MTA = (function () {
             // every tall accent and descender on every line of every bubble.
             var actualInk=measure(translation.replace(/[\r\n]+/g,' '))[1]/refSize;
             var spaceW=metrics.space,refRatio=actualInk>0?actualInk:metrics.ink,accRatio=metrics.acc,capRatio=metrics.cap;
-            var spacing={autoLeading:options.autoLeading,leading:readableLeading(options,refRatio)},lead=configureLeading(t,spacing);
+            var spacing={autoLeading:options.autoLeading,leading:options.strictLeading?options.leading:readableLeading(options,refRatio)},lead=configureLeading(t,spacing);
             if(!(accRatio>0&&accRatio<2))accRatio=undefined;
             if(!(capRatio>0&&capRatio<2))capRatio=undefined;
             function wordW(w){if(!w)return 0;var key='$'+w;if(metrics.words[key]===undefined){
@@ -606,6 +607,7 @@ var MTA = (function () {
                 if(!strokeFits)throw Error(region.id+': viền chữ vượt vùng an toàn; giảm cỡ hoặc độ dày viền.');
             }
             paragraphText(layer,box,best.size,doc.resolution);
+            applySymbolFallback(doc,layer);
             if(options.styleStroke && !addWhiteStroke(doc,layer,strokePixels,options.styleStroke.color))throw Error('Không áp dụng được viền chữ của style.');
             return layer;
         } catch (e) { try { layer.remove(); } catch (_) {} throw e; }
@@ -652,6 +654,66 @@ var MTA = (function () {
             }
         }finally{try{doc.activeLayer=saved;}catch(_){}}
         return results;
+    }
+    var SYMBOL_GLYPH=/[\u2605\u2606\u2660-\u266f\u2764]/;
+    var cachedSymbolFont=undefined;
+    function findSymbolRuns(text) {
+        var str=String(text||''), runs=[], start=-1, i;
+        for(i=0;i<str.length;i++){
+            if(SYMBOL_GLYPH.test(str.charAt(i))){if(start<0)start=i;}
+            else if(start>=0){runs.push([start,i]);start=-1;}
+        }
+        if(start>=0)runs.push([start,str.length]);
+        return runs;
+    }
+    function resolveSymbolFallbackFont() {
+        if(cachedSymbolFont!==undefined)return cachedSymbolFont;
+        var candidates=['ArialUnicodeMS','AppleSymbols','SegoeUISymbol','HiraginoSans-W3','ArialMT'], i;
+        cachedSymbolFont=null;
+        if(typeof app==='undefined'||!app.fonts||!app.fonts.getByName)return null;
+        for(i=0;i<candidates.length;i++){
+            try{var f=app.fonts.getByName(candidates[i]);if(f&&f.postScriptName){cachedSymbolFont=f.postScriptName;return cachedSymbolFont;}}catch(_){}
+        }
+        return null;
+    }
+    // Switch only decorative symbol spans (♡ ♪ ★ etc.) to a symbol-capable font
+    // so comic fonts missing those glyphs never render missing-glyph boxes in Photoshop.
+    function applySymbolFallback(doc, layer, fallbackFont) {
+        try{
+            var contents=layer&&layer.textItem?String(layer.textItem.contents||''):'';
+            var runs=findSymbolRuns(contents);
+            if(!runs.length)return false;
+            var font=fallbackFont||resolveSymbolFallbackFont();
+            if(!font||typeof executeActionGet==='undefined'||typeof executeAction==='undefined')return false;
+            app.activeDocument=doc;doc.activeLayer=layer;
+            var c=charIDToTypeID, s=stringIDToTypeID, ref=new ActionReference();
+            ref.putEnumerated(c('Lyr '),c('Ordn'),c('Trgt'));
+            var textKey=executeActionGet(ref).getObjectValue(s('textKey'));
+            var style=textKey.getList(s('textStyleRange')).getObjectValue(0).getObjectValue(s('textStyle'));
+            var total=textKey.getString(s('textKey')).length, list=new ActionList(), pos=0, i;
+            function addRange(from, to, isSymbol){
+                if(to<=from)return;
+                var range=new ActionDescriptor(), st=new ActionDescriptor();
+                st.fromStream(style.toStream());
+                if(isSymbol){
+                    if(st.hasKey(s('fontName')))st.erase(s('fontName'));
+                    if(st.hasKey(s('fontStyleName')))st.erase(s('fontStyleName'));
+                    st.putString(s('fontPostScriptName'),font);
+                }
+                range.putInteger(s('from'),from);range.putInteger(s('to'),to);
+                range.putObject(s('textStyle'),s('textStyle'),st);
+                list.putObject(s('textStyleRange'),range);
+            }
+            for(i=0;i<runs.length;i++){addRange(pos,runs[i][0],false);addRange(runs[i][0],runs[i][1],true);pos=runs[i][1];}
+            addRange(pos,total,false);
+            textKey.putList(s('textStyleRange'),list);
+            var set=new ActionDescriptor(), target=new ActionReference();
+            target.putEnumerated(c('TxLr'),c('Ordn'),c('Trgt'));
+            set.putReference(c('null'),target);
+            set.putObject(c('T   '),c('TxLr'),textKey);
+            executeAction(c('setd'),set,DialogModes.NO);
+            return true;
+        }catch(_){return false;}
     }
     function paragraphText(layer, box, size, resolution) {
         var t=layer.textItem, before=bounds(layer), content=t.contents;
@@ -706,28 +768,174 @@ var MTA = (function () {
             layer.move(group, ElementPlacement.INSIDE);
             var fallbackBounds=bounds(layer);
             paragraphText(layer,[fallbackBounds[0]-2,fallbackBounds[1]-2,limit+4,fallbackBounds[3]-fallbackBounds[1]+fallbackSize*2],fallbackSize,doc.resolution);
+            applySymbolFallback(doc,layer);
             if(options.styleStroke&&!addWhiteStroke(doc,layer,options.styleStroke.size*(options.styleScale||1),options.styleStroke.color))throw Error('Không áp dụng được viền chữ.');
             return layer;
         } catch (e) { try { layer.remove(); } catch (_) {} throw e; }
         finally { if (typeof previousQuotes === 'boolean') app.preferences.smartQuotes = previousQuotes; }
     }
+    function duplicateOverlay(doc, image, name) {
+        // UnitValue dimensions can differ by floating-point rounding.
+        if (Math.round(image.width.as('px')) !== Math.round(doc.width.as('px')) || Math.round(image.height.as('px')) !== Math.round(doc.height.as('px')))
+            throw Error('Ảnh clean và tài liệu không cùng kích thước');
+        app.activeDocument = image;
+        var originalBounds = bounds(image.activeLayer);
+        var layer = image.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+        app.activeDocument = doc;
+        var copiedBounds = bounds(layer);
+        var dx=originalBounds[0]-copiedBounds[0], dy=originalBounds[1]-copiedBounds[1];
+        if (Math.abs(dx)>0.01 || Math.abs(dy)>0.01) layer.translate(UnitValue(dx,'px'),UnitValue(dy,'px'));
+        layer.name = name || 'CLEAN / REDRAW';
+        return layer;
+    }
     function addOverlay(doc, file, name) {
         var image = null;
         try {
             image = app.open(new File(file));
-            // Photoshop UnitValue conversions can differ from integer pixel
-            // dimensions by floating-point rounding (e.g. 960.0000000000001).
-            if (Math.round(image.width.as('px')) !== Math.round(doc.width.as('px')) || Math.round(image.height.as('px')) !== Math.round(doc.height.as('px')))
-                throw Error('Ảnh clean và tài liệu không cùng kích thước');
-            var originalBounds = bounds(image.activeLayer);
-            var layer = image.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
-            image.close(SaveOptions.DONOTSAVECHANGES); image = null;
-            app.activeDocument = doc;
-            var copiedBounds = bounds(layer);
-            layer.translate(UnitValue(originalBounds[0]-copiedBounds[0], 'px'), UnitValue(originalBounds[1]-copiedBounds[1], 'px'));
-            layer.name = name || 'CLEAN / REDRAW';
-            return layer;
+            return duplicateOverlay(doc,image,name);
         } finally { if (image) image.close(SaveOptions.DONOTSAVECHANGES); app.activeDocument = doc; }
+    }
+    function componentChannels(doc) {
+        var channels=[];
+        for(var i=0;i<doc.channels.length;i++){
+            if(doc.channels[i].kind===ChannelType.COMPONENT)channels.push(doc.channels[i]);
+        }
+        return channels;
+    }
+    function stampTitleLayer(doc, channels) {
+        doc.selection.deselect();
+        doc.activeChannels=channels;
+        var id=charIDToTypeID, count=doc.layers.length, sources=[], composite=false, layer;
+        for(var i=0;i<count;i++){
+            var candidate=doc.layers[i];
+            if(!candidate.visible)continue;
+            if(candidate.typename!=='ArtLayer' || candidate.kind!==LayerKind.NORMAL || candidate.grouped){
+                composite=true;break;
+            }
+            var box=bounds(candidate);
+            if(box[2]>box[0] && box[3]>box[1])sources.push(candidate);
+        }
+        if(!composite && sources.length===1)layer=sources[0].duplicate();
+        else{
+            var stamp=new ActionDescriptor();
+            stamp.putBoolean(id('Dplc'),true);
+            executeAction(id('MrgV'),stamp,DialogModes.NO);
+            layer=doc.activeLayer;
+        }
+        if(doc.layers.length!==count+1)throw Error('Photoshop chưa tạo được layer tổng hợp để redraw.');
+        if(layer.id!==doc.layers[0].id)layer.move(doc.layers[0],ElementPlacement.PLACEBEFORE);
+        return layer;
+    }
+    function prepareTitleRemove(doc) {
+        app.activeDocument=doc;
+        try{doc.selection.bounds;}
+        catch(_){throw Error('Hãy dùng Lasso khoanh riêng tên tiếng Nhật.');}
+        var before=doc.activeHistoryState, tool=app.currentTool, failure=null, prepared=false;
+        var callbackName='MTAPrepareTitleRemove', previous=$.global[callbackName];
+        try{
+            app.currentTool='removeTool';
+            if(app.currentTool!=='removeTool')throw Error('Phiên bản Photoshop này chưa chọn được Remove Tool.');
+            $.global[callbackName]=function(){
+                try{
+                    var channels=componentChannels(doc);
+                    var stored=doc.channels.add();
+                    doc.selection.store(stored,SelectionType.REPLACE);
+                    var layer=stampTitleLayer(doc,channels);
+                    layer.name='Nét Remove';
+                    var group=doc.layerSets.add();
+                    group.name='REDRAW — Remove tiêu đề';
+                    layer.move(group,ElementPlacement.INSIDE);
+                    doc.activeLayer=group;
+                    doc.selection.load(stored,SelectionType.REPLACE,false);
+
+                    // Clip the finished edit to the original selection even if
+                    // a brush stroke extends beyond the marquee.
+                    var id=charIDToTypeID, args=new ActionDescriptor(), at=new ActionReference();
+                    args.putClass(id('Nw  '),id('Chnl'));
+                    at.putEnumerated(id('Chnl'),id('Chnl'),id('Msk '));
+                    args.putReference(id('At  '),at);
+                    args.putEnumerated(id('Usng'),id('UsrM'),id('RvlS'));
+                    executeAction(id('Mk  '),args,DialogModes.NO);
+                    doc.selection.load(stored,SelectionType.REPLACE,false);
+                    stored.remove();
+                    doc.activeLayer=layer;
+                    doc.activeChannels=channels;
+                    prepared=true;
+                }catch(e){failure=e;}
+            };
+            doc.suspendHistory('Chuẩn bị Remove tiêu đề','$.global.'+callbackName+'()');
+            if(failure)throw failure;
+            if(!prepared)throw Error('Photoshop chưa tạo vùng chỉnh sửa cho Remove Tool.');
+        }catch(e){
+            try{app.activeDocument=doc;doc.activeHistoryState=before;app.currentTool=tool;}catch(_){}
+            throw e;
+        }finally{$.global[callbackName]=previous;}
+    }
+    function redrawTitleSelection(doc, contours, paper) {
+        app.activeDocument=doc;
+        try {doc.selection.bounds;}
+        catch (_) {throw Error('Hãy khoanh riêng tiêu đề bằng Lasso hoặc Marquee.');}
+        var before=doc.activeHistoryState, callbackError=null, applied=false;
+        var callbackName='MTAApplyTitleRedraw', previous=$.global[callbackName];
+        try {
+            $.global[callbackName]=function(){
+                try {
+                    var paintChannels=componentChannels(doc);
+                    var stored=doc.channels.add();
+                    doc.selection.store(stored,SelectionType.REPLACE);
+                    var id=charIDToTypeID, layer=stampTitleLayer(doc,paintChannels);
+                    layer.name='REDRAW — Tiêu đề';
+                    doc.activeLayer=layer;
+                    doc.selection.load(stored,SelectionType.REPLACE,false);
+                    if(contours && contours.length){
+                        var shapes=[], ptPerPx=72/doc.resolution;
+                        for(var i=0;i<contours.length;i++){
+                            var shape=new SubPathInfo(), points=[];
+                            for(var j=0;j<contours[i].length;j++){
+                                var point=new PathPointInfo(), xy=contours[i][j];
+                                point.kind=PointKind.CORNERPOINT;
+                                point.anchor=point.leftDirection=point.rightDirection=[xy[0]*ptPerPx,xy[1]*ptPerPx];
+                                points.push(point);
+                            }
+                            shape.closed=true;shape.operation=ShapeOperation.SHAPEADD;shape.entireSubPath=points;
+                            shapes.push(shape);
+                        }
+                        var path=doc.pathItems.add('MTA title outlines',shapes);
+                        path.makeSelection(0,true,SelectionType.REPLACE);
+                        path.remove();
+                        doc.selection.load(stored,SelectionType.INTERSECT,false);
+                        try{doc.selection.bounds;}
+                        catch(_){throw Error('Mask chữ nằm ngoài vùng chọn.');}
+                    }
+                    if(typeof paper==='number'){
+                        var color=new SolidColor();
+                        color.rgb.red=color.rgb.green=color.rgb.blue=paper;
+                        doc.selection.fill(color,ColorBlendMode.NORMAL,100,false);
+                    }else{
+                        var args=new ActionDescriptor();
+                        args.putEnumerated(id('Usng'),id('FlCn'),stringIDToTypeID('contentAware'));
+                        args.putUnitDouble(id('Opct'),id('#Prc'),100);
+                        args.putEnumerated(id('Md  '),id('BlnM'),id('Nrml'));
+                        executeAction(id('Fl  '),args,DialogModes.NO);
+                    }
+                    // Keep only the retouched patch on the new pixel layer.
+                    doc.selection.invert();
+                    doc.selection.clear();
+                    doc.selection.load(stored,SelectionType.REPLACE,false);
+                    stored.remove();
+                    applied=true;
+                }catch(e){callbackError=e;}
+            };
+            doc.suspendHistory('Redraw tiêu đề','$.global.'+callbackName+'()');
+            if(callbackError)throw callbackError;
+            if(!applied)throw Error('Photoshop chưa thêm layer redraw tiêu đề.');
+        }catch(e){
+            try{app.activeDocument=doc;doc.activeHistoryState=before;}catch(_){}
+            throw e;
+        }finally{
+            $.global[callbackName]=previous;
+            app.activeDocument=doc;
+        }
     }
     // One Photoshop layer per cleaned bubble (instead of a single page-wide layer), inside
     // one group, so a reviewer can hide, move, repaint or delete the fix for one bubble.
@@ -785,6 +993,29 @@ var MTA = (function () {
         name=decodeURI(name);
         return /\.(jpe?g|png|psd)$/i.test(name) && !/_(clean|typeset)(?:_\d+)?\.(jpe?g|png|psd)$/i.test(name);
     }
+    function volumeSourceFiles(folder,pageNames){
+        var files=folder.getFiles(function(f){return f instanceof File && sourceNameAllowed(f.name);});
+        var chosen={},selected=[],i;
+        if(pageNames){
+            for(i=0;i<pageNames.length;i++)chosen['$'+pageNames[i]]=true;
+            for(i=0;i<files.length;i++){
+                var key='$'+decodeURI(files[i].name);
+                if(chosen[key]){selected.push(files[i]);delete chosen[key];}
+            }
+            for(var missing in chosen)throw Error('Không còn thấy trang đã chọn: '+missing.substr(1)+'. Hãy kiểm tra ảnh hoặc chọn lại trang.');
+            files=selected;
+        }
+        files.sort(function(a,b){
+            var an=decodeURI(a.name),bn=decodeURI(b.name),aa=an.match(/\d+|\D+/g),bb=bn.match(/\d+|\D+/g);
+            for(var z=0;z<Math.min(aa.length,bb.length);z++){
+                var av=/^\d+$/.test(aa[z])?Number(aa[z]):aa[z].toLowerCase(),bv=/^\d+$/.test(bb[z])?Number(bb[z]):bb[z].toLowerCase();
+                if(av<bv)return -1;
+                if(av>bv)return 1;
+            }
+            return aa.length-bb.length || (pageNames?(an<bn?-1:(an>bn?1:0)):0);
+        });
+        return files;
+    }
     // The user's automatic roles follow balloon geometry, not punctuation.
     function suggestTextRole(region, translation) {
         if (region.bubble_font_style === 'dialogue' || region.bubble_font_style === 'box' || region.bubble_font_style === 'shout') return region.bubble_font_style;
@@ -827,6 +1058,30 @@ var MTA = (function () {
     // inside a quotation, after an opening quote or a bare ellipsis, after a
     // Vietnamese function word, and a very short word left alone on a line.
     var HYPHEN_SPLIT=/^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[\u2013\u2014-])([A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[^\s\u2013\u2014-]*)$|^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,})([\u2013\u2014-]{2,}[.!?\u2026\u201d\u2019)]*)$/;
+    var VI_COMPOUNDS=(function(){
+        var list=[
+            'cảm ơn','xin lỗi','tất nhiên','tuyệt vời','bình tĩnh','cẩn thận','nguy hiểm','quan trọng',
+            'thật sự','thực sự','chắc chắn','hiển nhiên','đương nhiên','bất ngờ','ngạc nhiên','hoảng hốt',
+            'lo lắng','vui vẻ','hạnh phúc','buồn bã','tức giận','thất vọng','hy vọng','tin tưởng',
+            'quyết định','chuẩn bị','giải thích','hiểu lầm','nhầm lẫn','thay đổi','tiếp tục','bắt đầu',
+            'kết thúc','hoàn thành','thành công','thất bại','cố gắng','nỗ lực','khó khăn','dễ dàng',
+            'đơn giản','phức tạp','đặc biệt','bình thường','kỳ lạ','lạ lùng','bí mật','sự thật',
+            'dối trá','vô nghĩa','vô ích','có ích','đáng sợ','kinh khủng','tồi tệ','tuyệt đối',
+            'hoàn toàn','vừa nãy','hồi nãy','bây giờ','lúc này','lúc đó','sau này','trước đây',
+            'hôm nay','hôm qua','ngày mai','mọi người','ai đó','gì đó','đâu đó','thế nào',
+            'tại sao','vì sao','như vậy','thế này','thế kia','không thể','có thể','phải không',
+            'đúng không','biết đâu','lẽ nào','chẳng lẽ','dù sao','thực ra','thật ra','vốn dĩ',
+            'gia đình','bạn bè','đồng đội','kẻ thù','thầy giáo','cô giáo','học sinh','bác sĩ',
+            'cảnh sát','đầu bếp','nhà hàng','bệnh viện','trường học','công ty','thế giới','tương lai',
+            'quá khứ','hiện tại','ký ức','giấc mơ','sức mạnh','khả năng','cơ hội','lý do',
+            'nguyên nhân','kết quả','mục tiêu','nhiệm vụ','kế hoạch','tình hình','tình trạng','cảm giác',
+            'tâm trạng','tính cách','thái độ','hành động','lời nói','câu chuyện','vấn đề','chuyện này',
+            'chuyện đó','việc này','việc đó','người này','người đó','nơi này','nơi đó','hương vị',
+            'món ăn','nguyên liệu','thực khách','khách hàng','chủ quán','quản lý','nhân viên','đồng nghiệp'
+        ], map={}, k;
+        for(k=0;k<list.length;k++)map[list[k]]=true;
+        return map;
+    })();
     function wrapScored(paragraphs,widths,measure) {
         var words=[],glues=[],opened=[],i,j;
         for(i=0;i<paragraphs.length;i++){
@@ -863,6 +1118,8 @@ var MTA = (function () {
                 if(!next){
                     if(glues[paragraph][end])cost+=0.25;
                     if(/^(và|của|với|cho|từ|để|về|là|một|các|những|tự)$/.test(last))cost+=0.35;
+                    var pair=last.replace(/[\u201c\u201d\u2018\u2019"()]/g,'')+' '+words[paragraph][end+1].toLowerCase().replace(/[.,!?;:\u2026]+$/g,'').replace(/[\u201c\u201d\u2018\u2019"()]/g,'');
+                    if(VI_COMPOUNDS[pair])cost+=0.35;
                     if(/[\u201c\u2018(]$/.test(rawWord))cost+=2;
                     if(/^(\u2026|\.\.\.)$/.test(rawWord))cost+=1;
                     if(opened[paragraph][end+1]>0)cost+=0.4;
@@ -1028,10 +1285,16 @@ var MTA = (function () {
         var dialogs=app.displayDialogs;
         app.displayDialogs=DialogModes.NO;
         try {
+            if (opts && (opts.layers === true || opts.preserveEditing === true)) {
+                try { if (typeof PurgeTarget !== 'undefined') app.purge(PurgeTarget.HISTORYCACHES); } catch (_) {}
+                try { $.gc(); } catch (_) {}
+            }
             try {
                 doc.saveAs(target, opts, true, Extension.LOWERCASE);
             } catch (saveErr) {
                 try { if (target.exists) target.remove(); } catch (_) {}
+                try { if (typeof PurgeTarget !== 'undefined') app.purge(PurgeTarget.HISTORYCACHES); } catch (_) {}
+                try { $.gc(); } catch (_) {}
                 var ext = target.name.match(/\.[^.]+$/);
                 var tmp = new File(Folder.temp.fsName + '/mta_export_' + unique() + (ext ? ext[0] : ''));
                 try {
@@ -1098,5 +1361,5 @@ var MTA = (function () {
         return savePsd ? psd : pdf;
     }
     return {letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
-            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, addFallbackText: addFallbackText, addOverlay: addOverlay, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
+            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();

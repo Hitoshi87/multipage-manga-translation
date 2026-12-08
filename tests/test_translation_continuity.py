@@ -127,6 +127,7 @@ class ContinuityTests(unittest.TestCase):
         memory = seen[0]['dialogue_memory'][0]
         self.assertEqual(memory['vi'], 'Mình chào cậu.')
         self.assertEqual(memory['status'], 'human_approved')
+        self.assertEqual(memory['provenance'], 'human_approved')
         self.assertEqual(memory['addressee']['status'], 'unknown')
 
     def test_memory_edit_during_request_invalidates_the_result(self):
@@ -195,10 +196,25 @@ class ContinuityTests(unittest.TestCase):
         groups.append(current)
         memory = dialogue_memory({'pages': [{'ordinal': 1, 'segments': sources}, {'ordinal': 2, 'segments': [last]}]},
                                  {'groups': groups}, current)
-        self.assertEqual(len(memory), 12)
+        self.assertEqual(len(memory), 18)
         self.assertEqual(memory[0]['id'], '0')
         self.assertEqual(memory[-1]['id'], '19')
         self.assertEqual([int(r['id']) for r in memory], sorted(int(r['id']) for r in memory))
+
+    def test_memory_includes_review_drafts_up_to_five_pages_and_skips_bad_ocr_and_blank_text(self):
+        sources = [{'id': str(i), 'page_id': str(i), 'page_ordinal': i,
+                    'jp': 'こんにちは', 'source_revision': 'r'} for i in range(1, 8)]
+        pages = [{'ordinal': s['page_ordinal'], 'segments': [s]} for s in sources]
+        groups = []
+        for source in sources:
+            sid = source['id']
+            flags = ['needs_review'] + (['ocr_suspect'] if sid == '3' else [])
+            groups.append({'id': sid, 'status': 'completed', 'targets': [source],
+                           'results': [{**source, 'semantic_translation': ' ' if sid == '4' else 'Chào.',
+                                        'status': 'needs_review', 'flags': flags}]})
+        result = dialogue_memory({'pages': pages}, {'groups': groups[::-1]}, groups[-1])
+        self.assertEqual([row['id'] for row in result], ['2', '5', '6'])
+        self.assertTrue(all(row['provenance'] == 'unverified_draft' for row in result))
 
     def test_missing_usage_does_not_create_a_misleading_complete_cost(self):
         service.save_profile(self.project, {'group_size': 1, 'dialogue_review': True,

@@ -73,9 +73,38 @@ def _dispatch(request):
     if request.get("accel"):
         os.environ["MANGA_ACCEL"] = str(request["accel"]).lower()
     operation = request.get("operation")
+    if operation == "release_models":
+        from .worker_daemon import release_models
+        return release_models(request.get("keep_stage"), release_heavy_inpaint=bool(request.get("release_heavy_inpaint")))
+    if operation == 'review_queue':
+        from .report import review_queue
+        return review_queue(request['project'], request['log'], request.get('state'))
+    if operation == 'review_mark':
+        from .report import mark_reviewed
+        return {'marked': mark_reviewed(request['state'], request['keys'], request.get('status', 'done'))}
     if isinstance(operation, str) and operation.startswith('translation_'):
         from .translation import service
         action = operation[len('translation_'):]
+        if action == 'bilingual_overview':
+            from .translation.bilingual import overview
+            return overview(request['project'], request.get('run_id'))
+        if action.startswith('address_'):
+            from .translation import address_review
+            if action == 'address_prepare':
+                return address_review.prepare(request['project'], request['run_id'], request.get('profile'),
+                                              request.get('rules'), request.get('group_size', 40))
+            if action == 'address_status':
+                return address_review.status(request['project'])
+            if action == 'address_step':
+                return address_review.step(request['project'], request.get('cancel'))
+            if action == 'address_decide':
+                return address_review.decide(request['project'], request['segment_id'], request['decision'])
+            if action == 'address_decide_many':
+                return address_review.decide_many(request['project'], request['segment_ids'], request['decision'])
+            if action == 'address_export':
+                return address_review.export(request['project'])
+            if action == 'address_pdf_job':
+                return address_review.pdf_job(request['project'], request['source_folder'])
         if action == 'profile':
             return service.save_profile(request['project'], request['profile'])
         if action == 'preview_prompt':
@@ -86,6 +115,11 @@ def _dispatch(request):
             return preset(request['name'])
         if action == 'load':
             return service.load(request['project'])
+        if action == 'stream_profile':
+            state = service.load(request['project'])
+            if not state['runs'] or not state['runs'][-1].get('streaming'):
+                raise ValueError('Không tìm thấy lượt dịch theo luồng')
+            return service.effective_profile(state, state['runs'][-1])['values']
         if action == 'resume_inventory':
             state = service.load(request['project'])
             return {'pages': [{'ordinal': page['ordinal'], 'page_id': page['page_id']} for page in state['pages']],
@@ -206,7 +240,13 @@ def _dispatch(request):
         return parse_translations(request.get("text", ""))
     if operation == "preview":
         from .engine import preview_review
-        return preview_review(request["data"], request["folder"], request.get("selected"))
+        return preview_review(request["data"], request["folder"], request.get("selected"), request.get("clean_preview"))
+    if operation == "title_contours":
+        from .title_redraw import title_contours
+        return title_contours(request["input"], request["bounds"], request.get("cancel"))
+    if operation == "cover_redraw":
+        from .cover_redraw import redraw_cover
+        return redraw_cover(request["input"], request["bounds"], request["out"], request.get("cancel"))
     if operation == "model_preview":
         from .model_preview import preview
         return preview(request['input'], request['out'], request['method'], bool(request.get('lama')), request.get('cancel'), bool(request.get('protect_faces')), request.get('inpaint'))
@@ -280,9 +320,20 @@ def main(argv=None):
     scan.add_argument('--detector', choices=('opencv', 'ai'), default='opencv')
     scan.add_argument("--translations", type=Path)
     scan.add_argument("--min-conf", type=float, help=argparse.SUPPRESS)  # legacy CLI compatibility
+    daemon_cmd = sub.add_parser("daemon", help="Worker nền tiết kiệm RAM trên 127.0.0.1")
+    daemon_cmd.add_argument("--state", type=Path, required=True)
+    daemon_cmd.add_argument("--idle-timeout", type=float, default=120.0)
     args = parser.parse_args(argv)
     if args.accel:
         os.environ["MANGA_ACCEL"] = args.accel
+    if args.command == "daemon":
+        from .project_lock import project_lock
+        from .worker_daemon import serve_daemon
+        try:
+            with project_lock(args.state.with_suffix('.owner'), timeout=0):
+                return serve_daemon(args.state, idle_timeout=args.idle_timeout)
+        except TimeoutError:
+            return 0  # A worker for this state file is already starting or serving.
     if args.request:
         if not args.response:
             parser.error("--response bắt buộc với --request")

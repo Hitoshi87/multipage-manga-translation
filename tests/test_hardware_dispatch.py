@@ -1,5 +1,6 @@
 import tempfile,unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from manga_ai.hardware import ResilientSession,select_providers,create_session,SESSION_REPORTS,get_torch_device
 
@@ -11,10 +12,12 @@ class FakeSession:
   return ['cpu result']
 class FakeOrt:
  __version__='1.0'
+ SessionOptions=SimpleNamespace
  def __init__(self,fail_init=False):self.calls=[];self.fail_init=fail_init
  def get_available_providers(self):return ['CUDAExecutionProvider','CPUExecutionProvider']
  def InferenceSession(self,path,sess_options,providers):
   self.calls.append(providers)
+  self.last_options=sess_options
   if self.fail_init and providers[0]=='CUDAExecutionProvider':raise RuntimeError('cuda init failure')
   return FakeSession(providers,fail=providers[0]=='CUDAExecutionProvider')
 
@@ -44,3 +47,12 @@ class HardwareDispatchTests(unittest.TestCase):
    ort=FakeOrt(init)
    with patch.dict('os.environ',{'MANGA_ACCEL':'auto'}),patch('manga_ai.hardware.platform.system',return_value='Linux'),patch('manga_ai.hardware.platform.machine',return_value='x86_64'):
     sess=create_session(ort,'model',None,'ctd');self.assertEqual(sess.run(None,{}),['cpu result']);self.assertEqual(ort.calls[-1],['CPUExecutionProvider']);self.assertTrue(SESSION_REPORTS['ctd']['fallback'])
+ def test_low_ram_limits_ort_arenas_and_threads(self):
+  ort=FakeOrt()
+  opts=SimpleNamespace(intra_op_num_threads=4,inter_op_num_threads=3,enable_cpu_mem_arena=True,enable_mem_pattern=True)
+  with patch('manga_ai.hardware.total_physical_memory_bytes',return_value=20*1024**3),patch.dict('os.environ',{'MANGA_ACCEL':'cpu'}):
+   create_session(ort,'model',opts,'lama')
+  self.assertIs(ort.last_options,opts)
+  self.assertFalse(opts.enable_cpu_mem_arena)
+  self.assertFalse(opts.enable_mem_pattern)
+  self.assertEqual((opts.intra_op_num_threads,opts.inter_op_num_threads),(2,1))

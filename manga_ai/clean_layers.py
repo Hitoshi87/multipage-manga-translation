@@ -156,10 +156,11 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id):
     if not overlay_path:
         return {}
     ids=list(dict.fromkeys(result.get('applied', [])))
+    reconstructed = set(result.get('art_inpaint_ids', ())) | set(result.get('tone_restore_ids', ()))
     eligible=[regions_by_id[rid] for rid in ids if rid in regions_by_id
               and regions_by_id[rid].get('detector')=='ai_balloon'
               and regions_by_id[rid].get('auto_clean') is True
-              and rid not in result.get('art_inpaint_ids', [])]
+              and rid not in reconstructed]
     if not eligible:
         return {}
     root=Path(manifest_path).resolve().parent

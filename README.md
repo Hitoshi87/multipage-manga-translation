@@ -95,11 +95,13 @@ Windows dùng `.venv\Scripts\python.exe`. Lệnh kiểm tra model, checksum, kh�
 
 1. Mở Photoshop, chạy `Photoshop_Typeset.jsx`. Tab đầu tiên là **Tự động (khuyên dùng)**. Dòng **Sẽ chạy** cho biết đúng engine và model nào được dùng (nhận diện, Baberu OCR, engine xoá chữ, model dịch); có thể chọn engine khác ở ô **Engine xoá chữ**.
 2. Cài font trong `assets/fonts/` vào máy (Pangolin là font mặc định của tab này) rồi mở lại Photoshop. Điền **Host**, **Tên model** và **API key** (key chỉ cần dán một lần, được lưu trên máy này và xoá khỏi ô sau khi lưu).
-3. Bấm **Chọn thư mục truyện** (JPG, PNG hoặc PSD, mỗi trang một file), kiểm tra tên bộ truyện. Kết quả mặc định lưu vào `_MangaTypesetter/` cạnh thư mục truyện; bấm **Đổi thư mục lưu kết quả** để chọn nơi khác.
-4. Bấm **Chỉ thử 3 trang** trước. Máy làm thử 3 trang rải trong tập, rồi báo có nên chạy cả tập không. Nếu ổn, bấm **Bắt đầu** để chạy cả tập; có thể làm việc khác, Photoshop sẽ báo khi xong.
+3. Bấm **Chọn thư mục truyện** (JPG, PNG hoặc PSD, mỗi trang một file), kiểm tra tên bộ truyện. Dùng **Chọn trang…** để chọn một dải bằng **Shift** hoặc chọn trang rời bằng **⌘** trên Mac hay **Ctrl** trên Windows. **Dùng cả thư mục** bỏ giới hạn. Bấm **Đổi thư mục lưu kết quả** để đổi nơi lưu.
+4. Bấm **Chỉ thử tối đa 3 trang** để thử trong phạm vi đã chọn, hoặc bấm **Bắt đầu** để chạy thử rồi xử lý phạm vi đó.
 5. Kết quả nằm trong `_MangaTypesetter/` cạnh thư mục truyện: mỗi trang một Adobe Photoshop PDF giữ layer (nhóm `CLEAN — từng bubble` và `TYPESET — Tiếng Việt`), cùng báo cáo `BAO_CAO.html` liệt kê chỗ cần xem. Bấm **Rà soát nhanh** để sửa từng bong bóng ngay trong Photoshop.
 
 Nếu Photoshop dừng giữa chừng, mở lại Photoshop và script, chọn đúng thư mục ảnh gốc, cùng thư mục kết quả và cấu hình dịch trước đó, rồi bấm **Chạy cả chương ngay** để tiếp tục không chạy lại ba trang thử. Giữ nguyên ảnh gốc, project JSON, log `draft_*.json`, thư mục `work/` và các file đã xuất. Trang đã ghi log và có PDF/PSD hợp lệ được bỏ qua; trang lỗi, chưa đủ mapping hoặc có file xuất bị hỏng sẽ được thử lại. File xuất dở có thể còn lại dưới tên cũ, kết quả thử lại có thể mang hậu tố `_1`. Log có bản sao `.bak` để phục hồi nếu lần ghi log bị gián đoạn. Việc kiểm tra PDF chỉ xác nhận dấu đầu/cuối file, không đảm bảo mọi nội dung bên trong đều hợp lệ.
+
+Khi chọn riêng các trang, PDF/PSD, log và báo cáo được lưu trong thư mục con `trang_da_chon_…` ở nơi lưu kết quả. Chọn lại đúng các trang và nơi lưu để tiếp tục hoặc mở **Rà soát nhanh**.
 
 Trên macOS có nút **Chạy dài tự phục hồi (macOS)** để chạy trực tiếp cả chương bằng bộ giám sát độc lập. Đóng tất cả tài liệu Photoshop trước khi bấm. Để tiếp tục một lượt cũ, chọn đúng thư mục ảnh và thư mục kết quả trước đó; script tự dùng lại cấu hình dịch và engine clean đã lưu trong project, thông báo cấu hình trước khi chạy. Script lưu cấu hình không chứa API key, xuất và ghi checkpoint theo nhóm tối đa bốn trang, sau đó đóng và mở lại Photoshop để giải phóng bộ nhớ tích tụ. Bộ giám sát lấy mẫu RAM thường trú của Photoshop; nếu vượt ngưỡng bằng 35% RAM vật lý (giới hạn trong khoảng 1–6 GiB), script hoàn tất và ghi checkpoint trang hiện tại, khởi động lại Photoshop rồi giảm nhóm tiếp theo còn một trang; nhóm tăng dần lại khi tải thấp. Sau crash cũng thử lại từng trang, tối đa ba lần thoát liên tiếp tại cùng nhóm. Các trị số RAM và ngưỡng được ghi trong `supervisor_status.json`. Thư mục trạng thái được hiển thị khi bắt đầu: xem thêm `progress.json`, `supervisor.log`; mở `Dung.command` để yêu cầu dừng an toàn. Nếu trạng thái là `needs_attention`, danh sách `pending_pages` cho biết trang lỗi, thiếu mapping hoặc file xuất không hợp lệ; kiểm tra và chạy lại để thử tiếp. Không tắt máy hoặc xóa thư mục project, `work/` trong lúc chạy.
 
@@ -143,6 +145,10 @@ Font comic mẫu và giấy phép: [assets/fonts](assets/fonts/README.md).
 **Style theo bộ truyện:** tạo preset riêng, nhập JSON style TypeR và tự chọn cách xuống dòng theo điểm bố cục khi typeset. Rà soát nhanh cho phép xem và chọn phương án khác. Xem [hướng dẫn style và xuống dòng](docs/runtime/lettering_styles.md).
 
 **Văn phong và xưng hô:** lưu quy tắc theo cặp nhân vật cho từng bộ truyện, dùng lại qua các vol và kiểm tra ngữ cảnh thêm sau mỗi nhóm dịch mới trong tab Tự động (tốn thêm lượt API). Xem [hướng dẫn ngữ cảnh và xưng hô](docs/runtime/dialogue_continuity.md).
+
+**Kiểm tra tích hợp khi dịch:** lượt mới dùng lượt kiểm tra sẵn có để biên tập nghĩa, văn phong và xưng hô; tự lưu bản đối chiếu Nhật–Việt nháp–Việt sửa theo bóng thoại. Xem [quy trình và bản lưu song ngữ](docs/runtime/integrated_review.md).
+
+**Rà vol đã dịch bằng API:** nút **Rà xưng hô vol đã dịch (API)** đọc project hiện có, lưu tiến độ từng nhóm, cho xem câu cũ → câu sửa, chọn hàng loạt và áp dụng vào bản sao PDF/PSD có layer chữ. Xem [hướng dẫn rà xưng hô sau dịch](docs/runtime/address_review.md).
 
 ## 7. Chọn phần cứng và tối ưu hiệu năng
 

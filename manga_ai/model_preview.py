@@ -27,8 +27,21 @@ def model_path(name):
     return path
 
 
-@lru_cache(maxsize=2)
 def ort_session(name):
+    return lama_session() if name == 'lama' else detector_session(name)
+
+
+@lru_cache(maxsize=2)
+def detector_session(name):
+    return _load_ort_session(name)
+
+
+@lru_cache(maxsize=1)
+def lama_session():
+    return _load_ort_session('lama')
+
+
+def _load_ort_session(name):
     import onnxruntime as ort
     opts = ort.SessionOptions()
     # LaMa has larger convolutions; four CPU threads benchmark faster on M4.
@@ -181,6 +194,8 @@ def lama_infer(rgb, mask):
 
 def lama_clean(rgb, mask, cancel=None):
     from .clean_refinement import local_inpaint
+    from .worker_daemon import release_detectors_for_inpaint
+    release_detectors_for_inpaint()
     return local_inpaint(rgb, mask, lama_infer, cancel)
 
 
@@ -211,6 +226,8 @@ def create_clean(rgb, method, use_lama=False, cancel=None, protect_faces=False, 
             reconstructed = lama_clean(result, remaining, cancel)
         elif backend == 'aot':
             from .aot_inpaint import infer
+            from .worker_daemon import release_detectors_for_inpaint
+            release_detectors_for_inpaint()
             reconstructed = local_inpaint(result, remaining, infer, cancel)
         else:
             reconstructed = np.full_like(rgb, 255)

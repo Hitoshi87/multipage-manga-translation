@@ -1,0 +1,67 @@
+/* One edit/export pass for layout, font sizes, names and punctuation. */
+var MTABatchEditor=(function(){
+    function choose(config){
+        var settings=new File(Folder.userData.fsName+'/MangaTypesetterLite/batch_editor.json'),saved={};
+        try{if(settings.exists)saved=MJSON.parse(MTA.read(settings));else{
+            var legacy=new File(Folder.userData.fsName+'/MangaTypesetterLite/name_replacements.json');
+            if(legacy.exists){var prior=MJSON.parse(MTA.read(legacy));saved=prior.names?prior:{names:prior};}
+        }}catch(_){}
+        var d=new Window('dialog','Sửa PDF/PSD hàng loạt');d.orientation='column';d.alignChildren='fill';
+        var tabs=d.add('tabbedpanel');tabs.preferredSize=[730,490];
+        var layoutTab=tabs.add('tab',undefined,'Khung / font / giãn dòng'),namesTab=tabs.add('tab',undefined,'Tên / dấu câu');
+        layoutTab.alignChildren=namesTab.alignChildren='fill';tabs.selection=layoutTab;
+        var layout=layoutTab.add('checkbox',undefined,'Chỉnh lại khung chữ, cỡ font và giãn dòng');layout.value=saved.layout!==false;
+        var line=layoutTab.add('group');var auto=line.add('checkbox',undefined,'Giãn dòng tự động');auto.value=saved.autoLeading!==false;
+        line.add('statictext',undefined,'Giãn dòng thủ công (%):');var leading=line.add('edittext',undefined,String(Math.round((saved.leading||1.3)*100)));leading.characters=5;
+        layoutTab.add('statictext',undefined,'Cỡ chữ là pt Photoshop thực tế, không phải px chuẩn. Font không khai báo giữ giới hạn cỡ hiện tại.');
+        var shrink=layoutTab.add('checkbox',undefined,'Cho phép co tối đa 20% khi câu không vừa (bỏ chọn để giữ đúng cỡ đã đặt)');shrink.value=saved.allowShrink===true;
+        var fonts=layoutTab.add('listbox',undefined,[]);fonts.preferredSize=[690,190];var sizes=[];
+        function refresh(){fonts.removeAll();for(var i=0;i<sizes.length;i++)fonts.add('item',sizes[i].font+' — '+sizes[i].size+' pt');}
+        for(var i=0;i<(saved.fontSizes||[]).length;i++)sizes.push(saved.fontSizes[i]);refresh();
+        var fontRow=layoutTab.add('group'),font=fontRow.add('dropdownlist',undefined,config.fontNames);font.preferredSize.width=380;font.selection=0;
+        var point=fontRow.add('edittext',undefined,'18');point.characters=6;fontRow.add('statictext',undefined,'pt');
+        var fontActions=layoutTab.add('group'),set=fontActions.add('button',undefined,'Thêm / cập nhật font'),remove=fontActions.add('button',undefined,'Bỏ font đã chọn');
+        set.onClick=function(){try{if(!font.selection)throw Error('Chọn font');var size=Number(point.text.replace(',','.'));if(!isFinite(size)||size<1||size>500)throw Error('Cỡ font cần từ 1 đến 500 pt');
+            var id=config.fontIds[font.selection.index],found=false;for(var i=0;i<sizes.length;i++)if(sizes[i].font===id){sizes[i].size=size;found=true;}if(!found)sizes.push({font:id,size:size});refresh();}catch(e){alert(e.message);}};
+        remove.onClick=function(){if(fonts.selection){sizes.splice(fonts.selection.index,1);refresh();}};
+        fonts.onChange=function(){if(!fonts.selection)return;var item=sizes[fonts.selection.index];point.text=String(item.size);for(var i=0;i<config.fontIds.length;i++)if(config.fontIds[i]===item.font)font.selection=i;};
+        namesTab.add('statictext',undefined,'Tối đa 5 cặp tên; để trống nếu không đổi tên. Giữ kiểu HOA/thường.');
+        var rows=[];for(var j=0;j<5;j++){
+            var row=namesTab.add('group'),item=(saved.names||[])[j]||{};row.add('statictext',undefined,String(j+1));
+            var from=row.add('edittext',undefined,item.from||'');from.characters=18;row.add('statictext',undefined,'→');
+            var to=row.add('edittext',undefined,item.to||'');to.characters=18;row.add('statictext',undefined,'Bỏ phần sau:');var tail=row.add('edittext',undefined,item.dropAfter||'');tail.characters=12;
+            rows.push({from:from,to:to,tail:tail});
+        }
+        var dots=namesTab.add('checkbox',undefined,'Chuẩn hóa dấu ba chấm: ...... / … / …… → đúng ...');dots.value=saved.normalizeDots!==false;
+        var strip=namesTab.add('checkbox',undefined,'Bỏ hậu tố có gạch nối: -san, -kun, -chan…');strip.value=saved.stripHonorifics===true;
+        var all=namesTab.add('checkbox',undefined,'Bỏ hậu tố cho mọi tên, kể cả ngoài 5 cặp');all.value=saved.allNames===true;
+        function sync(){auto.enabled=shrink.enabled=fonts.enabled=font.enabled=point.enabled=set.enabled=remove.enabled=layout.value;leading.enabled=layout.value&&!auto.value;all.enabled=strip.value;}
+        layout.onClick=auto.onClick=strip.onClick=sync;sync();
+        var scopeRow=d.add('group');scopeRow.add('statictext',undefined,'Phạm vi');
+        var scope=scopeRow.add('dropdownlist',undefined,['Cả thư mục','Chọn file PDF/PSD','Theo số trang']);
+        scope.selection=0;
+        var range=scopeRow.add('edittext',undefined,'');range.characters=24;
+        range.helpTip='Nhập số trang theo tên file, ví dụ 152, 155-160, 193.';
+        scopeRow.add('statictext',undefined,'Ví dụ: 152, 155-160, 193');
+        var rescue=d.add('checkbox',undefined,'Tự sửa lỗi: cân lại dòng, cho co chữ tối đa 40%; lưu các vùng sửa được');rescue.value=saved.repairFailures!==false;
+        rescue.helpTip='Cỡ đã đặt là ưu tiên. Vùng vẫn không vừa được giữ nguyên và báo trong log; các vùng sửa được vẫn được lưu.';
+        var overwrite=d.add('checkbox',undefined,'Ghi đè trực tiếp PDF/PSD gốc — không lưu bản sao kết quả');overwrite.value=false;
+        var note=d.add('statictext',undefined,'Mặc định lưu trong SUA_HANG_LOAT. Mỗi file chỉ xuất một lần sau khi thực hiện mọi thao tác.',{multiline:true});note.preferredSize=[710,40];
+        overwrite.onClick=function(){note.text=overwrite.value?'File gốc sẽ được thay thế. Bật Tự sửa lỗi để lưu phần đã sửa; vùng lỗi còn lại giữ nguyên và có log.':'Mặc định lưu trong SUA_HANG_LOAT. Mỗi file chỉ xuất một lần sau khi thực hiện mọi thao tác.';};
+        var buttons=d.add('group'),start=buttons.add('button',undefined,'Chọn thư mục và chạy');buttons.add('button',undefined,'Hủy',{name:'cancel'});var result=null;
+        scope.onChange=function(){
+            range.enabled=scope.selection.index===2;
+            start.text=scope.selection.index===1?'Chọn file và chạy':'Chọn thư mục và chạy';
+        };scope.onChange();
+        start.onClick=function(){try{var names=[];for(var k=0;k<rows.length;k++)names.push({from:rows[k].from.text,to:rows[k].to.text,dropAfter:rows[k].tail.text});
+            var pageRanges=scope.selection.index===2?MTARepair.parsePageRanges(range.text):null;
+            result=MTARepair.batchOptions({layout:layout.value,names:names,fontSizes:sizes,autoLeading:auto.value,leading:Number(leading.text.replace(',','.'))/100,
+                allowShrink:shrink.value,normalizeDots:dots.value,stripHonorifics:strip.value,allNames:all.value,overwrite:overwrite.value,repairFailures:rescue.value});
+            var remembered={};for(var key in result)remembered[key]=result[key];remembered.overwrite=false;
+            MTA.mkdir(settings.parent.fsName);MTA.writeCheckpoint(settings,MJSON.stringify(remembered));
+            result.pickFiles=scope.selection.index===1;result.pageRanges=pageRanges;d.close(1);
+        }catch(e){alert(e.message);}};
+        return d.show()===1?result:null;
+    }
+    return {choose:choose};
+})();

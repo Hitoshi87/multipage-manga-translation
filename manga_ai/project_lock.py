@@ -10,7 +10,7 @@ import time
 
 
 @contextmanager
-def project_lock(project, cancel=None, poll=0.2):
+def project_lock(project, cancel=None, poll=0.2, *, timeout=None):
     path = Path(project).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + '.lock')
@@ -41,11 +41,14 @@ def project_lock(project, cancel=None, poll=0.2):
                     return False
             def release():
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        deadline = time.monotonic() + timeout if timeout is not None else None
         while True:
             if cancel and Path(cancel).exists():
                 raise RuntimeError('Đã hủy trong khi chờ worker trước kết thúc.')
             if acquire():
                 break
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError('Hết thời gian chờ khóa worker')
             time.sleep(poll)
         try:
             yield

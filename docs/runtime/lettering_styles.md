@@ -64,3 +64,21 @@ Thay bộ style không tự dàn lại file đã xuất hoặc trang được ch
 ## Kiểm chứng
 
 Các test Node kiểm tra chuyển đổi JSON TypeR/native, đơn vị, font thiếu, vai trò, cách ly bộ truyện, thao tác lưu/hủy, bản chụp style khi rà soát, tự chọn phương án, thử phương án khác khi phép đo loại, giữ nội dung và cách xuống dòng. Python và JavaScript có kiểm tra tương đương kết quả xếp hạng. Đã kiểm tra native trên Photoshop 2025/macOS với ba trang thử, 12 vùng chữ: đặt gọn hai câu bị tràn ở bóng hẹp, sửa giãn dòng, giữ layer chưa clean ở trạng thái ẩn và lưu lại PDF giữ layer. Chưa xác nhận trên toàn bộ font/phiên bản Photoshop hoặc Windows.
+
+### Sửa bản xuất cũ có nhật ký batch
+
+Nút **Sửa PDF/PSD hàng loạt: khung / font / giãn dòng / 5 tên / dấu câu** trong tab **3. Typeset & xuất** gộp hai nút chỉnh khung và đổi tên trước đây. Chấp nhận cả `draft_*.json` và `batch_*.json`. Chọn thư mục chứa PSD/PDF cùng nhật ký, ví dụ `Final`. Cần giữ các manifest gốc trong `work/pages` để xác định hình bóng thoại; PDF cần còn layer chữ.
+
+Bản sửa mặc định nằm trong thư mục con `SUA_HANG_LOAT`. Mỗi file được mở một lần, chạy các thao tác đã chọn rồi xuất một lần; không gọi API dịch.
+
+Trong **Phạm vi**, chọn **Cả thư mục**, **Chọn file PDF/PSD** để chọn một hoặc nhiều file trong cùng thư mục, hoặc **Theo số trang** và nhập dạng `152, 155-160, 193`. Số trang được đọc từ đầu tên file, chẳng hạn `0152_typeset.pdf` hoặc `page_152.psd`. Nếu có cả PDF và PSD mang cùng số trang, chế độ theo số trang xử lý cả hai. Chế độ chọn file cho phép chọn chính xác một định dạng. Tool đối chiếu phạm vi với checkpoint trước khi sửa.
+
+- **Khung / font / giãn dòng:** thêm font vào bảng và nhập cỡ **pt Photoshop thực tế**. Cỡ 18 pt giữ ý nghĩa 18 pt ở mọi DPI, không phải 18 px trên trang chuẩn. Font không có trong bảng dùng cỡ hiện tại làm giới hạn trên khi cân lại khung. Khi tắt Tự sửa lỗi, giữ đúng cỡ đã nhập; bật co chữ để cho phép giảm tối đa 20% khi bóng hẹp. Câu không vừa vẫn được giữ nguyên và ghi lỗi. Giãn dòng tự động hoặc nhập 50–300% cỡ chữ cho giãn dòng thủ công.
+- **Tên / dấu câu:** tối đa 5 cặp tên, chỉ thay trọn tên, giữ HOA/thường, không thay dây chuyền. Có thể bỏ phần tên sau và hậu tố có gạch nối như trước. Chuẩn hóa `......`, `…`, `……` thành đúng ba ký tự `...`; giữ dấu chấm đơn và nội dung placeholder/markup.
+- **Ghi đè trực tiếp:** bật checkbox trong mỗi lần chạy để thay chính PDF/PSD đầu vào, không tạo thư mục kết quả bản sao. Lựa chọn ghi đè không tự bật lại từ cấu hình đã lưu. Tool xuất file tạm hợp lệ trước khi thay file gốc; nếu sao chép lỗi sẽ phục hồi bản gốc. Khi tắt Tự sửa lỗi, trang có bất kỳ vùng lỗi nào không bị ghi đè một phần. Khi gặp sự cố ổ đĩa, log chỉ đường dẫn file rollback để phục hồi; không tự xóa file phục hồi nếu chưa thay thành công.
+
+**Tự sửa lỗi** mặc định bật: nếu cỡ ưu tiên không vừa, tool thử cân dòng và co xuống tối đa 40% so với cỡ đích; giữ giãn dòng yêu cầu trước, chỉ chuyển sang tự động nếu vẫn không vừa. Cỡ trong bảng khi bật mục này là cỡ ưu tiên, không phải bắt buộc. Lỗi số đo do style cũ được thử chuẩn hóa lại trên layer sao chép, giữ font và hiệu ứng gốc. Không rút lời dịch hoặc mở rộng qua artwork.
+
+Khi bật Tự sửa lỗi, trang có một vài vùng chưa xử lý được vẫn lưu các vùng thành công; vùng lỗi giữ nguyên và trang mang trạng thái `needs_attention`. Tắt mục này để dùng hành vi chặt chẽ cũ: trang có lỗi không ghi đè. File không sửa được vùng nào vẫn được giữ nguyên. Hộp kết quả phân biệt số file đã lưu, số vùng tự sửa lỗi và số file còn cần xem log; số file đã lưu không đồng nghĩa mọi vùng đều đã được sửa.
+
+`batch_edit_log.json` ghi thao tác, cấu hình, số tên/dấu chấm đã đổi, các vùng tự phục hồi (`recovered`) và các vùng cần xem lại. Chạy lại cùng cấu hình tiếp tục từ checkpoint; chế độ ghi đè lưu dấu thời gian sau khi thay file để không lặp các trang đã xong. Log cũ được đọc với tùy chọn tự sửa lỗi mặc định, giữ các trang đã hoàn tất để chỉ thử lại phần lỗi. Thay tên/dấu câu ở đây tác động layer trong PDF/PSD; chưa tự đồng bộ lời thoại về project dịch AI. Muốn giữ cách chia dòng/cỡ của font có style phức tạp, nên chạy thử vài trang bằng chế độ bản sao trước.

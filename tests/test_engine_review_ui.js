@@ -8,17 +8,21 @@ const source = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
 const reviewSource = source.slice(source.indexOf('        function review('), source.indexOf('        function prepareClean('));
 
 function runReview(engineId, scenario) {
-    const controls = [], calls = [], files = {};
+    const controls = [], calls = [], files = {}, removed = [];
     let dialog, accepted = false, context;
-    function File(path) { this.fsName = path; this.exists = !path.includes('/masks/'); }
+    function File(path) { this.fsName = path; this.name = path.split('/').pop(); this.exists = !path.includes('/masks/'); this.remove = () => removed.push(path); }
     function control(type, text) {
         const c = {type, text: typeof text === 'string' ? text : '', children: [], items: [],
-            value: false, enabled: true, preferredSize: {}, size: [200, 200], image: {size: [200, 200]}, layout: {layout() {}},
+            value: false, enabled: true, preferredSize: {}, size: [400, 200], image: {size: [200, 200]}, layout: {layout() {}},
             add(type, _, text) { const child = control(type, text); this.children.push(child); return child; },
             removeAll() { this.items = []; this.selection = null; },
             addEventListener(event, fn) { this[event] = fn; }, update() {},
             close(value) { accepted = value === 1; },
-            show() { scenario({find, list: find('listbox'), picture: find('image'), calls, context}); return accepted ? 1 : 0; }
+            show() {
+                this.visible = true;
+                scenario({find, list: find('listbox'), picture: find('image'), calls, context});
+                return accepted ? 1 : 0;
+            }
         };
         let selection = null;
         Object.defineProperty(c, 'selection', {
@@ -46,7 +50,7 @@ function runReview(engineId, scenario) {
         alert(message) { throw Error(message); },
         rpc(payload) {
             calls.push(payload);
-            if (payload.operation === 'preview') return {preview: '/page/preview.png'};
+            if (payload.operation === 'preview') return {preview: '/page/preview-' + calls.length + '.png'};
             return {preview: '/page/clean.png', experimental: engineId !== 'baseline', blocked: {}, applied: ['B001']};
         }
     });
@@ -62,10 +66,10 @@ function runReview(engineId, scenario) {
     `, context);
     files['/page/manifest.json'] = vm.runInContext('MJSON.stringify(data)', context);
     vm.runInContext('review(s, [], true)', context);
-    return {mapping: JSON.parse(vm.runInContext('MJSON.stringify(s.mapping)', context)), calls};
+    return {mapping: JSON.parse(vm.runInContext('MJSON.stringify(s.mapping)', context)), calls, removed};
 }
 
-let result = runReview('1107', ({find, list, picture, context}) => {
+let result = runReview('1107', ({find, list, picture, calls}) => {
     const clean = find('checkbox', 'Clean vùng này');
     assert.strictEqual(clean.value, true, 'Baseline rejection must not uncheck 1107');
     assert.strictEqual(clean.enabled, true, 'Missing baseline mask must not lock 1107 opt-out');
@@ -73,14 +77,19 @@ let result = runReview('1107', ({find, list, picture, context}) => {
     clean.value = false;
     // The ScriptUI double deliberately does not emit onChange for a programmatic
     // list selection; clicking the preview must still commit the old region.
-    picture.mousedown({clientX: 150, clientY: 50});
+    assert.strictEqual(calls[0].selected, 'B001');
+    picture.click({clientX: 90, clientY: 50});
+    assert.strictEqual(list.selection.index, 0, 'Clicks in the letterbox must be ignored');
+    picture.click({clientX: 250, clientY: 50});
     assert.strictEqual(list.selection.index, 1);
+    assert.strictEqual(calls[1].selected, 'B002', 'Render the same region that the click selected');
     list.selection = 0; list.onChange();
     assert.strictEqual(clean.value, false, 'Image navigation lost explicit opt-out');
     find('checkbox', 'Tôi đã kiểm tra').value = true;
     find('button', 'Áp dụng').onClick();
 });
 assert.strictEqual(result.mapping[0].clean, false);
+assert.deepStrictEqual(result.removed, ['/page/preview-1.png', '/page/preview-2.png', '/page/preview-3.png']);
 assert(result.mapping.every(m => m.force === false), 'Imported legacy force must be stripped for every region');
 
 result = runReview('1107', ({find, calls}) => {

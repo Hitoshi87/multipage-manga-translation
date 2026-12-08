@@ -19,16 +19,22 @@ class SourceBundleTests(unittest.TestCase):
     def test_includes_runtime_metadata_and_portable_checks_only(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('README.md', 'manga_ai/engines/flat_finish.py', 'models/manifest.json',
-                         'scripts/core.jsxinc', 'scripts/lettering_styles.jsxinc', 'scripts/style_manager.jsxinc', 'scripts/dialogue_policy.jsxinc',
+            for name in ('README.md', 'Photoshop_ApplyAddressReview.jsx', 'manga_ai/engines/flat_finish.py', 'models/manifest.json',
+                         'scripts/core.jsxinc', 'scripts/lettering_styles.jsxinc', 'scripts/style_manager.jsxinc',
+                         'scripts/dialogue_policy.jsxinc', 'scripts/address_review.jsxinc', 'scripts/redraw_tools.jsxinc',
+                         'scripts/batch_editor.jsxinc',
                          'tests/test_contract.py', 'tests/photoshop_engine_smoke.jsx',
                          'docs/validation/photoshop-smoke.example.json'):
                 self.put(root, name)
             expected = {p.relative_to(root).as_posix() for p in bundle.source_files(root)}
-            self.assertEqual(len(expected), 10)
+            self.assertEqual(len(expected), 14)
             self.assertIn('scripts/lettering_styles.jsxinc', expected)
             self.assertIn('scripts/style_manager.jsxinc', expected)
             self.assertIn('scripts/dialogue_policy.jsxinc', expected)
+            self.assertIn('scripts/address_review.jsxinc', expected)
+            self.assertIn('scripts/redraw_tools.jsxinc', expected)
+            self.assertIn('scripts/batch_editor.jsxinc', expected)
+            self.assertIn('Photoshop_ApplyAddressReview.jsx', expected)
             self.assertIn('models/manifest.json', expected)
             self.assertIn('tests/photoshop_engine_smoke.jsx', expected)
 

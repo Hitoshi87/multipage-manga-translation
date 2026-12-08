@@ -1,0 +1,105 @@
+/* Redraw tools operate on the active document and its Photoshop selection. */
+var MTARedrawTools = (function () {
+    function install(options) {
+        var root=options.root, rpc=options.rpc, tick=options.tick, run=options.run,
+            selectedDoc=options.selectedDoc, coverRedraw=options.coverButton, titleRedraw=options.titleButton,
+            invalidate=options.invalidate, closeWindow=options.closeWindow;
+        function redrawCover(doc) {
+            app.activeDocument=doc;
+            var bounds;
+            try { bounds=doc.selection.bounds; }
+            catch (_) { throw Error('Dùng Rectangular Marquee khoanh sát chữ trên bìa trước khi mở script.'); }
+            var box=[Math.max(0,Math.floor(bounds[0].as('px'))),Math.max(0,Math.floor(bounds[1].as('px'))),
+                     Math.min(Math.round(doc.width.as('px')),Math.ceil(bounds[2].as('px'))),
+                     Math.min(Math.round(doc.height.as('px')),Math.ceil(bounds[3].as('px')))];
+            if(Math.min(box[2]-box[0],box[3]-box[1])<9)throw Error('Vùng chọn phải rộng và cao ít nhất 9 px.');
+            var folder=MTA.mkdir(root.fsName+'/work/cover_redraw/'+MTA.unique());
+            try {
+                tick('Đang tách chữ và phục hồi nền bìa…',20);
+                var input=MTA.snapshot(doc,folder);
+                var result=rpc({operation:'cover_redraw',input:input.fsName,out:folder.fsName,bounds:box});
+                if(!result.changed_pixels){tick('Chưa xác định được chữ trắng hoặc màu nổi. Hãy khoanh sát một cụm chữ.',100);return false;}
+                var dialog=new Window('dialog','Xem thử redraw chữ bìa');
+                dialog.add('statictext',undefined,'Bên trái là ảnh gốc. Kiểm tra nền và nét vẽ bên phải trước khi áp dụng.');
+                dialog.add('image',undefined,new File(result.preview));
+                var buttons=dialog.add('group');
+                buttons.add('button',undefined,'Hủy',{name:'cancel'});
+                buttons.add('button',undefined,'Thêm layer redraw',{name:'ok'});
+                if(dialog.show()!==1)return false;
+                var before=doc.activeHistoryState, applyName='MTAApplyCoverRedraw';
+                var previous=$.global[applyName], applied=false, callbackError=null, patchDoc=null;
+                try {
+                    patchDoc=app.open(new File(result.overlay));
+                    app.activeDocument=doc;
+                    $.global[applyName]=function(){
+                        try {MTA.duplicateOverlay(doc,patchDoc,'REDRAW — Chữ bìa');applied=true;}
+                        catch(e){callbackError=e;}
+                    };
+                    doc.suspendHistory('Redraw chữ bìa','$.global.'+applyName+'()');
+                    if(callbackError)throw callbackError;
+                    if(!applied)throw Error('Photoshop chưa thêm layer redraw.');
+                } catch(e){
+                    try{app.activeDocument=doc;doc.activeHistoryState=before;}catch(_){}
+                    throw e;
+                } finally {
+                    $.global[applyName]=previous;
+                    if(patchDoc)patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    app.activeDocument=doc;
+                }
+                tick('Đã thêm layer REDRAW — Chữ bìa.',100);
+                return true;
+            } finally {
+                var files=['input.png','cover_overlay.png','cover_preview.png'];
+                for(var i=0;i<files.length;i++){try{(new File(folder.fsName+'/'+files[i])).remove();}catch(_){}}
+                try{folder.remove();}catch(_){}
+            }
+        }
+        coverRedraw.onClick=function(){run(function(){if(redrawCover(selectedDoc()))invalidate();});};
+        titleRedraw.onClick=function(){run(function(){
+            var doc=selectedDoc(), bounds;
+            app.activeDocument=doc;
+            try{bounds=doc.selection.bounds;}catch(_){throw Error('Khoanh tên chương bằng Lasso hoặc Marquee trước khi mở script.');}
+            var dialog=new Window('dialog','Redraw tiêu đề từ vùng chọn');
+            dialog.add('statictext',undefined,'Khoanh phần tên chương, chừa chữ và số MENU. Kết quả nằm trên layer riêng.');
+            var choices=dialog.add('group');
+            choices.add('button',undefined,'Content-Aware Fill',{name:'ok'});
+            var detect=choices.add('button',undefined,'Lọc chữ đen trên nền sáng');
+            var remove=choices.add('button',undefined,'Remove Tool');
+            remove.helpTip='Chuẩn bị layer có mask bảo vệ, rồi quét chữ bằng cọ Remove trong Photoshop.';
+            choices.add('button',undefined,'Hủy',{name:'cancel'});
+            detect.onClick=function(){dialog.close(2);};
+            remove.onClick=function(){dialog.close(3);};
+            var choice=dialog.show();
+            if(choice===3){
+                MTA.prepareTitleRemove(doc);
+                invalidate();
+                alert('Đã tạo nhóm REDRAW — Remove tiêu đề. Trong thanh Remove Tool, chọn Generative AI off và bỏ Create new layer. Quét riêng chữ Nhật trên layer Nét Remove. Vùng chọn và mask bảo vệ phần còn lại.');
+                closeWindow();
+                return;
+            }
+            if(choice!==1 && choice!==2)return;
+            var contours=null, paper=null;
+            if(choice===2){
+                var box=[Math.max(0,Math.floor(bounds[0].as('px'))),Math.max(0,Math.floor(bounds[1].as('px'))),
+                         Math.min(Math.round(doc.width.as('px')),Math.ceil(bounds[2].as('px'))),
+                         Math.min(Math.round(doc.height.as('px')),Math.ceil(bounds[3].as('px')))];
+                var folder=MTA.mkdir(root.fsName+'/work/title_redraw/'+MTA.unique()), input=null;
+                try{
+                    tick('Đang tìm nét chữ đen trong vùng chọn…',20);
+                    input=MTA.snapshot(doc,folder);
+                    var found=rpc({operation:'title_contours',input:input.fsName,bounds:box});
+                    contours=found.contours;paper=found.paper;
+                }finally{
+                    if(input){try{input.remove();}catch(_){}}
+                    try{folder.remove();}catch(_){}
+                }
+                if(!contours || !contours.length){tick('Nền hoặc nét chữ chưa đủ rõ. Hãy khoanh sát chữ và chọn Remove Tool hoặc Content-Aware Fill.',100);return;}
+            }
+            tick('Photoshop đang phục hồi nền tiêu đề…',45);
+            MTA.redrawTitleSelection(doc,contours,paper);
+            invalidate();
+            tick('Đã tạo layer REDRAW — Tiêu đề.',100);
+        });};
+    }
+    return {install:install};
+}());

@@ -59,7 +59,7 @@ class ProviderRobustnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'API upstream temporarily unavailable'):
             self._call([body])
 
-    def _call(self, bodies, retries=1):
+    def _call(self, bodies, retries=1, thinking='default', requests=None):
         import io
         import os
         from unittest import mock
@@ -70,12 +70,28 @@ class ProviderRobustnessTests(unittest.TestCase):
             def __exit__(self, *a): return False
 
         queue = list(bodies)
-        profile = {'key_env': 'TEST_KEY', 'model': 'm', 'max_tokens': 10, 'json_mode': False, 'thinking': 'default',
+        profile = {'key_env': 'TEST_KEY', 'model': 'm', 'max_tokens': 10, 'json_mode': False, 'thinking': thinking,
                    'base_url': 'http://x', 'retries': retries, 'timeout': 5}
+
+        def respond(request, **kwargs):
+            if requests is not None:
+                requests.append(json.loads(request.data))
+            return Resp(queue.pop(0))
+
         with mock.patch.dict(os.environ, {'TEST_KEY': 'k'}), \
-                mock.patch.object(providers, 'urlopen', side_effect=lambda *a, **k: Resp(queue.pop(0))), \
+                mock.patch.object(providers, 'urlopen', side_effect=respond), \
                 mock.patch.object(providers.time, 'sleep'):
             return providers.openai_compatible(profile, 'sys', {})
+
+    def test_max_effort_is_only_sent_when_selected(self):
+        good = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': 'ok'}}]}).encode()
+        requests = []
+        self._call([good], thinking='adaptive_max', requests=requests)
+        self._call([good], thinking='adaptive', requests=requests)
+        self.assertEqual(requests[0]['thinking'], {'type': 'adaptive'})
+        self.assertEqual(requests[0]['reasoning_effort'], 'max')
+        self.assertEqual(requests[1]['thinking'], {'type': 'adaptive'})
+        self.assertNotIn('reasoning_effort', requests[1])
 
     def test_malformed_response_is_retried_then_succeeds(self):
         good = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': 'ok'}}]}).encode()

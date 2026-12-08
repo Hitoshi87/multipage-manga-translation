@@ -89,11 +89,13 @@ class GroupingTest(unittest.TestCase):
         self.assertTrue(all(not r['flags'] for r in rows))
 
     def test_prior_readings_carries_past_furigana_without_future_leakage(self):
-        g1={'id':'g1','targets':[{'id':'s1','jp':'久人さん','ruby':[{'base':'久人','reading':'かずと','status':'verified'}]}],
+        g1={'id':'g1','status':'completed','targets':[{'id':'s1','jp':'久人さん','ruby':[{'base':'久人','reading':'かずと','status':'verified'}]}],
             'context':[],'results':[{'id':'s1','source_evidence':{'furigana':[{'base':'味沢','reading':'あいざわ'}]}}]}
-        g2={'id':'g2','targets':[{'id':'s2','jp':'久人の料理と味沢の言葉'}],'context':[],'results':[]}
-        g3={'id':'g3','targets':[{'id':'s3','jp':'船木さん','ruby':[{'base':'船木','reading':'ふなき','status':'verified'}]}],'context':[],'results':[]}
-        run={'groups':[g1,g2,g3]}
-        readings=prior_readings(run,g2)
+        pending={'id':'pending','status':'pending','targets':[{'id':'pending','jp':'船木','ruby':[{'base':'船木','reading':'ふなき'}]}]}
+        g2={'id':'g2','targets':[{'id':'s2','jp':'久人の料理と味沢の言葉と船木'}],'context':[],'results':[]}
+        g3={'id':'g3','status':'completed','targets':[{'id':'s3','jp':'船木さん','ruby':[{'base':'船木','reading':'ふなき','status':'verified'}]}],'context':[],'results':[]}
+        state={'pages':[{'ordinal':i,'segments':g['targets']} for i,g in enumerate([g1,pending,g2,g3])]}
+        run={'groups':[g3,pending,g2,g1]}
+        readings=prior_readings(state,run,g2)
         self.assertEqual([(r['base'],r['reading']) for r in readings],[('久人','かずと'),('味沢','あいざわ')])
-        self.assertEqual(prior_readings(run,g1),[])
+        self.assertEqual(prior_readings(state,run,g1),[])

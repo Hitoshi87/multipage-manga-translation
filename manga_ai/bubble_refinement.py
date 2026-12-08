@@ -402,7 +402,10 @@ def lobe_candidates(rgb, candidate):
     mask = candidate['interior']
     contour = max(cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], key=cv2.contourArea)
     hull = cv2.convexHull(contour, returnPoints=False)
-    defects = cv2.convexityDefects(contour, hull) if len(hull) >= 4 else None
+    try:
+        defects = cv2.convexityDefects(contour, hull) if len(hull) >= 4 else None
+    except cv2.error:
+        return []
     if defects is None:
         return []
     deep = sorted((v[0] for v in defects if v[0][3]/256 > max(12, min(w,h)*.04)), key=lambda v:-v[3])[:4]

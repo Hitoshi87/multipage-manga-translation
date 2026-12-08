@@ -25,9 +25,22 @@ def _run_guarded_worker(argv: list[str]) -> int:
     except (ValueError, IndexError):
         return main(argv)
 
+    if '--prefer-daemon' in argv:
+        argv = [arg for arg in argv if arg != '--prefer-daemon']
+        from manga_ai.daemon_client import offer_job
+        try:
+            if offer_job(Path(__file__), req_path, res_path):
+                return 0
+        except OSError:
+            # If ownership cannot be established, do not risk duplicate work.
+            if req_path.parent.joinpath('worker.claim').exists():
+                return 0
     env = os.environ.copy()
     env["MTA_WORKER_INNER"] = "1"
     cancel_path = req_path.parent / "cancel"
+    if cancel_path.exists():
+        write_json(res_path, {"ok": False, "error": "Đã hủy", "type": "ValueError"})
+        return 1
     last_rc = 1
     for attempt in range(2):
         proc = subprocess.run([sys.executable, __file__, *argv], env=env)

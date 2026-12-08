@@ -11,6 +11,7 @@ from PIL import Image
 from .engine import check_cancel,read_image,render_clean,save_image
 from .io import checked_mapping,read_json,validate_manifest
 from .text_recovery import outline_interior
+from .tone_screentone import restore_gradient, restore_screentone
 
 
 def _local_glyph_mask(rgb,region,base,detections):
@@ -57,9 +58,11 @@ def render(manifest_path,mapping,cancel=None,preview=False):
     original=read_image(root/'original.png')
     result=render_clean(manifest_path,mapping,cancel,preview=True)
     skipped=set(result['skipped']);regions={r['id']:r for r in manifest['regions']}
-    selected=[m['id'] for m in mapping if m['clean'] and m['id'] in skipped]
+    selected = [m['id'] for m in mapping if m['clean'] and m['id'] in skipped
+                and regions[m['id']].get('clean_method') != 'review_only'
+                and regions[m['id']].get('ocr_status') != 'unconfirmed']
     with Image.open(result['overlay']) as im:overlay=np.asarray(im.convert('RGBA')).copy()
-    risk=[];art_mask=np.zeros(original.shape[:2],np.uint8)
+    risk=[];tone_ids=[];art_mask=np.zeros(original.shape[:2],np.uint8)
     if selected:
         check_cancel(cancel);base,detections=detailed_mask(original,'ctd',cancel)
         for rid in selected:
@@ -70,12 +73,31 @@ def render(manifest_path,mapping,cancel=None,preview=False):
                 if other['id']==rid or other['id'] in selected:continue
                 ox,oy,ow,oh=other['box'];candidate[oy:oy+oh,ox:ox+ow]=0
             if not np.any(candidate):continue
-            art_mask=np.maximum(art_mask,candidate);risk.append(rid)
+            region = regions[rid]
+            x, y, w, h = region['box']
+            patch = np.s_[y:y+h, x:x+w]
+            # The wide LaMa halo is useful for synthesis. For a background
+            # match, use the tighter detector support and validate around it.
+            support = cv2.dilate((base[patch] > 0).astype(np.uint8), np.ones((5, 5), np.uint8))
+            local_mask = candidate[patch] & support
+            interior = outline_interior(region)
+            restored = restore_gradient(original[patch], local_mask, interior)
+            if restored is None:
+                restored = restore_screentone(original[patch], local_mask, interior)
+            if restored is not None:
+                target = overlay[patch]
+                active = (local_mask > 0) & (target[:, :, 3] == 0) & np.any(restored != original[patch], axis=2)
+                target[active, :3] = restored[active]
+                target[active, 3] = 255
+                tone_ids.append(rid)
+            else:
+                art_mask=np.maximum(art_mask,candidate);risk.append(rid)
     if risk:
         reconstructed=lama_clean(original,art_mask,cancel);active=(art_mask>0)&(overlay[:,:,3]==0)
         overlay[active,:3]=reconstructed[active];overlay[active,3]=255
     path=root/('trial_art_draft_overlay.png' if preview else 'art_draft_overlay.png');save_image(path,overlay)
-    return {'overlay':str(path),'applied':result['applied']+risk,'skipped':[x for x in result['skipped'] if x not in risk],
-            'blocked':{k:v for k,v in result['blocked'].items() if k not in risk},
-            'skip_reason_codes':{k:v for k,v in result.get('skip_reason_codes',{}).items() if k not in risk},
-            'art_inpaint_ids':risk,'review_required':True,'manifest':str(manifest_path)}
+    restored_ids = set(tone_ids + risk)
+    return {'overlay':str(path),'applied':result['applied']+tone_ids+risk,'skipped':[x for x in result['skipped'] if x not in restored_ids],
+            'blocked':{k:v for k,v in result['blocked'].items() if k not in restored_ids},
+            'skip_reason_codes':{k:v for k,v in result.get('skip_reason_codes',{}).items() if k not in restored_ids},
+            'art_inpaint_ids':risk,'tone_restore_ids':tone_ids,'review_required':True,'manifest':str(manifest_path)}

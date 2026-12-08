@@ -92,7 +92,7 @@ def finish_result(result, manifest_path, regions_by_id):
     if not overlay:
         return result
     try:
-        skip = set(result.get('art_inpaint_ids', []))
+        skip = set(result.get('art_inpaint_ids', ())) | set(result.get('tone_restore_ids', ()))
         shapes = {rid: regions_by_id[rid].get('shape') for rid in result.get('applied', [])
                   if rid in regions_by_id and regions_by_id[rid].get('detector') in ('ai_balloon', 'hybrid_closed_balloon')}
         changed = finish_overlay(Path(manifest_path).resolve().parent / 'original.png', overlay, shapes, skip)

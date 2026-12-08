@@ -14,7 +14,7 @@ import time
 from . import service
 
 PERMANENT = ('Chưa có API key', 'API HTTP 4', 'Nguồn đã thay đổi', 'Nguồn hoặc profile', 'Profile đã thay đổi',
-             'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Không tìm thấy')
+             'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn', 'Không tìm thấy')
 SYSTEMIC = ('Chưa có API key', 'API HTTP 401', 'API HTTP 403', 'Đã hủy',
             'API upstream temporarily unavailable', 'Upstream temporarily unavailable, please retry.')
 
@@ -38,7 +38,8 @@ def _failed_attempts(group):
 
 
 def _recorded_failures(group):
-    return sum(1 for a in group.get('attempts', []) if a.get('status') == 'failed')
+    return sum(1 for field in ('attempts', 'prior_attempts')
+               for a in group.get(field, []) if a.get('status') == 'failed')
 
 
 def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=None, cancel=None,
@@ -108,6 +109,9 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
     run = next((r for r in state['runs'] if r['id'] == run_id), None)
     if not run:
         raise ValueError('Không tìm thấy run')
+    if run.get('streaming') and state['profiles'][-1]['revision'] != run['profile_revision']:
+        if service.refresh_stream_profile(run, service.effective_profile(state, run)):
+            service.save(path, state)
     if retry_parked:
         unparked = False
         for group in run['groups']:

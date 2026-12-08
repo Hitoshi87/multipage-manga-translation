@@ -54,8 +54,12 @@ def openai_compatible(profile, system, payload):
     temperature = profile.get('temperature', 0.2)  # low: the same name must come out the same on every run; None omits it
     if temperature is not None:
         body['temperature'] = float(temperature)
-    if profile['thinking'] != 'default':
-        body['thinking'] = {'type':profile['thinking']}
+    thinking = profile['thinking']
+    if thinking == 'adaptive_max':
+        body['thinking'] = {'type': 'adaptive'}
+        body['reasoning_effort'] = 'max'
+    elif thinking != 'default':
+        body['thinking'] = {'type': thinking}
     request = Request(profile['base_url'].rstrip('/') + '/chat/completions',
                       data=json.dumps(body,ensure_ascii=False).encode(),
                       headers={'Content-Type':'application/json','Authorization':'Bearer '+key}, method='POST')
@@ -67,7 +71,24 @@ def openai_compatible(profile, system, payload):
             raise ValueError('Đã hết thời gian thử API; tiếp tục nhóm sau')
         try:
             with urlopen(request, timeout=min(int(profile['timeout']), max(1,remaining))) as response:
-                raw = response.read(8 * 1024 * 1024 + 1)
+                chunks = []
+                length = 0
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('API response exceeded deadline')
+                    try:
+                        response.fp.raw._sock.settimeout(min(int(profile['timeout']), remaining))
+                    except AttributeError:
+                        pass
+                    chunk = response.read1(min(65536, 8 * 1024 * 1024 + 1 - length))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    length += len(chunk)
+                    if length > 8 * 1024 * 1024:
+                        break
+                raw = b''.join(chunks)
             if len(raw) > 8 * 1024 * 1024:
                 raise ValueError('Response API vượt giới hạn 8 MiB')
             try:

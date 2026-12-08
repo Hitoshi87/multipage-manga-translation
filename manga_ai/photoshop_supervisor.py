@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 
 from .io import read_json, write_json
+from .hardware import default_volume_batch_size, total_physical_memory_bytes
 
 try:
     import fcntl
@@ -40,11 +41,8 @@ def process_alive(pid, app_path):
 
 def physical_memory_limit_kib():
     """Conservative RSS warning threshold; it is not a hard memory limit."""
-    try:
-        size = int(subprocess.check_output(['/usr/sbin/sysctl', '-n', 'hw.memsize'], text=True, timeout=5).strip())
-        return max(1024 * 1024, min(6 * 1024 * 1024, int(size * .35 / 1024)))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 4 * 1024 * 1024
+    size = total_physical_memory_bytes()
+    return max(1024 * 1024, min(6 * 1024 * 1024, int(size * .35 / 1024))) if size else 4 * 1024 * 1024
 
 
 def process_rss_kib(pid):
@@ -80,7 +78,7 @@ def application_literal(app_path):
 
 
 def launch_attempt(app_path, wrapper, *, started=None, cancel=None, pid=None, startup_timeout=120,
-                   pressure=None, memory_limit_kib=None):
+                   pressure=None, memory_limit_kib=None, progress=None, stall_timeout=600):
     script = '''on run argv
     with timeout of 2147483647 seconds
         tell application APP_LITERAL to do javascript (item 1 of argv)
@@ -93,8 +91,12 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
     process = subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.monotonic() + startup_timeout
     timed_out = False
+    stalled = False
     peak_rss_kib, next_sample, next_system_sample = 0, 0, 0
     min_system_free_percent = None
+    progress_path = Path(progress) if progress else None
+    last_progress_mtime = progress_path.stat().st_mtime if progress_path and progress_path.exists() else None
+    last_progress_at = time.monotonic()
     while process.poll() is None:
         now = time.monotonic()
         if pid is not None and now >= next_sample:
@@ -105,6 +107,14 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
             if free is not None:
                 min_system_free_percent = free if min_system_free_percent is None else min(min_system_free_percent, free)
             next_system_sample = now + 10
+        if progress_path is not None and progress_path.exists():
+            try:
+                mtime = progress_path.stat().st_mtime
+                if last_progress_mtime is None or mtime > last_progress_mtime:
+                    last_progress_mtime = mtime
+                    last_progress_at = now
+            except OSError:
+                pass
         if pressure is not None and ((memory_limit_kib and peak_rss_kib >= memory_limit_kib) or
                                      (min_system_free_percent is not None and min_system_free_percent < 20)):
             try:
@@ -113,6 +123,10 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
                 pass  # The next batch still shrinks from the measured peak.
         has_started = started.exists()
         if (not has_started and cancel.exists()) or (pid is not None and not process_alive(pid, app_path)):
+            process.terminate()
+            break
+        if has_started and stall_timeout and (now - last_progress_at) >= stall_timeout:
+            stalled = True
             process.terminate()
             break
         if not has_started and time.monotonic() >= deadline:
@@ -131,6 +145,7 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
         stdout, stderr = process.communicate()
     result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     result.startup_timed_out = timed_out
+    result.stalled = stalled
     result.peak_rss_kib = peak_rss_kib
     result.min_system_free_percent = min_system_free_percent
     return result
@@ -175,9 +190,17 @@ def start_photoshop(app_path, timeout=120):
     others = [p for p in photoshop_processes() if p[1] != app_path]
     if others:
         raise RuntimeError('Có Photoshop khác đang chạy; không tự mở thêm phiên bản.')
-    opened = subprocess.run(['/usr/bin/open', '-a', app_path], capture_output=True, text=True)
-    if opened.returncode:
-        raise RuntimeError('Không mở được Photoshop: ' + opened.stderr.strip())
+    opened = None
+    for attempt in range(4):
+        opened = subprocess.run(['/usr/bin/open', '-a', app_path], capture_output=True, text=True)
+        if opened.returncode == 0:
+            break
+        # macOS LaunchServices can return -600 (procNotFound) immediately after
+        # Photoshop exits while the previous instance is still unregistering.
+        if attempt < 3:
+            time.sleep(2 * (attempt + 1))
+    if opened is None or opened.returncode:
+        raise RuntimeError('Không mở được Photoshop: ' + (opened.stderr.strip() if opened else ''))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         processes = [p for p in photoshop_processes() if p[1] == app_path]
@@ -271,8 +294,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
     pid, app_path = select_process()
     status_path = directory / 'supervisor_status.json'
     cancel_path = directory / 'cancel'
+    batch_cap = default_volume_batch_size()
     state = {'state': 'starting', 'cursor': 0, 'crashes': 0, 'total_crashes': 0, 'app': app_path,
-             'batch_size': 4, 'memory_limit_kib': physical_memory_limit_kib(),
+             'batch_size': batch_cap, 'memory_limit_kib': physical_memory_limit_kib(),
              'peak_photoshop_rss_kib': 0}
     low_memory_batches = 0
     launch_failures = 0
@@ -334,7 +358,8 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         write_json(status_path, state)
         credential_before = credential_version(job.get('profile', {}).get('key_env', 'MANGA_TRANSLATION_API_KEY'))
         result = launch_attempt(app_path, bootstrap, started=started, cancel=cancel_path, pid=pid,
-                                pressure=pressure, memory_limit_kib=state['memory_limit_kib'])
+                                pressure=pressure, memory_limit_kib=state['memory_limit_kib'],
+                                progress=job.get('progress'))
         peak = max(0, int(getattr(result, 'peak_rss_kib', 0) or 0))
         min_free = getattr(result, 'min_system_free_percent', None)
         state['last_photoshop_rss_kib'] = peak
@@ -346,6 +371,8 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         write_json(status_path, state)
         if getattr(result, 'startup_timed_out', False):
             raise RuntimeError('Photoshop chưa bắt đầu script sau 120 giây; có thể đang chờ hộp thoại. Đã dừng và giữ checkpoint.')
+        if getattr(result, 'stalled', False):
+            raise RuntimeError('Photoshop không có tiến độ mới trong 10 phút; có thể bị treo hoặc chờ hộp thoại. Đã dừng an toàn tại checkpoint để bạn kiểm tra và chạy tiếp.')
         response = None
         if attempt_path.exists():
             try:
@@ -390,10 +417,10 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             if peak >= state['memory_limit_kib'] or (min_free is not None and min_free < 20):
                 state['batch_size'] = 1
                 low_memory_batches = 0
-            elif peak and state['batch_size'] < 4:
+            elif peak and state['batch_size'] < batch_cap:
                 low_memory_batches += 1
                 if low_memory_batches >= 2:
-                    state['batch_size'] = min(4, state['batch_size'] * 2)
+                    state['batch_size'] = min(batch_cap, state['batch_size'] * 2)
                     low_memory_batches = 0
             else:
                 low_memory_batches = 0
@@ -401,10 +428,21 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             write_json(status_path, state)
             if process_alive(pid, app_path):
                 quit_empty(app_path)
-                deadline = time.monotonic() + 60
-                while process_alive(pid, app_path) and time.monotonic() < deadline:
+                deadline = time.monotonic() + 25
+                alive = process_alive(pid, app_path)
+                while alive and time.monotonic() < deadline:
                     sleep(1)
-                if process_alive(pid, app_path):
+                    alive = process_alive(pid, app_path)
+                if alive:
+                    quit_empty(app_path)
+                    deadline = time.monotonic() + 35
+                    alive = process_alive(pid, app_path)
+                    while alive and time.monotonic() < deadline:
+                        sleep(1)
+                        alive = process_alive(pid, app_path)
+                if alive:
+                    if peak < state['memory_limit_kib'] and (min_free is None or min_free >= 25) and javascript_barrier(app_path):
+                        continue
                     raise RuntimeError('Photoshop chưa thoát; không khởi chạy bản thứ hai.')
             if cancel_path.exists():
                 state.update(state='cancelled')

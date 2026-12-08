@@ -33,7 +33,7 @@ var MTADialogue=(function(){
         var policy=field('Quy tắc xưng hô theo chiều người nói → người nghe',current.address_policy,true);
         policy.helpTip='Ví dụ: A nói với B: A xưng tớ, gọi B là cậu. B nói với A: B xưng tôi, gọi A là cậu. Chỉ ghi quan hệ bạn đã xác nhận; không áp một cặp cho mọi nhân vật.';
         var glossary=field('Tên nhân vật / thuật ngữ đã chốt',current.glossary,true);
-        var review=d.add('checkbox',undefined,'Kiểm tra lại ngữ cảnh/xưng hô sau mỗi nhóm (thêm 1 lượt API)');review.value=current.dialogue_review;
+        var review=d.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');review.value=current.dialogue_review;
         d.add('statictext',undefined,'Lưu cho vol/project mới. Lượt đang tiếp tục giữ quy tắc cũ để tránh thay cấu hình giữa chừng.');
         var message=d.add('statictext',undefined,'');message.characters=85;
         var buttons=d.add('group');buttons.alignment='right';var ok=buttons.add('button',undefined,'Lưu');buttons.add('button',undefined,'Hủy',{name:'cancel'});

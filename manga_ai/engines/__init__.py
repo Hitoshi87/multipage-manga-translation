@@ -29,7 +29,9 @@ def list_engines():
     for d in _ENGINES.values():
         row=asdict(d);row['api_version']=API_VERSION;row['missing_models']=[p for p in d.required_models if not (ROOT/p).is_file()];row['ready']=not row['missing_models'];rows.append(row)
     from ..ui_capabilities import ui_features
-    return {'api_version':API_VERSION,'engines':rows,'default':'baseline','ui_features':ui_features()}
+    from ..hardware import default_volume_batch_size
+    return {'api_version':API_VERSION,'engines':rows,'default':'baseline','ui_features':ui_features(),
+            'default_batch_size': default_volume_batch_size()}
 
 
 def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version=None):

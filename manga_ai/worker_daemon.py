@@ -1,0 +1,385 @@
+"""Memory-bounded localhost worker daemon for Photoshop RPC jobs.
+
+Avoids repeated Python + numpy/cv2/onnxruntime cold-start overhead across pages
+while enforcing strict stage-exclusive model eviction on <=20 GiB RAM machines.
+"""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .daemon_client import claim_job
+from .hardware import is_low_memory_machine, windows_memory
+from .io import read_json, write_json
+from .worker_heartbeat import heartbeat
+
+SCAN_CACHES = (
+    ('manga_ai.balloon_ai', 'session'),
+    ('manga_ai.baberu_ocr', 'sessions'),
+    ('manga_ai.magi_layout', 'model'),
+    ('manga_ai.alignment_assist', 'runtime'),
+)
+CLEAN_CACHES = (
+    ('manga_ai.model_preview', '_mask_model'),
+)
+SHARED_CACHES = (
+    ('manga_ai.comic_text_ai', 'session'),
+    ('manga_ai.model_preview', 'detector_session'),
+    ('manga_ai.head_protection', 'session'),
+)
+
+SCAN_OPERATIONS = frozenset((
+    'scan', 'ocr_assist', 'translation_auto_ocr_page',
+    'translation_ocr_crop', 'translation_ocr_suggest_batch', 'alignment_suggest',
+))
+CLEAN_OPERATIONS = frozenset((
+    'run_engine', 'clean', 'clean_1107', 'model_preview', 'model_batch_clean', 'region_shadow_preview',
+))
+HEAVY_INPAINT_CACHES = (
+    ('manga_ai.model_preview', 'lama_session'),
+    ('manga_ai.aot_inpaint', 'session'),
+)
+
+MAX_DAEMON_RSS_KIB = int(1.2 * 1024 * 1024)
+
+
+def current_rss_kib() -> int:
+    try:
+        from .photoshop_supervisor import process_rss_kib
+        if sys.platform == 'darwin':
+            return process_rss_kib(os.getpid())
+    except Exception:
+        pass
+    if Path('/proc/self/statm').is_file():
+        try:
+            pages = int(Path('/proc/self/statm').read_text(encoding='ascii').split()[1])
+            return pages * (os.sysconf('SC_PAGE_SIZE') // 1024)
+        except Exception:
+            return 0
+    if sys.platform == 'win32':
+        return windows_memory()[2] // 1024
+    return 0
+
+
+def system_memory_tight() -> bool:
+    try:
+        if sys.platform == 'darwin':
+            from .photoshop_supervisor import system_free_percent
+            free = system_free_percent()
+            return free is not None and free < 25
+        if sys.platform == 'win32':
+            total, available, _ = windows_memory()
+        else:
+            info = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
+            total, available = (int(info[key].split()[0]) for key in ('MemTotal', 'MemAvailable'))
+        return total > 0 and available / total < .25
+    except (OSError, ValueError, KeyError, AttributeError):
+        return False
+    return False
+
+
+def should_constrain_memory() -> bool:
+    return (
+        is_low_memory_machine(20)
+        or current_rss_kib() >= MAX_DAEMON_RSS_KIB
+        or system_memory_tight()
+    )
+
+
+def _clear_targets(targets) -> list[str]:
+    cleared = []
+    for mod_name, attr_name in targets:
+        module = sys.modules.get(mod_name)
+        if module is None:
+            continue
+        fn = getattr(module, attr_name, None)
+        cache_clear = getattr(fn, 'cache_clear', None)
+        if callable(cache_clear):
+            info = fn.cache_info() if hasattr(fn, 'cache_info') else None
+            cache_clear()
+            if info is None or info.currsize > 0:
+                cleared.append(f'{mod_name}.{attr_name}')
+    return cleared
+
+
+def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool = False) -> dict:
+    """Evict cached model sessions according to stage or full release."""
+    cleared = []
+    if keep_stage is None:
+        cleared.extend(_clear_targets(SCAN_CACHES + CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
+    elif keep_stage == 'scan':
+        cleared.extend(_clear_targets(CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
+    elif keep_stage == 'clean':
+        cleared.extend(_clear_targets(SCAN_CACHES + SHARED_CACHES))
+    if release_heavy_inpaint:
+        for name in _clear_targets(HEAVY_INPAINT_CACHES):
+            if name not in cleared:
+                cleared.append(name)
+    if cleared:
+        gc.collect()
+    return {'released': cleared, 'keep_stage': keep_stage}
+
+
+def release_detectors_for_inpaint():
+    if should_constrain_memory() and _clear_targets(SCAN_CACHES + CLEAN_CACHES + SHARED_CACHES):
+        gc.collect()
+
+
+def stage_for_operation(operation: str | None) -> str | None:
+    if not isinstance(operation, str):
+        return None
+    if operation in SCAN_OPERATIONS:
+        return 'scan'
+    if operation in CLEAN_OPERATIONS:
+        return 'clean'
+    return None
+
+
+class MemoryBudgetTracker:
+    """Tracks the active model stage inside the daemon and evicts opposing stages."""
+
+    def __init__(self):
+        self.active_stage: str | None = None
+        self.constrained = False
+        self.accel = None
+        self.last_pressure_check = -float('inf')
+
+    def _release_under_pressure(self):
+        if self.active_stage is None or time.monotonic() - self.last_pressure_check < 2:
+            return []
+        self.last_pressure_check = time.monotonic()
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight():
+            self.active_stage = None
+            return release_models()['released']
+        return []
+
+    def before_dispatch(self, operation: str | None, accel='auto') -> list[str]:
+        released = []
+        if self.accel is not None and self.accel != accel:
+            released = release_models()['released']
+            self.active_stage = None
+        self.accel = accel
+        if operation == 'release_models':
+            self.active_stage = None
+            return released
+        stage = stage_for_operation(operation)
+        if stage is None:
+            return released + self._release_under_pressure()
+        constrained = should_constrain_memory()
+        if constrained and (self.active_stage != stage or not self.constrained):
+            released.extend(release_models(keep_stage=stage)['released'])
+        self.constrained = constrained
+        self.active_stage = stage
+        return released
+
+    def after_dispatch(self, operation: str | None) -> list[str]:
+        stage = stage_for_operation(operation)
+        if stage is None:
+            return self._release_under_pressure()
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or (not self.constrained and system_memory_tight()):
+            self.active_stage = None
+            return release_models(None)['released']
+        if stage == 'clean':
+            released = _clear_targets(HEAVY_INPAINT_CACHES)
+            if released:
+                gc.collect()
+            return released
+        return []
+
+
+def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudgetTracker) -> int:
+    from .cli import dispatch
+    started = time.monotonic()
+    log_path = request_path.parent / 'worker.log'
+
+    def worker_log(message: str):
+        try:
+            with log_path.open('a', encoding='utf-8') as log:
+                log.write(message + '\n')
+        except OSError:
+            pass
+
+    with heartbeat(request_path.parent / 'heartbeat'):
+        operation = 'unknown'
+        try:
+            request = read_json(request_path)
+            request['cancel'] = str(request_path.with_name('cancel'))
+            operation = str(request.get('operation', 'unknown'))[:80]
+            worker_log('Daemon worker bắt đầu: ' + operation)
+            if request_path.with_name('cancel').exists():
+                raise ValueError('Đã hủy')
+            accel = str(request.get('accel') or 'auto').lower()
+            os.environ['MANGA_ACCEL'] = accel
+            tracker.before_dispatch(operation, accel)
+            result = dispatch(request)
+            response = {'ok': True, 'result': result}
+            code = 0
+        except Exception as exc:
+            worker_log(traceback.format_exc())
+            response = {'ok': False, 'error': str(exc), 'type': type(exc).__name__}
+            code = 1
+        finally:
+            try:
+                tracker.after_dispatch(operation)
+            except Exception:
+                pass
+        worker_log('Daemon worker kết thúc: ' + str(code) + '; thời gian ' + str(round(time.monotonic() - started, 1)) + ' giây')
+    write_json(response_path, response)
+    return code
+
+
+def serve_daemon(state_path: Path, *, host: str = '127.0.0.1', port: int = 0, idle_timeout: float = 120.0, ready_event: threading.Event | None = None) -> int:
+    if host != '127.0.0.1':
+        raise ValueError('Worker daemon chỉ được phép lắng nghe trên 127.0.0.1')
+    state_path = Path(state_path).resolve()
+    jobs_root = (state_path.parent / 'jobs').resolve()
+    token = secrets.token_hex(24)
+    tracker = MemoryBudgetTracker()
+    exec_lock = threading.Lock()
+    meta_lock = threading.Lock()
+    state = {'last_activity': time.monotonic(), 'active_jobs': 0, 'stopping': False}
+
+    def touch():
+        with meta_lock:
+            state['last_activity'] = time.monotonic()
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 3
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _send_json(self, status: int, body: dict):
+            raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            auth = self.headers.get('Authorization', '')
+            return secrets.compare_digest(auth, f'Bearer {token}')
+
+        def do_GET(self):
+            if not self._authorized():
+                self._send_json(403, {'ok': False, 'error': 'Forbidden'})
+                return
+            if self.path == '/health':
+                touch()
+                self._send_json(200, {'ok': True, 'pid': os.getpid()})
+                return
+            self._send_json(404, {'ok': False, 'error': 'Not found'})
+
+        def do_POST(self):
+            if not self._authorized():
+                self._send_json(403, {'ok': False, 'error': 'Forbidden'})
+                return
+            if self.path == '/shutdown':
+                with meta_lock:
+                    if state['active_jobs']:
+                        self._send_json(409, {'ok': False, 'error': 'Worker đang xử lý'})
+                        return
+                    state['stopping'] = True
+                self._send_json(200, {'ok': True, 'stopping': True})
+                threading.Thread(target=server.shutdown, daemon=True).start()
+                return
+            if self.path != '/enqueue':
+                self._send_json(404, {'ok': False, 'error': 'Not found'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if length <= 0 or length > 65536:
+                    self._send_json(413, {'ok': False, 'error': 'Payload không hợp lệ'})
+                    return
+                payload = json.loads(self.rfile.read(length).decode('utf-8'))
+                req_file = Path(payload['request']).resolve()
+                res_file = Path(payload['response']).resolve()
+                job = req_file.parent
+                if (job.parent != jobs_root or req_file.name != 'request.json' or
+                        res_file != job / 'response.json' or not req_file.is_file()):
+                    self._send_json(422, {'ok': False, 'error': 'Đường dẫn job không hợp lệ'})
+                    return
+            except Exception as exc:
+                self._send_json(400, {'ok': False, 'error': str(exc)})
+                return
+
+            with meta_lock:
+                if state['stopping']:
+                    self._send_json(503, {'ok': False, 'error': 'Daemon đang dừng'})
+                    return
+                if not claim_job(req_file):
+                    self._send_json(409, {'ok': False, 'error': 'Job đã có worker'})
+                    return
+                state['active_jobs'] += 1
+                state['last_activity'] = time.monotonic()
+
+            def runner():
+                try:
+                    with exec_lock:
+                        touch()
+                        run_job_files(req_file, res_file, tracker)
+                finally:
+                    with meta_lock:
+                        state['active_jobs'] = max(0, state['active_jobs'] - 1)
+                        state['last_activity'] = time.monotonic()
+
+            threading.Thread(target=runner, name='manga-daemon-job', daemon=True).start()
+            self._send_json(202, {'ok': True, 'accepted': True})
+
+    server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    actual_port = server.server_address[1]
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(state_path, {
+        'schema': 2,
+        'pid': os.getpid(),
+        'host': '127.0.0.1',
+        'port': actual_port,
+        'token': token,
+        'python': str(Path(sys.executable).resolve()),
+        'started_at': time.time(),
+    })
+    try:
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+    if ready_event is not None:
+        ready_event.set()
+
+    def watchdog():
+        while True:
+            time.sleep(min(1.0, max(0.05, idle_timeout / 4.0)))
+            with meta_lock:
+                if state['stopping']:
+                    return
+                idle = time.monotonic() - state['last_activity']
+                busy = state['active_jobs'] > 0
+            if not busy and idle >= idle_timeout:
+                with meta_lock:
+                    if state['active_jobs'] == 0 and time.monotonic() - state['last_activity'] >= idle_timeout:
+                        state['stopping'] = True
+                        server.shutdown()
+                        return
+
+    threading.Thread(target=watchdog, name='manga-daemon-watchdog', daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+        try:
+            if state_path.is_file():
+                saved = read_json(state_path)
+                if saved.get('token') == token:
+                    state_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0

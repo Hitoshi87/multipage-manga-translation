@@ -1,5 +1,12 @@
 const fs=require('fs'), vm=require('vm'), assert=require('assert');
 const source=fs.readFileSync('Photoshop_Typeset.jsx','utf8');
+const core=fs.readFileSync('scripts/core.jsxinc','utf8');
+function useVolumeSources(context){
+  const mock=context.MTA;
+  vm.runInContext(core,context);
+  mock.volumeSourceFiles=context.MTA.volumeSourceFiles;
+  context.MTA=mock;
+}
 const names=/var controls = \[([\s\S]*?)\];/.exec(source)[1].split(',').map(s=>s.trim());
 const ctx={console,busy:false,cancelled:false,state:{},docs:[{}],pendingPages:[],uiFeatures:{},
     engineNote:{},advancedNote:{},close:{},win:{update(){}},alert(s){throw Error(s);}};
@@ -47,7 +54,7 @@ ctx.ensureState=()=>({engine:ctx.engines[1],manifestPath:'page/manifest.json',da
 ctx.selectedEngine=()=>ctx.engines[1];ctx.tick=()=>true;
 ctx.rpc=q=>{requests.push(JSON.parse(JSON.stringify(q)));return {engine_id:'1107',version:'1107-shadow-0.2',review_ids:['B002'],skipped:['B002']};};
 ctx.showEnginePreview=r=>{shown=r;};
-vm.runInContext(source.slice(source.indexOf('        previewEngine.onClick='),source.indexOf('        testModel.onClick =')),ctx);
+vm.runInContext(source.slice(source.indexOf('        previewEngine.onClick='),source.indexOf('        MTARedrawTools.install(')),ctx);
 ctx.previewEngine.onClick();
 assert.strictEqual(requests.length,1);assert.strictEqual(requests[0].operation,'run_engine');
 assert.strictEqual(requests[0].engine_id,'1107');assert.strictEqual(requests[0].engine_version,'1107-shadow-0.2');
@@ -91,7 +98,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
   assert(source.includes("operation:'translation_env_check'"));
   assert(source.indexOf('var chk=easyEnvCheck();')<source.indexOf('var inputFiles=easyFiles()'),'environment is checked before any work');
   for(const label of ['Engine xoá chữ:','Kiểm tra môi trường','Đổi thư mục lưu kết quả','Sẽ chạy:'])assert(source.includes(label),label);
-  assert(source.includes("var out=MTA.mkdir(easyOutFolder().fsName)"));
+  assert(source.includes("var out=MTA.mkdir(easyOutFolder(sourceKey).fsName)"));
   assert(source.includes('easyEngineChoice.selection?easyEngineChoice.selection.index:0'));
   console.log('Automatic tab environment, engine and output folder PASS');
 }
@@ -105,7 +112,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
   assert(source.includes('inputFolder=f;sourceInfo.text=f.fsName'), 'automatic folder also feeds the chapter button');
   assert(source.includes('syncEasyFolder(selected)'), 'the chapter folder also updates the automatic tab');
   const chosen={fsName:'/manga/new',name:'new'};
-  const folderCtx={easyChoose:{},sourceInfo:{},Folder:{selectDialog:()=>chosen},syncEasyFolder:f=>{folderCtx.easyFolder=f;}};
+  const folderCtx={easyChoose:{},easyPickPages:{},sourceInfo:{},Folder:{selectDialog:()=>chosen},syncEasyFolder:f=>{folderCtx.easyFolder=f;}};
   vm.createContext(folderCtx);
   vm.runInContext(source.slice(source.indexOf('        easyChoose.onClick='),source.indexOf('        easyReport.onClick=')),folderCtx);
   folderCtx.easyChoose.onClick();
@@ -120,25 +127,67 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
   assert.notStrictEqual(key,ctx.MTA.sourceProjectKey('/a',[inputs[0],file('/a/002.png',200,3000)]),'modified files use a separate project');
   assert(source.includes("'/project_'+sourceKey+'.json'"),'full volume is scoped to its source files');
   assert(!source.includes('if(pf.exists)pf.remove()'),'sample runs do not erase existing projects');
-  assert(source.includes('Chưa chạy cả tập.'),'sample-only completion must not imply the chapter already started');
   assert(source.includes('openReview(projectFile.fsName,out)'),'review opens the current input project');
   {
+    let action='apply',dialog,list,buttons;
+    function Window(){
+      buttons={};
+      dialog={add(type,_,label,options){
+        if(type==='listbox'){
+          assert.strictEqual(options.multiselect,true);
+          list={items:[],preferredSize:[],add(_,text){const item={text,index:this.items.length};this.items.push(item);return item;}};
+          return list;
+        }
+        if(type==='group')return {add(_,unused,text){return buttons[text]={};}};
+        return {text:label};
+      },close(code){this.code=code;},show(){
+        assert.deepStrictEqual(Array.from(list.selection,item=>item.text),['153.png']);
+        if(action==='apply'){
+          list.selection=[list.items[0],list.items[2]];list.onChange();
+          buttons['Dùng trang đã chọn'].onClick();
+        }
+        if(action==='all')buttons['Dùng cả thư mục'].onClick();
+        return this.code||0;
+      }};
+      return dialog;
+    }
+    const picker=vm.createContext({Window});
+    vm.runInContext(source.slice(source.indexOf('        function chooseEasyPages('),source.indexOf('        easyChoose.onClick=')),picker);
+    const files=['152.png','153.png','160.psd'].map(name=>({name}));
+    assert.deepStrictEqual(Array.from(picker.chooseEasyPages(files,['153.png']).names),['152.png','160.psd']);
+    action='all';assert.strictEqual(picker.chooseEasyPages(files,['153.png']).names,null);
+    action='cancel';assert.strictEqual(picker.chooseEasyPages(files,['153.png']),null);
+  }
+  {
     const calls=[],folder={fsName:'/output'}, directCtx={
-      run:fn=>fn(),easyFolder:{fsName:'/input'},easySaveApi(){calls.push('save-api');},
+      run:fn=>fn(),easyFolder:{fsName:'/input'},easyPageNames:['1.png'],easySaveApi(){calls.push('save-api');},
       easyEnvCheck(){throw Error('direct run must not execute preflight environment check');},
       easyFiles:()=>[{fsName:'/input/1.png',length:10}],MTA:{sourceProjectKey:()=> 'key',mkdir:()=>folder},
       aiDetector:{value:true},lang:{find:()=>({text:'jpn_vert'})},rtl:{},savePdf:{},pdfLayers:{},savePsd:{},colorMode:{},
       easyPdfKind:{selection:{index:0}},easyKeepPsd:{value:false},easyColor:{selection:{index:0}},fontSettingsFile:{exists:true},
       easyOutFolder:()=>folder,outInfo:{},easyMode:{selection:{index:0}},easyEngine:()=>({id:'baseline'}),
-      easyProfile:()=>({}),easyName:{text:'test'},easySay(){},easyReport:{},alert(){},
+      easyProfile:()=>({}),easyName:{text:'test'},easySay(){},easyReport:{},lastReportHtml:null,alert(){},
       File:function(p){this.fsName=p;},
       rpc(){throw Error('direct run must not call preflight RPC');},
-      runStreamingVolume(cfg){calls.push('volume');assert.strictEqual(cfg.folder.fsName,'/input');return {summary:{pages:1,ok:1,look:0,fix:0}};}
+      runStreamingVolume(cfg){calls.push('volume');assert.strictEqual(cfg.folder.fsName,'/input');assert.deepStrictEqual(cfg.pageNames,['1.png']);return {summary:{pages:1,ok:1,look:0,fix:0}};}
     };
     vm.createContext(directCtx);
     vm.runInContext(source.slice(source.indexOf('        function easyRunBody('),source.indexOf('        easyReview.onClick=')),directCtx);
     directCtx.easyRunBody('direct');
     assert.deepStrictEqual(calls,['save-api','volume'],'direct action runs the volume once without a trial');
+    directCtx.easyEnvCheck=()=>({bad:[]});
+    directCtx.MTA.unique=()=>1;
+    directCtx.rpc=req=>{
+      if(req.operation==='translation_preflight_pick'){assert.strictEqual(req.count,1);return {indices:[0]};}
+      return {action:'go',message:'OK'};
+    };
+    directCtx.runVolume=cfg=>{
+      assert.deepStrictEqual(cfg.pageNames,['1.png']);assert.deepStrictEqual(cfg.indices,[0]);
+      calls.push('trial');return {log:[{}]};
+    };
+    calls.length=0;
+    directCtx.easyRunBody('sample');
+    assert.deepStrictEqual(calls,['save-api','trial'],'sample-only does not start the selected run');
   }
   {
     const refreshCtx={};vm.createContext(refreshCtx);
@@ -177,6 +226,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
         return {};
       }};
     vm.createContext(volumeCtx);
+    useVolumeSources(volumeCtx);
     vm.runInContext(source.slice(source.indexOf('        function runVolume('),source.indexOf('        // Bounded, chronological batches')),volumeCtx);
     const result=volumeCtx.runVolume({folder:{getFiles:()=>files},project:'/out/project.json',profile:{},output:{fsName:'/out'},note(){},streamLimit:2,openReport:false});
     assert.deepStrictEqual(Array.from(result.log,x=>x.status),['failed','draft'],'scan failure does not prevent another page from exporting');
@@ -238,6 +288,20 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     assert.strictEqual(saved.profile,storedProfile,'resume keeps the frozen project profile');
     assert.strictEqual(saved.engine.id,'art_draft','resume keeps the last exported clean engine');
     assert.strictEqual(resumeCtx.savedStreamingSettings({exists:false},{}),null);
+    const updated={...storedProfile,glossary:'フォン = nước dùng'},profileCalls=[];
+    resumeCtx.rpc=req=>{
+      profileCalls.push(req.operation);
+      if(req.operation==='translation_stream_profile')return updated;
+      return {runs:[{streaming:true,profile_revision:'frozen'}],
+        profiles:[{revision:'frozen',values:storedProfile},{revision:'soft',values:updated}]};
+    };
+    assert.strictEqual(resumeCtx.savedStreamingSettings({exists:true,fsName:'/out/project.json'},{fsName:'/out'}).profile,updated);
+    assert.deepStrictEqual(profileCalls,['translation_load','translation_stream_profile']);
+    resumeCtx.rpc=req=>{
+      if(req.operation==='translation_stream_profile')throw Error('Profile đã thay đổi');
+      return {runs:[{streaming:true,profile_revision:'frozen'}],profiles:[{revision:'frozen',values:storedProfile},{revision:'hard'}]};
+    };
+    assert.throws(()=>resumeCtx.savedStreamingSettings({exists:true,fsName:'/out/project.json'},{}),/Profile đã thay đổi/);
     resumeCtx.rpc=()=>({runs:[{streaming:true,profile_revision:'missing'}],profiles:[]});
     assert.throws(()=>resumeCtx.savedStreamingSettings({exists:true,fsName:'/out/project.json'},{}),/cấu hình gốc/);
   }
@@ -245,21 +309,39 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const all=Array.from({length:9},(_,i)=>({name:String(i+1)+'.png'}));
     function MockFile(path){this.fsName=path;this.exists=true;}
     all.forEach(f=>Object.setPrototypeOf(f,MockFile.prototype));
-    const batches=[],cfg={folder:{getFiles:()=>all},output:{fsName:'/out'},project:'/out/p.json',profile:{},title:'test',note(){},engine:{id:'baseline'}};
+    const batches=[],cfg={folder:{fsName:'/in',getFiles:filter=>all.filter(filter)},output:{fsName:'/out'},project:'/out/p.json',profile:{},title:'test',note(){},engine:{id:'baseline'}};
     const streamCtx={File:MockFile,savePdf:{value:true},savePsd:{value:false},MTA:{sourceNameAllowed:()=>true,validOutput:p=>!!p && !p.includes('broken')},latestDraftLog:()=>null,
       rpc(req){if(req.operation==='translation_load')return {runs:[],profiles:[{revision:'a'}]};return {};},
       runVolume(part){
         batches.push({indices:Array.from(part.indices),limit:part.streamLimit});
-        part.indices.forEach(i=>part.sharedLog.push({page:all[i].name,status:'draft',mapped:1,required:1,files:{pdf:'/out/'+all[i].name+'.pdf'}}));
+        const scoped=streamCtx.MTA.volumeSourceFiles(part.folder,part.pageNames);
+        part.indices.forEach(i=>part.sharedLog.push({page:scoped[i].name,status:'draft',mapped:1,required:1,files:{pdf:'/out/'+scoped[i].name+'.pdf'}}));
         return {log:part.sharedLog,summary:{pages:part.sharedLog.length},html:null};
       }};
     vm.createContext(streamCtx);
+    useVolumeSources(streamCtx);
     vm.runInContext(source.slice(source.indexOf('        function volumePageFinished('),source.indexOf('        // ---------- Rà soát nhanh')),streamCtx);
     const result=streamCtx.runStreamingVolume(cfg);
     assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1,2,3],[4,5,6,7],[8]]);
     assert.deepStrictEqual(batches.map(b=>b.limit),[4,8,9]);
     assert.strictEqual(result.log.length,9,'all batch logs are accumulated');
     assert.strictEqual(result.pendingPages.length,0,'no pages are falsely reported incomplete');
+    const originalRpc=streamCtx.rpc,requests=[];
+    streamCtx.rpc=req=>{
+      requests.push(req.operation);
+      if(req.operation==='translation_load')return {runs:[{streaming:true,profile_revision:'old'}],profiles:[{revision:'soft'}]};
+      return {glossary:'new'};
+    };
+    streamCtx.runStreamingVolume({...cfg,resumeSavedProfile:true});
+    assert.deepStrictEqual(requests,['translation_load','translation_stream_profile'],'supervisor keeps the saved edits when workers recycle');
+    streamCtx.rpc=originalRpc;
+    batches.length=0;
+    const picked=streamCtx.runStreamingVolume({...cfg,pageNames:['8.png','2.png','4.png']});
+    assert.deepStrictEqual(Array.from(picked.log,p=>p.page),['2.png','4.png','8.png']);
+    assert.strictEqual(picked.pendingPages.length,0);
+    assert.throws(()=>streamCtx.runStreamingVolume({...cfg,pageNames:['missing.png']}),/Không còn thấy trang đã chọn/);
+    const pages=streamCtx.MTA.volumeSourceFiles(cfg.folder,['8.png','2.png']);
+    assert.notStrictEqual(ctx.MTA.sourceProjectKey('/in',pages),ctx.MTA.sourceProjectKey('/in',all));
     batches.length=0;
     streamCtx.runStreamingVolume({...cfg,heavyPages:['3.png','7.png']});
     assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1],[2],[3,4,5],[6],[7,8]],'large pages are isolated without skipping neighbors');
@@ -297,6 +379,12 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const smallSlice=streamCtx.runStreamingVolume({...cfg,maxBatches:1,startIndex:4,batchSize:1,openFinalReport:false});
     assert.strictEqual(smallSlice.nextStart,5);
     assert.deepStrictEqual(batches.map(b=>b.indices),[[4]],'after crash, retry one page without replaying the group');
+    batches.length=0;
+    streamCtx.defaultVolumeBatchSize=2;
+    const compact=streamCtx.runStreamingVolume({...cfg,maxBatches:1,openFinalReport:false});
+    assert.strictEqual(compact.nextStart,2);
+    assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1]]);
+    streamCtx.defaultVolumeBatchSize=4;
     streamCtx.runVolume=part=>({log:[{page:'1.png'}],failed:[],memoryYield:true,nextStart:1});
     const pressured=streamCtx.runStreamingVolume({...cfg,maxBatches:1,pressureFile:'/pressure',openFinalReport:false});
     assert.strictEqual(pressured.recycle,true);

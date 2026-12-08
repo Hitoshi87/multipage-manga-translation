@@ -29,6 +29,16 @@ assert.strictEqual(get("easyProfile('/new/project.json',0)").dialogue_review,tru
 ctx.rpc=()=>({profiles:[{values:{address_policy:'Old rules',dialogue_review:false}}],runs:[{id:'existing'}]});
 assert.strictEqual(get("easyProfile('/existing/project.json',0)").address_policy,'Old rules');
 assert.strictEqual(get("easyProfile('/existing/project.json',0)").dialogue_review,false);
+ctx.easyModelName={text:'hana/claude-haiku-5-5'};
+ctx.easyThinkingModes=['auto','adaptive','disabled','default','enabled','adaptive_max'];
+ctx.easyThinking={selection:{index:0}};
+assert.strictEqual(get("easyProfile('/new/project.json',0)").thinking,'adaptive');
+ctx.easyThinking.selection.index=2;
+assert.strictEqual(get("easyProfile('/new/project.json',0)").thinking,'disabled');
+ctx.easyThinking.selection.index=4;
+assert.throws(()=>get("easyProfile('/new/project.json',0)"),/Bật thích ứng/);
+ctx.easyThinking.selection.index=5;
+assert.strictEqual(get("easyProfile('/new/project.json',0)").thinking,'adaptive_max');
 
 // Editing is staged until Save; Cancel never mutates the original entry.
 function editor(saveIt){

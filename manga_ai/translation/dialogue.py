@@ -43,6 +43,7 @@ def prior_translations(run, group):
             continue
         result.append({'id':context['id'], 'page_id':context.get('page_id'), 'jp':context['jp'],
                        'vi':row['semantic_translation'], 'status':row.get('status', 'needs_review'),
+                       'provenance':'human_approved' if row.get('status')=='human_approved' else 'unverified_draft',
                        'flags':row.get('flags', []), 'source_revision':row.get('source_revision'), 'segment_version':row.get('segment_version'), 'speaker':{'status':'unknown'}, 'addressee':{'status':'unknown'}})
     return result
 

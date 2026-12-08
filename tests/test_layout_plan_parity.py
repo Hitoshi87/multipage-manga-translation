@@ -105,6 +105,10 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(prolonged[1], ['Tokyo', '——'])
         prolonged_whole = wrap_scored(['Tokyo——'], [10], len)
         self.assertEqual(prolonged_whole[1], ['Tokyo——'])
+        # Without compound penalty, "Đi cảm" (6) + "ơn nhé" (6) has lower raggedness than "Đi" (2) + "cảm ơn nhé" (10).
+        # With compound penalty on "cảm ơn", "cảm ơn" stays together when widths allow.
+        compound = wrap_scored(['Hôm nay cảm ơn'], [10, 10], len)
+        self.assertEqual(compound[1], ['Hôm nay', 'cảm ơn'])
         self.assertEqual(page_size_cap([38, 62], 1.3, 10), 1.3 * 38)
         self.assertEqual(page_size_cap([], 1.3, 10), None)
 

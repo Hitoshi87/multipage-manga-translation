@@ -36,6 +36,7 @@ REASONS = {
     'speaker_unclear': (LOOK, 'Chưa rõ ai nói với ai (cách xưng hô)'),
     'address_terms_changed': (LOOK, 'Lượt kiểm tra ngữ cảnh đã sửa cách xưng hô; cần duyệt quan hệ người nói/người nghe'),
     'dialogue_review_failed': (LOOK, 'Lượt kiểm tra xưng hô chưa chạy được; bản dịch ban đầu được giữ lại'),
+    'bilingual_backup_failed': (LOOK, 'Chưa xuất được bản đối chiếu Nhật–Việt riêng; bản nháp và bản sửa vẫn nằm trong project'),
     'dialogue_review_skipped': (LOOK, 'Nhóm quá dài để kiểm tra xưng hô thêm; cần rà soát bản dịch'),
     'ambiguous_reference': (NOTE, 'Câu có chỗ mơ hồ'),
     'glossary_conflict': (LOOK, 'Tên hoặc thuật ngữ chưa thống nhất'),
@@ -122,6 +123,8 @@ def collect_items(log, texts):
                 continue
             items.append({'page': pid, 'region': region, 'codes': codes, 'severity': sev, 'files': page.get('files', {}),
                           'segment_id': segments.get(region), 'manifest': page.get('manifest'),
+                          'source_project': page.get('source_project'), 'source_run_id': page.get('source_run_id'),
+                          'review_file': page.get('review_file'),
                           **texts.get((pid, region), {})})
     order = {FIX: 0, LOOK: 1, NOTE: 2}
     items.sort(key=lambda i: (order.get(i['severity'], 2), i['page'], str(i['region'])))
@@ -150,6 +153,18 @@ def _texts(project):
             out[(page['page_id'], s['region_id'])] = {'jp': s.get('jp') or '', 'vi': rows.get(s['id'], ''),
                                                       'manifest': page['manifest'], 'box': s.get('box')}
     return out
+
+
+def _report_texts(project, log):
+    texts = _texts(project)
+    extra = {}
+    for page in log.get('pages', []):
+        source = page.get('source_project')
+        if source and source != str(project):
+            if source not in extra:
+                extra[source] = _texts(source)
+            texts.update({key: value for key, value in extra[source].items() if key[0] == page['page']})
+    return texts
 
 
 def _thumb(manifest, box, size=260):
@@ -238,7 +253,7 @@ def render_html(title, summary, pages, items, notes=None):
 def build_report(project, log_path, out_path=None, title='Báo cáo dịch truyện'):
     """Create the HTML report next to the draft log and return its path and a summary."""
     log = read_json(log_path)
-    texts = _texts(project)
+    texts = _report_texts(project, log)
     items, pages = collect_items(log, texts)
     for item in items:
         info = texts.get((item['page'], item['region']))
@@ -292,7 +307,7 @@ def mark_reviewed(state_path, keys, status='done'):
 def review_queue(project, log_path, state_path=None):
     """Items still to review, most urgent first, in plain language for the review dialog."""
     log = read_json(log_path)
-    items, _pages = collect_items(log, _texts(project))
+    items, _pages = collect_items(log, _report_texts(project, log))
     done = load_state(state_path) if state_path else {}
     queue = []
     for item in items:
@@ -302,7 +317,8 @@ def review_queue(project, log_path, state_path=None):
         queue.append({'key': key, 'page': item['page'], 'region': item['region'], 'severity': item['severity'],
                       'codes': item['codes'], 'reasons': [reason_text(c) for c in item['codes']],
                       'vi': item.get('vi', ''), 'jp': item.get('jp', ''), 'segment_id': item.get('segment_id'),
-                      'manifest': item.get('manifest'), 'file': (item.get('files') or {}).get('pdf') or (item.get('files') or {}).get('psd'),
+                      'manifest': item.get('manifest'), 'file': item.get('review_file') or (item.get('files') or {}).get('pdf') or (item.get('files') or {}).get('psd'),
+                      'source_project': item.get('source_project'), 'source_run_id': item.get('source_run_id'),
                       'psd': (item.get('files') or {}).get('psd'),
                       'done': done.get(key) == 'done'})
     return {'run_id': log.get('run_id'), 'project': log.get('project') or str(project),

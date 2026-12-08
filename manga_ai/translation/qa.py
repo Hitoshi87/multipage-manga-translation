@@ -1,6 +1,7 @@
 """Deterministic checks. Passing these checks does not establish translation quality."""
 import json
 import re
+import unicodedata
 from collections import Counter
 
 PLACEHOLDER = re.compile(r'\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|%\([^)]+\)[a-zA-Z]|%[0-9]*\$?[sdif]|<[^<>]+>')
@@ -15,7 +16,39 @@ DASH_IN_SOURCE = re.compile(r'[\u2015\u2500\u2014\u2013\uff0d-]')
 FLAGS = frozenset(('ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'needs_review'))
 
 
-def validate_response(raw, targets):
+def term_matches(jp, vi, source, translation):
+    source = unicodedata.normalize('NFKC', source)
+    translation = unicodedata.normalize('NFC', translation).casefold()
+    phrase = re.escape(unicodedata.normalize('NFC', vi).casefold())
+    return unicodedata.normalize('NFKC', jp) in source and bool(re.search(r'(?<!\w)' + phrase + r'(?!\w)', translation))
+
+
+def ledger_terms(notes, targets, rows):
+    if not isinstance(notes, dict) or not isinstance(notes.get('terms'), list):
+        return []
+    terms = {}
+    for entry in notes['terms'][:12]:
+        if not isinstance(entry, dict) or set(entry) != {'jp', 'vi'}:
+            continue
+        jp, vi = entry['jp'], entry['vi']
+        if not all(isinstance(value, str) and 1 <= len(value.strip()) <= 64 and
+                   all(c.isalnum() or unicodedata.category(c).startswith('M') or c in " ・-’'" for c in value)
+                   for value in (jp, vi)):
+            continue
+        jp, vi = jp.strip(), vi.strip()
+        if not JAPANESE.search(jp) or JAPANESE.search(vi):
+            continue
+        for target, row in zip(targets, rows):
+            if set(row['flags']) & {'ocr_suspect', 'glossary_conflict'}:
+                continue
+            if term_matches(jp, vi, target['jp'], row['vi']):
+                terms.setdefault(unicodedata.normalize('NFKC', jp),
+                                 {'jp': jp, 'vi': vi, 'source_id': target['id'], 'provenance': 'unverified_draft'})
+                break
+    return list(terms.values())
+
+
+def validate_response(raw, targets, *, notes=None):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError('Empty translation response')
     cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip())
@@ -23,7 +56,7 @@ def validate_response(raw, targets):
         obj = json.loads(cleaned)
     except (ValueError, TypeError) as exc:
         raise ValueError('Invalid translation JSON') from exc
-    if not isinstance(obj, dict) or set(obj) != {'translations'} or not isinstance(obj['translations'], list):
+    if not isinstance(obj, dict) or set(obj) - {'translations', 'ledger_notes'} or not isinstance(obj.get('translations'), list):
         raise ValueError('Invalid translation schema')
     expected = [s['id'] for s in targets]
     if len(expected) != len(set(expected)):
@@ -87,6 +120,8 @@ def validate_response(raw, targets):
             row['_qa_warnings'] = warnings
             if 'japanese_left' in warnings and 'needs_review' not in row['flags']:
                 row['flags'].append('needs_review')
+    if notes is not None:
+        notes.extend(ledger_terms(obj.get('ledger_notes'), targets, rows))
     return rows
 
 

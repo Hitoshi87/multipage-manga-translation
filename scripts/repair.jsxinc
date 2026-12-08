@@ -1,7 +1,7 @@
 /* Repair previously exported editable pages without OCR, clean or API calls. */
 var MTARepair=(function(){
     function nameRules(rows){
-        if(!rows || rows.length>3)throw Error('Chỉ được đặt tối đa 3 cặp tên.');
+        if(!rows || rows.length>5)throw Error('Chỉ được đặt tối đa 5 cặp tên.');
         var rules=[],seen={};
         for(var i=0;i<rows.length;i++){
             var from=String(rows[i].from||'').replace(/^\s+|\s+$/g,'').replace(/\s+/g,' '),
@@ -83,12 +83,74 @@ var MTARepair=(function(){
         var b=layer.boundsNoEffects;
         return [b[0].as('px'),b[1].as('px'),b[2].as('px'),b[3].as('px')];
     }
+    function normalizeDots(text){
+        var spans=[],m,protectedText=/\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|%\([^)]+\)[a-zA-Z]|%[0-9]*\$?[sdif]|<[^<>]+>/g;
+        while((m=protectedText.exec(text))!==null)spans.push([m.index,m.index+m[0].length]);
+        var count=0,value=String(text).replace(/[.\u2026]+/g,function(match,at){
+            for(var i=0;i<spans.length;i++)if(at<spans[i][1]&&at+match.length>spans[i][0])return match;
+            if(match==='.'||match==='...')return match;count++;return '...';});
+        return {text:value,count:count};
+    }
+    function batchOptions(value){
+        value=value||{};var out={combined:true,layout:value.layout!==false,names:nameRules(value.names||[]),normalizeDots:value.normalizeDots===true,
+            overwrite:value.overwrite===true,stripHonorifics:value.stripHonorifics===true,allNames:value.allNames===true,
+            leading:Number(value.leading===undefined?1.3:value.leading),autoLeading:value.autoLeading===true,fontSizes:[],allowShrink:value.allowShrink===true};
+        out.repairFailures=value.repairFailures!==false;
+        if(!isFinite(out.leading)||out.leading<.5||out.leading>3)throw Error('Giãn dòng cần từ 50% đến 300%.');
+        var rows=value.fontSizes||[],seen={};
+        for(var i=0;i<rows.length;i++){
+            var font=String(rows[i].font||''),size=Number(rows[i].size);
+            if(!font||!isFinite(size)||size<1||size>500)throw Error('Cỡ từng font cần từ 1 đến 500 pt Photoshop.');
+            if(seen['$'+font])throw Error('Font bị lặp: '+font);seen['$'+font]=true;out.fontSizes.push({font:font,size:size});
+        }
+        if(!out.layout&&!out.names.length&&!out.normalizeDots&&!(out.stripHonorifics&&out.allNames))throw Error('Chọn ít nhất một thao tác.');
+        return out;
+    }
+    function commitOverwrite(original,staged){
+        var path=original.fsName,name=original.name,rollbackName=name+'.mta-rollback-'+MTA.unique(),rollbackPath=original.parent.fsName+'/'+rollbackName;
+        if(!MTA.validOutput(staged.fsName))throw Error('File xuất tạm chưa hợp lệ; giữ nguyên bản gốc.');
+        if(!original.rename(rollbackName))throw Error('Không thể thay file gốc; kiểm tra quyền ghi.');
+        try{
+            if(!staged.copy(path)||!MTA.validOutput(path))throw Error('Không ghi được file mới.');
+        }catch(error){
+            var partial=new File(path);if(partial.exists&&!partial.remove())throw Error('Cần phục hồi file gốc từ '+rollbackPath);
+            if(!(new File(rollbackPath)).rename(name))throw Error('Cần phục hồi file gốc từ '+rollbackPath);
+            throw error;
+        }
+        // Rollback exists only during replacement, not as a permanent backup.
+        if(!(new File(rollbackPath)).remove())throw Error('Đã ghi file mới; chưa dọn được file tạm '+rollbackPath);
+        return path;
+    }
+    function fitWithRecovery(doc,parent,region,text,fitOptions,enabled){
+        function fittingFailure(error){return error.layoutFailure||/Khung thoại làm đổi dòng hoặc ẩn chữ/.test(String(error.message||error));}
+        try{return {layer:MTA.addBubbleText(doc,parent,region,text,fitOptions),recovered:false};}
+        catch(error){
+            if(!enabled||!fittingFailure(error))throw error;
+            var cfg={},key;for(key in fitOptions)cfg[key]=fitOptions[key];
+            cfg.sizePolicy='adaptive';cfg.min=Math.max(4,fitOptions.max*.6);cfg.max=fitOptions.max;cfg.maxCap=cfg.max;
+            // Preserve requested spacing first; relax it only if that still fails.
+            try{return {layer:MTA.addBubbleText(doc,parent,region,text,cfg),recovered:true};}
+            catch(second){if(!fittingFailure(second))throw second;cfg.autoLeading=true;cfg.strictLeading=false;
+                return {layer:MTA.addBubbleText(doc,parent,region,text,cfg),recovered:true};}
+        }
+    }
+    function addressText(current,edit,aliases){
+        function key(text){return String(text).replace(/\u2026/g,'...').replace(/\s/g,'').toUpperCase();}
+        function canonical(text){return aliases&&aliases.length?replaceNames(text,aliases).text:text;}
+        var text=canonical(edit.vi);
+        if(key(current)===key(text))return {already:true,text:current};
+        if(key(canonical(current))!==key(canonical(edit.before)))throw Error('Thoại hiện tại khác bản đã rà; giữ sửa tay và cần xem lại.');
+        if(current.toUpperCase()!==current.toLowerCase() && current===current.toUpperCase())text=text.toUpperCase();
+        return {already:false,text:text};
+    }
     function inventory(folder,depth){
         if((depth||0)>16)throw Error('Không tìm được checkpoint gốc của thư mục kết quả.');
-        var logs=folder.getFiles('draft_*.json'), byName={}, items=[],i,j,k;
+        var logs=folder.getFiles('draft_*.json').concat(folder.getFiles('batch_*.json')), byName={}, items=[],i,j,k;
+        var sourceLogs=[];for(i=0;i<logs.length;i++)if(logs[i].name!=='batch_edit_log.json')sourceLogs.push(logs[i]);logs=sourceLogs;
         if(!logs.length){
             var chain=new File(folder.fsName+'/repair_log.json');
             if(!chain.exists)chain=new File(folder.fsName+'/rename_log.json');
+            if(!chain.exists)chain=new File(folder.fsName+'/batch_edit_log.json');
             if(chain.exists && folder.parent && folder.parent.fsName!==folder.fsName){
                 var previous=MJSON.parse(MTA.read(chain)),parents=inventory(folder.parent,(depth||0)+1),source={};
                 for(i=0;i<parents.length;i++)source['$'+parents[i].file.fsName]=parents[i].page;
@@ -102,25 +164,89 @@ var MTARepair=(function(){
         }
         logs.sort(function(a,b){return b.modified.getTime()-a.modified.getTime();});
         for(i=0;i<logs.length;i++){
-            var saved=MJSON.parse(MTA.read(logs[i])),pages=saved.pages||[];
+            var saved=MJSON.parse(MTA.read(logs[i])),pages=saved.pages||saved;
+            if(!(pages instanceof Array))throw Error('Checkpoint không đúng định dạng: '+decodeURI(logs[i].name));
             for(j=0;j<pages.length;j++)for(k=0;k<2;k++){
-                var path=(pages[j].files||{})[k?'psd':'pdf'];if(!path)continue;
+                var page=pages[j],path=(page.files||{})[k?'psd':'pdf']||page[k?'psd':'pdf'];
+                if(!path || !page.manifest)continue;
                 var name=(new File(path)).name;
-                if(!byName['$'+name])byName['$'+name]=pages[j];
+                if(!byName['$'+name])byName['$'+name]=page;
             }
         }
-        if(!logs.length)throw Error('Thư mục cần có checkpoint draft_*.json của tool để xác định khung thoại.');
+        if(!logs.length)throw Error('Thư mục cần có checkpoint draft_*.json hoặc batch_*.json của tool để xác định khung thoại.');
         var files=folder.getFiles(function(f){return f instanceof File && /\.(pdf|psd)$/i.test(f.name);});
         files.sort(function(a,b){return a.name<b.name?-1:(a.name>b.name?1:0);});
         for(i=0;i<files.length;i++)if(byName['$'+files[i].name])items.push({file:files[i],page:byName['$'+files[i].name]});
         if(!items.length)throw Error('Không tìm thấy PDF/PSD khớp checkpoint.');
         return items;
     }
+    function parsePageRanges(value){
+        var parts=String(value).split(','),ranges=[];
+        for(var i=0;i<parts.length;i++){
+            var match=/^\s*(\d+)\s*(?:[-–—]\s*(\d+)\s*)?$/.exec(parts[i]);
+            if(!match)throw Error('Nhập số trang hoặc khoảng trang, ví dụ 152, 155-160, 193.');
+            var first=Number(match[1]),last=match[2]?Number(match[2]):first;
+            if(first>last || last>9007199254740991)throw Error('Khoảng trang không hợp lệ: '+parts[i]);
+            ranges.push([first,last]);
+        }
+        ranges.sort(function(a,b){return a[0]-b[0];});
+        var merged=[];
+        for(var j=0;j<ranges.length;j++){
+            var previous=merged[merged.length-1],next=ranges[j];
+            if(previous && next[0]<=previous[1]+1)previous[1]=Math.max(previous[1],next[1]);
+            else merged.push(next);
+        }
+        return merged;
+    }
+    function selectBatchItems(items,folder,scope){
+        var selected=[],i;
+        if(scope.files){
+            var pending={};
+            for(i=0;i<scope.files.length;i++){
+                var file=scope.files[i];
+                if(file.parent.fsName!==folder.fsName)throw Error('Hãy chọn PDF/PSD trong cùng một thư mục.');
+                if(!/\.(pdf|psd)$/i.test(file.name))throw Error('File đã chọn phải là PDF hoặc PSD: '+decodeURI(file.name));
+                pending['$'+file.fsName]=true;
+            }
+            for(i=0;i<items.length;i++){
+                var key='$'+items[i].file.fsName;
+                if(pending[key]){selected.push(items[i]);delete pending[key];}
+            }
+            for(var path in pending)throw Error('File đã chọn không khớp checkpoint: '+path.substr(1));
+        }else if(scope.pageRanges){
+            var pages=[];
+            for(i=0;i<items.length;i++){
+                var match=/^(?:(?:page|trang)[ _-]*)?(\d+)(?=$|[^\d])/i.exec(decodeURI(items[i].file.name));
+                if(!match)continue;
+                var page=Number(match[1]);
+                for(var j=0;j<scope.pageRanges.length;j++){
+                    var range=scope.pageRanges[j];
+                    if(page>=range[0] && page<=range[1]){selected.push(items[i]);pages.push(page);break;}
+                }
+            }
+            pages.sort(function(a,b){return a-b;});
+            var at=0;
+            for(var r=0;r<scope.pageRanges.length;r++){
+                var expected=scope.pageRanges[r][0],end=scope.pageRanges[r][1];
+                while(at<pages.length && pages[at]<=end){
+                    if(pages[at]>expected)break;
+                    if(pages[at]===expected)expected++;
+                    at++;
+                }
+                if(expected<=end)throw Error('Không tìm thấy PDF/PSD khớp checkpoint cho trang '+expected+'.');
+            }
+        }else return items;
+        if(!selected.length)throw Error('Hãy chọn ít nhất một PDF/PSD.');
+        return selected;
+    }
     function repairDocument(doc,manifest,tick,options){
         options=options||{};var rules=options.names?nameRules(options.names):null;
         if(Math.abs(doc.width.as('px')-manifest.width)>2 || Math.abs(doc.height.as('px')-manifest.height)>2)
             throw Error('Kích thước trang đã đổi; cần duyệt lại tọa độ thoại.');
-        var layers=[],result={fixed:0,replacements:0,honorifics:0,trimmed:0,errors:[],counts:[],layouts:[]};
+        var layers=[],result={fixed:0,replacements:0,honorifics:0,trimmed:0,dots:0,errors:[],counts:[],layouts:[],already:0,recovered:[]},edits={},seen={};
+        for(var ei=0;options.edits && ei<options.edits.length;ei++){
+            var edit=options.edits[ei];if(edits['$'+edit.region_id])throw Error('Trùng vùng cần sửa: '+edit.region_id);edits['$'+edit.region_id]=edit;
+        }
         for(var rule=0;rules && rule<rules.length;rule++)result.counts.push(0);
         function collect(group){for(var i=0;i<group.layers.length;i++){
             var layer=group.layers[i];if(layer.typename==='LayerSet')collect(layer);
@@ -131,69 +257,137 @@ var MTARepair=(function(){
         if(!layers.length && !result.unchanged)throw Error('Không có layer thoại của tool; PDF có thể đã flatten.');
         for(var i=0;i<layers.length;i++){
             var old=layers[i],id=old.name.match(/B\d{3}(?=\s*\|)/)[0],region=null,fit=null,replacement=null,wasVisible=old.visible,wasOpacity=old.opacity;
+            if(options.edits && !edits['$'+id])continue;
             if(tick && tick('Sửa khung thoại '+id)===false)throw Error('Đã hủy');
             try{
                 var content=old.textItem.contents.replace(/\r\n|\r|\n/g,' '),renamed=rules?replaceNames(content,rules,options):null;
-                if(renamed && !renamed.count)continue;
+                if(options.edits){
+                    if(seen['$'+id])throw Error('Có nhiều layer cùng mã thoại; cần xem lại: '+id);
+                    seen['$'+id]=true;var change=addressText(content,edits['$'+id],options.nameAliases);
+                    if(change.already){result.already++;continue;}content=change.text;
+                }
+                var dotted=options.normalizeDots?normalizeDots(renamed?renamed.text:content):null;
+                if(renamed && !renamed.count && !(dotted&&dotted.count) && !(options.combined&&options.layout))continue;
                 if(renamed)content=renamed.text;
+                if(dotted)content=dotted.text;
+                if(options.combined&&!options.layout && !(renamed&&renamed.count) && !(dotted&&dotted.count))continue;
                 for(var j=0;j<manifest.regions.length;j++)if(manifest.regions[j].id===id)region=manifest.regions[j];
                 if(!region)throw Error('Không tìm thấy vùng thoại '+id);
                 var t=old.textItem,size=t.size.as('pt')*doc.resolution/72;
+                // A name-only replacement can retain native character styles that
+                // the generic probe cannot reproduce (scaling, small caps, etc.).
+                if(options.edits && options.nameAliases && region.shape){
+                    var nativeNames=replaceNames(t.contents,options.nameAliases);
+                    if(nativeNames.count && addressText(nativeNames.text,edits['$'+id],options.nameAliases).already){
+                        var oldNativeBounds=inkBounds(old);
+                        replacement=old.duplicate();replacement.textItem.kind=TextType.POINTTEXT;replacement.textItem.contents=nativeNames.text;
+                        fit=old.duplicate();fit.textItem.kind=TextType.POINTTEXT;
+                        var nb,nativeFits=false,nativeScale=1;
+                        for(var shrink=0;shrink<=10;shrink++){
+                            nativeScale=1-shrink*.02;
+                            replacement.textItem.size=UnitValue(t.size.as('pt')*nativeScale,'pt');
+                            fit.textItem.size=replacement.textItem.size;
+                            if(!t.useAutoLeading)replacement.textItem.leading=UnitValue(t.leading.as('pt')*nativeScale,'pt');
+                            var wordsFit=true;
+                            if(replacement.textItem.kind===TextType.PARAGRAPHTEXT){
+                                var maxWordWidth=replacement.textItem.width.as('px')-1,tokens=nativeNames.text.split(/\s+/);
+                                for(var wi=0;wi<tokens.length;wi++){if(!tokens[wi])continue;fit.textItem.contents=tokens[wi];var wb=inkBounds(fit);
+                                    if(wb[2]-wb[0]>maxWordWidth){wordsFit=false;break;}}
+                            }
+                            nb=inkBounds(replacement);
+                            replacement.translate(UnitValue((oldNativeBounds[0]+oldNativeBounds[2]-nb[0]-nb[2])/2,'px'),UnitValue((oldNativeBounds[1]+oldNativeBounds[3]-nb[1]-nb[3])/2,'px'));
+                            nb=inkBounds(replacement);
+                            nativeFits=wordsFit&&nb[2]>nb[0]&&nb[3]>nb[1]&&MTA.shapeRectFits(region.shape,nb[0],nb[1],nb[2],nb[3]);
+                            if(nativeFits)break;
+                        }
+                        fit.remove();fit=null;
+                        if(nativeFits){
+                            replacement.name=old.name.replace(/\|[\s\S]*$/,'| '+nativeNames.text.replace(/[\r\n]/g,' ').substr(0,40));
+                            replacement.visible=/CẦN CLEAN[^\]]*CHỮ ẨN/.test(old.name)?false:wasVisible;replacement.opacity=wasOpacity;
+                            result.layouts.push({id:id,sourceText:content,content:nativeNames.text,size:size*nativeScale,leading:1.3,selection:{method:'native-name-preserved',scale:nativeScale}});
+                            old.remove();replacement=null;result.fixed++;continue;
+                        }
+                        replacement.remove();replacement=null;
+                    }
+                }
+                if(typeof TextCase!=='undefined' && TextCase.ALLCAPS!==undefined && t.capitalization===TextCase.ALLCAPS)content=content.toUpperCase();
                 var fitOptions={font:t.font,min:Math.max(4,size*.5),max:Math.max(4,size),leading:1.3,autoLeading:true,caseMode:'keep',sparseBoost:1,autoLayout:true,
                     tracking:t.tracking||0,fauxBold:t.fauxBold===true,fauxItalic:t.fauxItalic===true};
                 if(options.sizing && options.sizing.sizePolicy!=='adaptive'){
                     fitOptions.sizePolicy=options.sizing.sizePolicy;fitOptions.standardSize=options.sizing.standardSize;
                     fitOptions=MTA.letteringSizeOptions(fitOptions,Math.max(1,Math.min(doc.width.as('px')/1008,doc.height.as('px')/1440)));
                 }
-                fit=MTA.addBubbleText(doc,old.parent,region,content,fitOptions);var layout=MTA.lastLayout();
-                // Retain the original colour, layer effects, visibility and opacity.
-                replacement=old.duplicate();var dest=replacement.textItem,src=fit.textItem;
-                replacement.visible=wasVisible;replacement.opacity=wasOpacity;
-                dest.kind=TextType.PARAGRAPHTEXT;dest.size=src.size;
-                dest.justification=Justification.CENTER;dest.useAutoLeading=src.useAutoLeading;
-                if(src.useAutoLeading)dest.autoLeadingAmount=src.autoLeadingAmount;else dest.leading=src.leading;
-                dest.width=src.width;dest.height=src.height;dest.position=src.position;dest.contents=src.contents;
-                var a=inkBounds(fit),b=inkBounds(replacement);
-                if(Math.abs((a[2]-a[0])-(b[2]-b[0]))>2 || Math.abs((a[3]-a[1])-(b[3]-b[1]))>2)
-                    throw Error('Style chữ cũ cần duyệt lại; giữ nguyên layer.');
-                // Point -> paragraph conversion changes Photoshop's anchor.
-                // Align visible glyphs, excluding the original outline effects.
-                replacement.translate(UnitValue((a[0]+a[2]-b[0]-b[2])/2,'px'),UnitValue(a[1]-b[1],'px'));
-                b=inkBounds(replacement);
-                for(var c=0;c<4;c++)if(Math.abs(a[c]-b[c])>2)throw Error('Không căn khớp được khung thoại; giữ nguyên layer.');
-                replacement.name=renamed?old.name.replace(/\|[\s\S]*$/,'| '+content.substr(0,40)):old.name;
+                if(options.combined&&options.layout){
+                    fitOptions.leading=options.leading;fitOptions.autoLeading=options.autoLeading;fitOptions.strictLeading=!options.autoLeading;
+                    for(var fi=0;fi<options.fontSizes.length;fi++)if(options.fontSizes[fi].font===t.font){
+                        var target=options.fontSizes[fi].size*doc.resolution/72;
+                        fitOptions.min=target*(options.allowShrink?.8:1);fitOptions.max=target;fitOptions.maxCap=target;
+                        fitOptions.sizePolicy=options.allowShrink?'adaptive':'fixed';break;
+                    }
+                }
+                var fitResult=fitWithRecovery(doc,old.parent,region,content,fitOptions,options.combined&&options.repairFailures);
+                fit=fitResult.layer;var layout=MTA.lastLayout();
+                // Use the freshly created native text layer without re-attaching PDF-imported
+                // Lefx/FrFX stroke effects: Photoshop 2025's PDF writer segfaults (-609) when
+                // re-saving an opened layered PDF containing a modified TextLayer with FrFX.
+                replacement=fit;fit=null;
+                try{if(t.color)replacement.textItem.color=t.color;}catch(_){}
+                try{replacement.move(old,ElementPlacement.PLACEBEFORE);}catch(_){}
+                replacement.name=(renamed||options.edits)?old.name.replace(/\|[\s\S]*$/,'| '+content.substr(0,40)):old.name;
                 replacement.name=replacement.name.replace(/\[CẦN RÚT GỌN\/CHỈNH KHUNG\]\s*/g,'');
-                // Photoshop can reveal a hidden text layer while its contents
-                // or paragraph properties are edited. Restore visibility last.
-                replacement.visible=/CẦN CLEAN[^\]]*CHỮ ẨN/.test(old.name)?false:wasVisible;
+                // Set opacity before hiding: Photoshop rejects opacity edits on hidden layers.
                 replacement.opacity=wasOpacity;
-                fit.remove();fit=null;old.remove();replacement=null;result.fixed++;
+                replacement.visible=/CẦN CLEAN[^\]]*CHỮ ẨN/.test(old.name)?false:wasVisible;
+                old.remove();replacement=null;result.fixed++;
+                if(result.fixed%4===0){try{if(typeof PurgeTarget!=='undefined')app.purge(PurgeTarget.HISTORYCACHES);}catch(_){}try{$.gc();}catch(_){}}
+                if(fitResult.recovered)result.recovered.push({id:id,reason:'font_or_leading_fit',size:layout?layout.size:null});
                 if(layout)result.layouts.push(layout);
+                if(dotted)result.dots+=dotted.count;
                 if(renamed){result.replacements+=renamed.count;result.honorifics+=renamed.honorifics;result.trimmed+=renamed.trimmed;
                     for(var n=0;n<renamed.counts.length;n++)result.counts[n]+=renamed.counts[n];}
             }catch(e){
-                if(fit)fit.remove();if(replacement)replacement.remove();
+                try{if(fit)fit.remove();}catch(_){}
+                try{if(replacement)replacement.remove();}catch(_){}
                 try{old.visible=wasVisible;}catch(_){}
                 result.errors.push({id:id,error:String(e.message||e)});
             }
         }
+        for(var missing in edits)if(!seen[missing])result.errors.push({id:missing.substr(1),error:'Không tìm thấy layer thoại cần sửa.'});
+        if(options.edits && !result.fixed && !result.errors.length)result.unchanged=true;
         return result;
     }
-    function runFolder(folder,tick,options){
-        options=options||{};var rules=options.names?nameRules(options.names):null;
+    function runFolder(folder,tick,options,scope){
+        options=options||{};if(options.combined)options=batchOptions(options);var rules=options.names?nameRules(options.names):null;
         if(options.sizing)MTA.letteringSizeOptions({min:4,max:250,sizePolicy:options.sizing.sizePolicy,standardSize:options.sizing.standardSize},1);
-        if(rules && !rules.length && !(options.stripHonorifics && options.allNames))throw Error('Hãy nhập ít nhất một cặp tên hoặc bật bỏ kính ngữ mọi tên.');
-        var items=inventory(folder),out=MTA.mkdir(folder.fsName+(rules?'/DOI_TEN':'/SUA_THOAI')),
-            logFile=new File(out.fsName+(rules?'/rename_log.json':'/repair_log.json'));
-        var log={revision:rules?'names-v3':'paragraph-v3',names:rules,stripHonorifics:options.stripHonorifics===true,allNames:options.allNames===true,pages:[],cancelled:false},prior=null;
+        if(!options.combined&&rules && !rules.length && !(options.stripHonorifics && options.allNames))throw Error('Hãy nhập ít nhất một cặp tên hoặc bật bỏ kính ngữ mọi tên.');
+        var items=inventory(folder);
+        if(options.combined && scope)items=selectBatchItems(items,folder,scope);
+        var out=MTA.mkdir(options.combined?(options.overwrite?folder.fsName:folder.fsName+'/SUA_HANG_LOAT'):(options.address?options.address.output:folder.fsName+(rules?'/DOI_TEN':'/SUA_THOAI'))),
+            logFile=new File(out.fsName+(options.combined?'/batch_edit_log.json':(rules?'/rename_log.json':'/repair_log.json')));
+        var log={revision:rules?'names-v3':'paragraph-v3',names:rules,stripHonorifics:options.stripHonorifics===true,allNames:options.allNames===true,pages:[],cancelled:false},
+            prior=null,currentPages=[],settingsKey=null,priorSettingsKey=null;
+        if(options.address){
+            var selected=[],matched={};for(var ai=0;ai<items.length;ai++)if(options.address.pages['$'+items[ai].file.fsName]){selected.push(items[ai]);matched['$'+items[ai].file.fsName]=true;}
+            for(var needed in options.address.pages)if(!matched[needed])throw Error('Không tìm thấy PDF/PSD của trang cần sửa: '+needed.substr(1));
+            items=selected;log.revision='address-v1';log.addressId=options.address.id;
+        }
         if(logFile.exists)prior=MJSON.parse(MTA.read(logFile));
-        if(prior && MJSON.stringify(prior.names||null)!==MJSON.stringify(rules))prior=null;
-        if(prior && !!prior.stripHonorifics!==log.stripHonorifics)prior=null;
-        if(prior && !!prior.allNames!==log.allNames)prior=null;
         log.sizing=options.sizing||null;
-        if(prior && MJSON.stringify(prior.sizing||null)!==MJSON.stringify(log.sizing))prior=null;
+        if(options.combined){
+            log.revision='combined-v1';log.settings=options;settingsKey=MJSON.stringify(options);
+            if(prior && prior.revision===log.revision && prior.settings){
+                priorSettingsKey=MJSON.stringify(batchOptions(prior.settings));
+                for(var oldIndex=0;oldIndex<prior.pages.length;oldIndex++){
+                    var previous=prior.pages[oldIndex];
+                    if(!previous.settingsKey)previous.settingsKey=priorSettingsKey;
+                }
+            }
+        }else if(prior && (MJSON.stringify(prior.names||null)!==MJSON.stringify(rules) ||
+            !!prior.stripHonorifics!==log.stripHonorifics || !!prior.allNames!==log.allNames ||
+            prior.addressId!==log.addressId || MJSON.stringify(prior.sizing||null)!==MJSON.stringify(log.sizing)))prior=null;
         if(prior && prior.revision===log.revision)log.pages=prior.pages.slice(0);
         function record(row){
+            currentPages.push(row);
             for(var r=0;r<log.pages.length;r++)if(log.pages[r].input===row.input){log.pages[r]=row;return;}
             log.pages.push(row);
         }
@@ -204,42 +398,69 @@ var MTARepair=(function(){
                 var item=items[i],file=item.file,stamp=String(file.length)+'@'+file.modified.getTime(),old=null,doc=null;
                 if(tick && tick('Trang '+(i+1)+'/'+items.length+': '+decodeURI(file.name),100*i/items.length)===false){log.cancelled=true;break;}
                 if(prior && prior.revision===log.revision)for(var p=0;p<prior.pages.length;p++)
-                    if(prior.pages[p].input===file.fsName && prior.pages[p].stamp===stamp && prior.pages[p].status==='complete' && MTA.validOutput(prior.pages[p].output))old=prior.pages[p];
+                    if(prior.pages[p].input===file.fsName && prior.pages[p].stamp===stamp && prior.pages[p].status==='complete' &&
+                        (!options.combined || prior.pages[p].settingsKey===settingsKey) && MTA.validOutput(prior.pages[p].output))old=prior.pages[p];
                 if(old){record(old);continue;}
                 var row={input:file.fsName,stamp:stamp,status:'failed'};
+                if(options.combined)row.settingsKey=settingsKey;
                 try{
                     for(var d=0;d<app.documents.length;d++){
                         var openPath=null;try{openPath=app.documents[d].fullName.fsName;}catch(_){}
                         if(openPath===file.fsName)throw Error('File đang mở trong Photoshop; đóng file rồi chạy lại để sửa trang này.');
                     }
-                    var manifest=MJSON.parse(MTA.read(new File(item.page.manifest)));
-                    doc=app.open(file);var result=repairDocument(doc,manifest,tick,{names:rules,stripHonorifics:options.stripHonorifics===true,allNames:options.allNames===true,sizing:options.sizing,allowEmpty:item.page.required===0});
+                    var manifestFile=new File(item.page.manifest);
+                    if(!manifestFile.exists)throw Error('Thiếu manifest gốc: '+item.page.manifest+'. Hãy khôi phục thư mục work/pages của lần xuất.');
+                    var manifest=MJSON.parse(MTA.read(manifestFile));
+                    var repairOptions={},opt;for(opt in options)repairOptions[opt]=options[opt];repairOptions.names=rules;repairOptions.allowEmpty=item.page.required===0;
+                    repairOptions.edits=options.address?options.address.pages['$'+file.fsName]:null;repairOptions.nameAliases=options.address?options.address.nameAliases:null;
+                    doc=app.open(file);var result=repairDocument(doc,manifest,tick,repairOptions);
                     row.fixed=result.fixed;row.errors=result.errors;row.replacements=result.replacements;row.counts=result.counts;
                     row.honorifics=result.honorifics;row.trimmed=result.trimmed;
-                    row.layouts=result.layouts;
+                    row.already=result.already;
+                    row.dots=result.dots;
+                    row.recovered=result.recovered;
+                    row.layoutCount=result.layouts.length;
                     if(!result.fixed && ((!rules && !result.unchanged) || result.errors.length))throw Error('Không sửa được thoại nào; xem lỗi vùng trong log.');
+                    if(options.overwrite&&result.errors.length&&!options.repairFailures)throw Error('Trang có vùng lỗi; giữ nguyên file gốc, không ghi đè một phần.');
                     if(!result.fixed){
                         doc.close(SaveOptions.DONOTSAVECHANGES);doc=null;
+                        if(options.overwrite){row.output=file.fsName;row.unchanged=true;row.status='complete';record(row);MTA.writeCheckpoint(logFile,MJSON.stringify(log));continue;}
                         var target=new File(out.fsName+'/'+file.name),suffix=1;
                         while(target.exists)target=new File(out.fsName+'/'+file.name.replace(/(\.[^.]+)$/,'_'+(suffix++)+'$1'));
                         if(!file.copy(target.fsName))throw Error('Không sao chép được trang không có tên cần đổi.');
                         row.output=target.fsName;row.unchanged=true;
                     }else{
-                        var saved={};MTA.saveCopy(doc,out,decodeURI(file.name),
+                        var stage=options.overwrite?MTA.mkdir(folder.fsName+'/.mta-stage-'+MTA.unique()):out;
+                        try{if(typeof PurgeTarget!=='undefined')app.purge(PurgeTarget.HISTORYCACHES);}catch(_){}
+                        try{$.gc();}catch(_){}
+                        var saved={};MTA.saveCopy(doc,stage,decodeURI(file.name),
                             {psd:/\.psd$/i.test(file.name),pdf:/\.pdf$/i.test(file.name),pdfLayers:true},'chapter',saved);
                         row.output=saved.pdf||saved.psd;
+                        if(options.overwrite){
+                            doc.close(SaveOptions.DONOTSAVECHANGES);doc=null;
+                            var staged=new File(row.output),originalPath=file.fsName;row.output=commitOverwrite(file,staged);
+                            staged.remove();stage.remove();file=new File(originalPath);row.stamp=String(file.length)+'@'+file.modified.getTime();
+                        }
                         var sidecar=new File(file.fsName+'.lettering.json');
                         if(sidecar.exists){
                             var metadata=MJSON.parse(MTA.read(sidecar));metadata.regions=metadata.regions||{};metadata.renderer=MTA.uiVersion;
                             for(var li=0;li<result.layouts.length;li++){var info=result.layouts[li],key='$'+info.id,oldInfo=metadata.regions[key]||{};
-                                metadata.regions[key]={styleId:oldInfo.styleId||null,text:oldInfo.text||info.sourceText,renderedText:info.content,layout:info.selection,
+                                metadata.regions[key]={styleId:oldInfo.styleId||null,text:(options.address||options.combined)?info.sourceText:(oldInfo.text||info.sourceText),renderedText:info.content,layout:info.selection,
                                     sizeException:info.sizeException||null,size:info.size,leading:info.leading};}
                             MTA.writeCheckpoint(new File(row.output+'.lettering.json'),MJSON.stringify(metadata));
                         }
                     }
                     row.status=result.errors.length?'needs_attention':'complete';
                 }catch(e){row.error=String(e.message||e);if(/Đã hủy/.test(row.error))log.cancelled=true;}
-                finally{if(doc)doc.close(SaveOptions.DONOTSAVECHANGES);if(!app.documents.length){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){}try{$.gc();}catch(_){}}}
+                finally{
+                    try{if(doc)doc.close(SaveOptions.DONOTSAVECHANGES);}catch(_){}
+                    doc=null;
+                    try{if(typeof PurgeTarget!=='undefined'){
+                        if(!app.documents.length)app.purge(PurgeTarget.ALLCACHES);
+                        else{app.purge(PurgeTarget.HISTORYCACHES);app.purge(PurgeTarget.CLIPBOARDCACHE);}
+                    }}catch(_){}
+                    try{$.gc();}catch(_){}
+                }
                 record(row);MTA.writeCheckpoint(logFile,MJSON.stringify(log));
                 if(log.cancelled)break;
             }
@@ -247,7 +468,14 @@ var MTARepair=(function(){
             if(active)app.activeDocument=active;app.displayDialogs=dialogs;app.preferences.rulerUnits=ruler;
             MTA.writeCheckpoint(logFile,MJSON.stringify(log));
         }
-        return {folder:out,log:log};
+        return {folder:out,log:log,pages:currentPages,total:items.length};
     }
-    return {inventory:inventory,repairDocument:repairDocument,runFolder:runFolder,nameRules:nameRules,replaceNames:replaceNames,stripAllHonorifics:stripAllHonorifics};
+    function runAddress(job,tick){
+        var result=runFolder(new Folder(job.source),tick,{address:job}),originals=inventory(new Folder(job.source)),byPath={},checkpoint=[];
+        for(var j=0;j<originals.length;j++)byPath['$'+originals[j].file.fsName]=originals[j].page;
+        for(var k=0;k<result.log.pages.length;k++){var row=result.log.pages[k];if(row.output){var page=MJSON.parse(MJSON.stringify(byPath['$'+row.input]));page.files={};page.files[/\.psd$/i.test(row.output)?'psd':'pdf']=row.output;checkpoint.push(page);}}
+        MTA.writeCheckpoint(new File(result.folder.fsName+'/draft_address.json'),MJSON.stringify({pages:checkpoint}));
+        return result;
+    }
+    return {inventory:inventory,parsePageRanges:parsePageRanges,selectBatchItems:selectBatchItems,repairDocument:repairDocument,runFolder:runFolder,nameRules:nameRules,replaceNames:replaceNames,stripAllHonorifics:stripAllHonorifics,addressText:addressText,runAddress:runAddress,normalizeDots:normalizeDots,batchOptions:batchOptions,commitOverwrite:commitOverwrite,fitWithRecovery:fitWithRecovery};
 })();

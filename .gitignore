@@ -35,6 +35,7 @@ __pycache__/
 /dist/
 /input/
 /datasets/
+/dataset-manga/
 /checkpoints/
 .mypy_cache/
 .coverage
@@ -42,3 +43,8 @@ htmlcov/
 *.pdf
 *.tif
 *.tiff
+# Post-translation review checkpoints contain private manga dialogue.
+*.address_review*.json
+address_fixed_*/
+
+*.bilingual/

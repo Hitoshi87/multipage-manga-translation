@@ -3,11 +3,12 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from manga_ai.runtime.resources import sha256_file
-from manga_ai.translation.vision import focused_plan, image_parts, image_plan, public_plan
+from manga_ai.translation.vision import _numbered_outlines, focused_plan, image_parts, image_plan, public_plan
 
 
 class VisionDetailTests(unittest.TestCase):
@@ -39,3 +40,65 @@ class VisionDetailTests(unittest.TestCase):
             state={'pages':[{'page_id':'p','manifest':str(folder/'manifest.json'),
                              'image_digest':sha256_file(image),'segments':[seg]}]}
             self.assertEqual(len(image_parts(image_plan(state,{'targets':[seg]},'target_crop'))),1)
+
+    def test_numbered_outline_protects_source_pixels_and_keeps_private_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / 'original.png'
+            picture = Image.new('RGB', (260, 190), '#ebeadf')
+            draw = ImageDraw.Draw(picture)
+            segments = [{'id': 'edge', 'page_id': 'p', 'box': [100, 0, 60, 90]},
+                        {'id': 'nearby', 'page_id': 'p', 'box': [140, 84, 70, 80]},
+                        {'id': 'other', 'page_id': 'p', 'box': [172, 100, 65, 64]}]
+            for s in segments:
+                x, y, _, _ = s['box']
+                draw.line((x, y, x+20, y+20), fill='black', width=2)
+            picture.save(path)
+            original_hash = sha256_file(path)
+            state = {'pages': [{'page_id': 'p', 'manifest': str(folder / 'manifest.json'),
+                                'image_digest': original_hash, 'segments': segments}]}
+            for mode in ('target_crop', 'page'):
+                with self.subTest(mode=mode):
+                    plan = image_plan(state, {'targets': segments[1::-1]}, mode)
+                    item = plan[0]
+                    left, top, _, _ = item['crop_xyxy']
+                    self.assertEqual(item['target_ids'], ['nearby', 'edge'])
+                    self.assertEqual(item['targets_boxes'], [[140-left,84-top,210-left,164-top],
+                                                             [100-left,0-top,160-left,90-top]])
+                    self.assertEqual(item['image_sha256'], original_hash)
+                    self.assertNotIn('targets_boxes', public_plan(plan)[0])
+                    self.assertNotIn('protected_boxes', public_plan(plan)[0])
+                    part = image_parts(plan)[0]['image_url']['url']
+                    self.assertTrue(part.startswith('data:image/jpeg;base64,'))
+                    encoded = Image.open(io.BytesIO(base64.b64decode(part.split(',', 1)[1])))
+                    annotated = _numbered_outlines(picture.crop(item['crop_xyxy']), item)
+                    self.assertEqual(encoded.size, annotated.size)
+                    offset = 24
+                    for s in segments:
+                        x,y,w,h = s['box']
+                        x1 = min(x+w, item['crop_xyxy'][2])
+                        source = picture.crop((x,y,x1,y+h))
+                        actual = annotated.crop((x-left+offset,y-top+offset,x1-left+offset,y+h-top+offset))
+                        self.assertIsNone(ImageChops.difference(source, actual).getbbox())
+                    self.assertEqual(annotated.getpixel((100-left+offset, offset-2)), (20, 93, 156))
+                    badge = annotated.crop((100-left+offset, offset-20, 117-left+offset, offset-2))
+                    colors = {color for _, color in badge.getcolors()}
+                    self.assertIn((20, 93, 156), colors)
+                    self.assertIn((255, 255, 255), colors)
+            self.assertEqual(sha256_file(path), original_hash)
+
+    def test_alpha_stays_png_until_budget_and_then_composites_on_white(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'original.png'
+            picture = Image.new('RGBA', (64, 64), (20, 40, 60, 0))
+            ImageDraw.Draw(picture).rectangle((24, 24, 39, 39), fill=(20, 40, 60, 255))
+            picture.save(path)
+            plan = [{'mode': 'page', 'crop_xyxy': [0,0,64,64], 'image_path': path, 'image_sha256': sha256_file(path)}]
+            data = image_parts(plan)[0]['image_url']['url']
+            self.assertTrue(data.startswith('data:image/png;base64,'))
+            self.assertEqual(Image.open(io.BytesIO(base64.b64decode(data.split(',')[1]))).getpixel((0,0))[3], 0)
+            with patch('manga_ai.translation.vision.MAX_ALPHA_PNG_BYTES', 32):
+                data = image_parts(plan)[0]['image_url']['url']
+            self.assertTrue(data.startswith('data:image/jpeg;base64,'))
+            photo = Image.open(io.BytesIO(base64.b64decode(data.split(',')[1])))
+            self.assertEqual(photo.getpixel((0,0)), (255,255,255))

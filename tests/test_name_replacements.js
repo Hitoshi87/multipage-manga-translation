@@ -14,7 +14,7 @@ assert.strictEqual(api.replaceNames('Nguyễn An, nguyễn an!',[{from:'Nguyễn
 assert.strictEqual(api.nameRules([{from:' A ',to:' B '},{from:'',to:''}]).length,1);
 assert.throws(()=>api.nameRules([{from:'A',to:'B'},{from:'a',to:'C'}]),/trùng/);
 assert.throws(()=>api.nameRules([{from:'A',to:''}]),/cả tên/);
-assert.throws(()=>api.nameRules(Array(4).fill({from:'A',to:'B'})),/3 cặp/);
+assert.throws(()=>api.nameRules(Array(6).fill({from:'A',to:'B'})),/5 cặp/);
 assert.strictEqual(api.replaceNames('nothing',rule).count,0);
 console.log('Three literal name rules: case, Unicode boundaries, whitespace, overlap and no cascades PASS');
 const clean=[{from:'Ajisawa',to:'Shinjuku',dropAfter:'Takumi'}],opts={stripHonorifics:true};

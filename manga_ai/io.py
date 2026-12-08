@@ -30,15 +30,82 @@ def write_json(path, value):
             os.unlink(temporary)
 
 
+def _import_xlsx(path):
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            sinfo = archive.getinfo("xl/sharedStrings.xml")
+            if sinfo.file_size > 10_000_000:
+                raise ValueError("Nội dung XLSX vượt giới hạn 10 MB")
+            sxml = archive.read(sinfo)
+            if b"<!DOCTYPE" in sxml or b"<!ENTITY" in sxml:
+                raise ValueError("XLSX chứa XML không được hỗ trợ")
+            for si in ET.fromstring(sxml).iter(ns + "si"):
+                shared.append("".join(t.text or "" for t in si.iter(ns + "t")))
+        sheets = sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n))
+        if not sheets:
+            raise ValueError("XLSX không có trang tính hợp lệ")
+        info = archive.getinfo(sheets[0])
+        if info.file_size > 10_000_000:
+            raise ValueError("Nội dung XLSX vượt giới hạn 10 MB")
+        xml = archive.read(info)
+    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
+        raise ValueError("XLSX chứa XML không được hỗ trợ")
+    root = ET.fromstring(xml)
+    lines = []
+    last_page = None
+    for row in root.iter(ns + "row"):
+        cells = []
+        for cell in row.findall(ns + "c"):
+            ctype = cell.attrib.get("t", "")
+            value = ""
+            if ctype == "s":
+                vnode = cell.find(ns + "v")
+                if vnode is not None and vnode.text and vnode.text.isdigit():
+                    idx = int(vnode.text)
+                    if 0 <= idx < len(shared):
+                        value = shared[idx]
+            elif ctype == "inlineStr":
+                value = "".join(t.text or "" for t in cell.iter(ns + "t"))
+            else:
+                vnode = cell.find(ns + "v")
+                if vnode is not None and vnode.text is not None:
+                    value = vnode.text
+            text = value.strip()
+            if text:
+                cells.append(text)
+        if not cells:
+            continue
+        if len(cells) == 1:
+            lines.append(cells[0])
+        else:
+            # Common scanlation sheet layout: [Page/ID, Source JP, Translation VI] -> emit page marker on page change + rightmost text.
+            first = cells[0]
+            if re.fullmatch(r"(?:\[(?:PAGE|Trang)\s+\d+\]|(?:Trang|Page)\s+\d+|\d+)", first, re.I):
+                num = str(int(re.search(r"\d+", first).group(0)))
+                if num != last_page:
+                    lines.append(f"[Trang {num}]")
+                    last_page = num
+                lines.append(cells[-1])
+            else:
+                lines.append(cells[-1])
+    return "\n".join(lines)
+
+
 def import_text(path):
     path = Path(path)
-    if path.suffix.lower() == ".txt":
+    suffix = path.suffix.lower()
+    if suffix == ".txt":
         raw = path.read_bytes()
         if len(raw) > 5_000_000:
             raise ValueError("TXT vượt giới hạn 5 MB")
         return raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-    if path.suffix.lower() != ".docx":
-        raise ValueError("Chỉ nhận TXT UTF-8/UTF-16 hoặc DOCX")
+    if suffix == ".xlsx":
+        return _import_xlsx(path)
+    if suffix != ".docx":
+        raise ValueError("Chỉ nhận TXT UTF-8/UTF-16, DOCX hoặc XLSX")
     with zipfile.ZipFile(path) as archive:
         info = archive.getinfo("word/document.xml")
         if info.file_size > 10_000_000:
@@ -91,7 +158,7 @@ def import_translation_folder(path):
     folder = Path(path)
     chosen = {}
     for file in sorted(folder.iterdir(), key=lambda p: p.name.casefold()):
-        if file.suffix.lower() not in ('.txt', '.docx') or file.name.startswith('~$'):
+        if file.suffix.lower() not in ('.txt', '.docx', '.xlsx') or file.name.startswith('~$'):
             continue
         key = re.sub(r'_polished$', '', file.stem, flags=re.I).casefold()
         if key not in chosen or file.stem.casefold().endswith('_polished'):
@@ -107,7 +174,7 @@ def import_translation_folder(path):
             pages[key] = lines
         files.append(str(file))
     if not files:
-        raise ValueError('Không có TXT/DOCX trong thư mục')
+        raise ValueError('Không có TXT/DOCX/XLSX trong thư mục')
     # Folder imports always use filename numbers, never ordinal fallback.
     text = '\n\n'.join('[Trang '+key+']\n'+'\n'.join(v.replace('\n', '\\n') for v in pages[key])
                          for key in sorted(pages, key=int))
