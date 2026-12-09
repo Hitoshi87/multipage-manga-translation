@@ -26,6 +26,10 @@ except ImportError:  # The rest of the application also runs on Windows.
     fcntl = None
 
 
+RECYCLE_RSS_KIB = int(4.5 * 1024**2)
+RECYCLE_FREE_PERCENT = 25
+
+
 def photoshop_processes():
     out = subprocess.check_output(['/bin/ps', '-axo', 'pid=,comm='], text=True)
     result = []
@@ -117,7 +121,7 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
             except OSError:
                 pass
         if pressure is not None and ((memory_limit_kib and peak_rss_kib >= memory_limit_kib) or
-                                     (min_system_free_percent is not None and min_system_free_percent < 20)):
+                                     (min_system_free_percent is not None and min_system_free_percent < RECYCLE_FREE_PERCENT)):
             try:
                 pressure.touch()
             except OSError:
@@ -299,7 +303,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
     batch_cap = default_volume_batch_size()
     state = {'state': 'starting', 'cursor': 0, 'crashes': 0, 'total_crashes': 0, 'app': app_path,
              'batch_size': batch_cap, 'memory_limit_kib': physical_memory_limit_kib(),
+             'batches_per_attempt': 1,
              'peak_photoshop_rss_kib': 0}
+    recycle_rss_limit = min(RECYCLE_RSS_KIB, state['memory_limit_kib'])
     low_memory_batches = 0
     launch_failures = 0
     upstream_failures = 0
@@ -307,12 +313,12 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
 
     def wait_for_memory():
         free = system_free_percent()
-        if free is None or free >= 25:
+        if free is None or free >= RECYCLE_FREE_PERCENT:
             state['system_free_percent'] = free
             return not cancel_path.exists()
         deadline = time.monotonic() + 300
         notified = False
-        while free is not None and free < 25:
+        while free is not None and free < RECYCLE_FREE_PERCENT:
             if cancel_path.exists():
                 return False
             state.update(state='waiting_memory', system_free_percent=free,
@@ -351,16 +357,17 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                              ';$.global.MTA_SUPERVISED_RESULT=' + json.dumps(str(attempt_path), ensure_ascii=True) +
                              ';$.global.MTA_SUPERVISED_CURSOR=' + str(state['cursor']) +
                              ';$.global.MTA_SUPERVISED_BATCH_SIZE=' + str(state['batch_size']) +
+                             ';$.global.MTA_SUPERVISED_MAX_BATCHES=' + str(state['batches_per_attempt']) +
                              ';$.global.MTA_SUPERVISED_PRESSURE=' + json.dumps(str(pressure), ensure_ascii=True) +
                              ';try{$.evalFile(new File(' + json.dumps(job['script'], ensure_ascii=True) + '));}'+
                              'finally{$.global.MTA_SUPERVISED_JOB=null;$.global.MTA_SUPERVISED_SCOPE=null;'+
                              '$.global.MTA_SUPERVISED_RESULT=null;$.global.MTA_SUPERVISED_CURSOR=null;'+
-                             '$.global.MTA_SUPERVISED_BATCH_SIZE=null;$.global.MTA_SUPERVISED_PRESSURE=null;}}}', encoding='utf-8')
+                             '$.global.MTA_SUPERVISED_BATCH_SIZE=null;$.global.MTA_SUPERVISED_MAX_BATCHES=null;$.global.MTA_SUPERVISED_PRESSURE=null;}}}', encoding='utf-8')
         state.update(state='running', pid=pid, attempt=attempt, message='')
         write_json(status_path, state)
         credential_before = credential_version(job.get('profile', {}).get('key_env', 'MANGA_TRANSLATION_API_KEY'))
         result = launch_attempt(app_path, bootstrap, started=started, cancel=cancel_path, pid=pid,
-                                pressure=pressure, memory_limit_kib=state['memory_limit_kib'],
+                                pressure=pressure, memory_limit_kib=recycle_rss_limit,
                                 progress=job.get('progress'))
         peak = max(0, int(getattr(result, 'peak_rss_kib', 0) or 0))
         min_free = getattr(result, 'min_system_free_percent', None)
@@ -423,6 +430,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             if peak >= state['memory_limit_kib'] or (min_free is not None and min_free < 20):
                 state['batch_size'] = 1
                 low_memory_batches = 0
+            elif peak >= recycle_rss_limit or (min_free is not None and min_free < RECYCLE_FREE_PERCENT):
+                state['batch_size'] = min(state['batch_size'], 2)
+                low_memory_batches = 0
             elif peak and state['batch_size'] < batch_cap:
                 low_memory_batches += 1
                 if low_memory_batches >= 2:
@@ -430,6 +440,10 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                     low_memory_batches = 0
             else:
                 low_memory_batches = 0
+            # A live pressure marker can still stop a longer attempt at a page checkpoint.
+            state['batches_per_attempt'] = (2 if state['batch_size'] == 4 and
+                                            0 < peak < recycle_rss_limit and
+                                            min_free is not None and min_free >= RECYCLE_FREE_PERCENT else 1)
             state.update(state='restarting')
             write_json(status_path, state)
             recycle_started = time.monotonic()
@@ -510,6 +524,7 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         # Retry only one page at a time after a crash to reduce peak pressure
         # and avoid repeating the entire four-page scan group.
         state['batch_size'] = 1
+        state['batches_per_attempt'] = 1
         low_memory_batches = 0
         if state['crashes'] > max_crashes:
             raise RuntimeError('Photoshop thoát nhiều lần tại cùng một nhóm; đã dừng để tránh lặp vô hạn.')

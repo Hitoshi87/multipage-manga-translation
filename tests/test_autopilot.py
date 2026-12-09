@@ -122,6 +122,25 @@ class AutopilotTests(unittest.TestCase):
         mapping=service.export_mapping(self.project,first['run_id'],draft=True,page_ids=['page2'])
         self.assertEqual([p['page_id'] for p in mapping['data']['pages']],['page2'])
 
+    def test_four_page_window_prepares_one_group_for_a_two_page_export(self):
+        service.save_profile(self.project, {'group_size':20})
+        folder = self.dir/'4'
+        folder.mkdir()
+        (folder/'original.png').write_bytes(b'fourth page')
+        manifest = json.loads((self.dir/'1'/'manifest.json').read_text())
+        write_json(folder/'manifest.json', manifest)
+        service.index_page(self.project, folder/'manifest.json', 'page4', 4)
+        with patch.object(service, 'call_provider', side_effect=self.ok) as provider:
+            report = autopilot.autopilot(self.project, auto_exclude=False, max_page_ordinal=4)
+            run = service.load(self.project)['runs'][-1]
+            first = service.export_mapping(self.project, run['id'], draft=True, page_ids=['page1','page2'])['data']['pages']
+            second = autopilot.autopilot(self.project, auto_exclude=False, max_page_ordinal=4)
+        provider.assert_called_once()
+        self.assertTrue(report['done'] and second['done'])
+        self.assertEqual([page['page_id'] for page in first], ['page1','page2'])
+        self.assertEqual([target['page_id'] for target in run['groups'][0]['targets']],
+                         ['page1','page2','page3','page4'])
+
     def test_streaming_rejects_changed_prior_source(self):
         with patch.object(service,'call_provider',side_effect=self.ok):
             first=autopilot.autopilot(self.project,auto_exclude=False,max_page_ordinal=1)

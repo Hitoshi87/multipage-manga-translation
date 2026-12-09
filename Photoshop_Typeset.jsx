@@ -15,8 +15,10 @@
     var supervisedScope=$.global.MTA_SUPERVISED_SCOPE || supervisedPath;
     var supervisedCursor=Number($.global.MTA_SUPERVISED_CURSOR || 0), supervisedJob=null, supervisorStarting=null, supervisedProgressAt=0, supervisedLastMessage='Đang chuẩn bị';
     var supervisedBatchSize=Number($.global.MTA_SUPERVISED_BATCH_SIZE || 4);
+    var supervisedMaxBatches=Number($.global.MTA_SUPERVISED_MAX_BATCHES || 1);
     var supervisedPressure=$.global.MTA_SUPERVISED_PRESSURE || null;
     $.global.MTA_SUPERVISED_JOB=null;$.global.MTA_SUPERVISED_RESULT=null;$.global.MTA_SUPERVISED_CURSOR=null;$.global.MTA_SUPERVISED_SCOPE=null;$.global.MTA_SUPERVISED_BATCH_SIZE=null;$.global.MTA_SUPERVISED_PRESSURE=null;
+    $.global.MTA_SUPERVISED_MAX_BATCHES=null;
     var oldRuler = app.preferences.rulerUnits, oldType = app.preferences.typeUnits;
     var oldDialogs = app.displayDialogs;
     var initial = app.documents.length ? app.activeDocument : null;
@@ -956,9 +958,9 @@
                 var names={};for(var ck=0;ck<sources.length;ck++){var nm=decodeURI(sources[ck].name);if(names[nm])throw Error('Tên trang bị trùng: '+nm);names[nm]=true;}
                 var order=[];if(cfg.indices){for(var oi=0;oi<cfg.indices.length;oi++)if(cfg.indices[oi]>=0&&cfg.indices[oi]<sources.length)order.push(cfg.indices[oi]);}else{for(var oj=0;oj<sources.length;oj++)order.push(oj);}
                 var chunkPageIds=[];for(var cp=0;cp<order.length;cp++)chunkPageIds.push(decodeURI(sources[order[cp]].name));
-                var scannedOrder=[],layoutWarnings={};
-                for(var ox=0;ox<order.length;ox++){
-                    var ix=order[ox];volumeProgress=cfg.label+'Trang '+(ox+1)+'/'+order.length;if(!tick('Nhận diện và đọc chữ',5+10*ox/order.length))throw Error('Đã hủy');var doc=null,own=false;
+                var scanOrder=cfg.scanIndices||order,scannedOrder=[],layoutWarnings={},scanYield=false;
+                for(var ox=0;ox<scanOrder.length;ox++){
+                    var ix=scanOrder[ox];volumeProgress=cfg.label+'Trang '+(ox+1)+'/'+scanOrder.length;if(!tick('Nhận diện và đọc chữ',5+10*ox/scanOrder.length))throw Error('Đã hủy');var doc=null,own=false;
                     var page=decodeURI(sources[ix].name);
                     try{measurePage(page,'scan',function(){
                         doc=srcFolder?app.open(sources[ix]):sources[ix];own=!!srcFolder;var existing=null,data=loadProject();
@@ -973,14 +975,6 @@
                         else{var scanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
                         });
                         measurePage(page,'baberu',function(){rpc({operation:'translation_auto_ocr_page',project:project,page_id:decodeURI(doc.name)});});
-                        if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off'){
-                            try{
-                                measurePage(page,'visual_ocr',function(){
-                                    var numeric;
-                                    do{numeric=rpc({operation:'translation_visual_ocr_page',project:project,page_id:decodeURI(doc.name)}).data;}while(!numeric.done);
-                                });
-                            }catch(ve){if(cancelled||ve.workerUnresponsive||paymentRequired(ve))throw ve;addFailure({group_id:decodeURI(doc.name),stage:'visual_ocr',error:String(ve.message||ve)});}
-                        }
                         scannedOrder.push(ix);
                     }catch(scanError){
                         if(cancelled||scanError.workerUnresponsive||paymentRequired(scanError))throw scanError;
@@ -991,9 +985,39 @@
                     }finally{if(own&&doc)doc.close(SaveOptions.DONOTSAVECHANGES);if(own && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     // Finish at least one scanned page, then checkpoint it and
                     // restart before opening more pages under memory pressure.
-                    if(cfg.pressureFile && scannedOrder.length && (new File(cfg.pressureFile)).exists)break;
+                    if(cfg.pressureFile && scannedOrder.length && (new File(cfg.pressureFile)).exists){scanYield=true;break;}
                 }
-                order=scannedOrder;
+                var preparedThrough=cfg.streamLimit;
+                if(scanYield && cfg.streamLimit)cfg.streamLimit=Math.min(cfg.streamLimit,scannedOrder[scannedOrder.length-1]+1);
+                if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off'){
+                    for(var offset=0;offset<scannedOrder.length;offset+=4){
+                        var visualPages=[];
+                        for(var vp=offset;vp<Math.min(offset+4,scannedOrder.length);vp++)visualPages.push(decodeURI(sources[scannedOrder[vp]].name));
+                        var request=visualPages.length===1?
+                            {operation:'translation_visual_ocr_page',project:project,page_id:visualPages[0]}:
+                            {operation:'translation_visual_ocr_batch',project:project,page_ids:visualPages};
+                        var numeric,startedVisual;
+                        try{
+                            do{
+                                startedVisual=(new Date()).getTime();
+                                numeric=rpc(request).data;
+                                var seconds=volumeSeconds(startedVisual),counts=numeric.attempted_by_page;
+                                if(counts && numeric.attempted){
+                                    for(var name in counts)addVolumeTiming(pageTiming(name),'visual_ocr',seconds*counts[name]/numeric.attempted);
+                                }else addVolumeTiming(pageTiming(visualPages[0]),'visual_ocr',seconds);
+                            }while(!numeric.done);
+                        }catch(ve){
+                            addVolumeTiming(pageTiming(visualPages[0]),'visual_ocr',volumeSeconds(startedVisual));
+                            if(cancelled||ve.workerUnresponsive||paymentRequired(ve))throw ve;
+                            addFailure({group_id:visualPages.join(', '),stage:'visual_ocr',error:String(ve.message||ve)});
+                        }
+                    }
+                }
+                var exportOrder=[];
+                for(var ei=0;ei<order.length;ei++){
+                    for(var si=0;si<scannedOrder.length;si++)if(order[ei]===scannedOrder[si]){exportOrder.push(order[ei]);break;}
+                }
+                order=exportOrder;
                 if(!order.length){
                     var pendingState=loadProject(),pendingRun=pendingState.runs.length?latestRun(pendingState):null;
                     updateGroupTimings(pendingRun);
@@ -1072,7 +1096,7 @@
                     }catch(be){if(be.workerUnresponsive)throw be;log.push({page:decodeURI(sources[bi].name),status:'failed',error:String(be.message||be)});}
                     finally{if(owned&&d)d.close(SaveOptions.DONOTSAVECHANGES);if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     logFile=writeVolumeCheckpoint(current);
-                    if(cfg.pressureFile && cfg.streamLimit && bi+1<cfg.streamLimit && (new File(cfg.pressureFile)).exists){
+                    if(cfg.pressureFile && cfg.streamLimit && bi+1<sources.length && (new File(cfg.pressureFile)).exists){
                         return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,engine:chosen,
                                 autoExcluded:autoExcluded,aborted:report.aborted,abortReason:report.abort_reason,
                                 memoryYield:true,nextStart:bi+1};
@@ -1085,7 +1109,8 @@
                     if(cfg.openReport!==false){try{(new File(rep2.html)).execute();}catch(_){}}
                 }catch(re){if(re.workerUnresponsive)throw re;reportNote=' (Không tạo được báo cáo: '+String(re.message||re)+')';}
                 cfg.note('Đã xuất bản nháp; kiểm tra báo cáo '+logFile.fsName+'. Sự cố: '+failed.length+'; OCR/dịch chưa được tự xác nhận.'+reportNote);
-                return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,summary:rep2?rep2.summary:null,html:rep2?rep2.html:null,engine:chosen,autoExcluded:autoExcluded,aborted:report.aborted,abortReason:report.abort_reason};
+                return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,summary:rep2?rep2.summary:null,html:rep2?rep2.html:null,engine:chosen,autoExcluded:autoExcluded,aborted:report.aborted,abortReason:report.abort_reason,
+                    preparedThrough:scanYield?cfg.streamLimit:preparedThrough};
             }catch(error){
                 if(paymentRequired(error))return abortVolume(String(error.message||error));
                 throw error;
@@ -1153,6 +1178,7 @@
             }
             var size=(cfg.batchSize===1 || cfg.batchSize===2 || cfg.batchSize===4)?cfg.batchSize:
                 (typeof defaultVolumeBatchSize!=='undefined' && defaultVolumeBatchSize===2?2:4);
+            var preparedThrough=previous&&previous.streaming?Number(previous.max_page_ordinal||0):0;
             var count=0,batches=0;
             for(var start=cfg.startIndex||0;start<files.length;){
                 if(cfg.sourceKey && MTA.sourceProjectKey(cfg.folder.fsName,MTA.volumeSourceFiles(cfg.folder,cfg.pageNames))!==cfg.sourceKey){
@@ -1160,22 +1186,35 @@
                     var updated=cfg.reconcileSource();cfg.sourceKey=updated.sourceKey;cfg.heavyPages=updated.heavyPages;
                     files=MTA.volumeSourceFiles(cfg.folder,cfg.pageNames);
                 }
-                var end=memoryBatchEnd(files,start,size,cfg.heavyPages),indices=[];
+                // The export batch can shrink while the translation window stays aligned.
+                var windowEnd=memoryBatchEnd(files,start,size===1?1:4-start%4,cfg.heavyPages);
+                var end=Math.min(windowEnd,memoryBatchEnd(files,start,size,cfg.heavyPages)),indices=[],scanIndices=[];
                 for(var i=start;i<end;i++){
                     var name=decodeURI(files[i].name),done=false;
                     for(var j=0;j<shared.length;j++)if(shared[j].page===name && volumePageFinished(shared[j]))done=true;
                     if(!done)indices.push(i);
                 }
                 if(!indices.length){count+=end-start;start=end;continue;}
+                scanIndices=indices.slice(0);
+                for(var ahead=end;ahead<windowEnd;ahead++){
+                    if(ahead<preparedThrough)continue;
+                    var aheadName=decodeURI(files[ahead].name),finished=false;
+                    for(var logged=0;logged<shared.length;logged++)if(shared[logged].page===aheadName&&volumePageFinished(shared[logged])){finished=true;break;}
+                    if(!finished)scanIndices.push(ahead);
+                }
                 cfg.note('Nhóm trang '+(start+1)+'–'+end+'/'+files.length+': OCR → dịch → clean → xuất PDF…');
                 var part={};for(var key in cfg)part[key]=cfg[key];
-                part.indices=indices;part.streamLimit=end;part.sharedLog=shared;part.sharedFailures=sharedFailures;part.sharedTimings=sharedTimings;part.openReport=false;
+                part.indices=indices;part.scanIndices=scanIndices;part.streamLimit=windowEnd;part.sharedLog=shared;part.sharedFailures=sharedFailures;part.sharedTimings=sharedTimings;part.openReport=false;
                 part.label='[Nhóm '+(start+1)+'–'+end+'/'+files.length+'] ';
                 last=runVolume(part);shared=last.log;sharedFailures=last.failed;count+=indices.length;
                 if(last.aborted)throw Error(volumeAbortMessage(last.abortReason));
                 if(last.memoryYield){last.recycle=true;return last;}
+                preparedThrough=Math.max(preparedThrough,last.preparedThrough||0);
                 batches++;
-                if(cfg.maxBatches && batches>=cfg.maxBatches && end<files.length){last.recycle=true;last.nextStart=end;return last;}
+                if(cfg.maxBatches && end<files.length && (batches>=cfg.maxBatches || end-start<size ||
+                        memoryBatchEnd(files,end,size,cfg.heavyPages)-end<size)){
+                    last.recycle=true;last.nextStart=end;return last;
+                }
                 start=end;
             }
             if(!last && old){
@@ -2355,7 +2394,7 @@
                     var res=runStreamingVolume({project:supervisedJob.project,profile:supervisedJob.profile,title:supervisedJob.title,
                         note:easySay,engine:supervisedJob.engine,folder:folder,pageNames:supervisedJob.pageNames,output:out,sourceKey:supervisedJob.sourceKey,
                         startIndex:supervisedCursor,batchSize:supervisedBatchSize,pressureFile:supervisedPressure,heavyPages:supervisedJob.heavyPages||[],resumeSavedProfile:true,
-                        reconcileSource:function(){return reconcileSupervisedSource(supervisedJob,supervisedPath,folder,out);},maxBatches:1,openFinalReport:false});
+                        reconcileSource:function(){return reconcileSupervisedSource(supervisedJob,supervisedPath,folder,out);},maxBatches:supervisedMaxBatches,openFinalReport:false});
                     response=res.recycle?{state:'recycle',next_cursor:res.nextStart}:{state:res.pendingPages.length?'needs_attention':'complete',
                         message:res.pendingPages.length?'Còn '+res.pendingPages.length+' trang chưa hoàn tất; xem báo cáo và chạy lại để tiếp tục.':'Đã chạy hết các nhóm. Xem báo cáo trong '+out.fsName,
                         pending_pages:res.pendingPages,summary:res.summary,report:res.html};

@@ -155,7 +155,8 @@ def is_low_memory_machine(threshold_gib=20):
 
 
 def default_volume_batch_size():
-    return 2 if is_low_memory_machine(16) else 4
+    total = total_physical_memory_bytes()
+    return 2 if total and total < 16 * 1024**3 else 4
 
 
 def configure_low_memory_session_options(options, max_threads=2):

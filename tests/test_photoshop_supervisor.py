@@ -272,10 +272,40 @@ class SupervisorTest(unittest.TestCase):
                  patch.object(supervisor,'process_alive',return_value=False), \
                  patch.object(supervisor,'start_photoshop',return_value=12):
                 result=supervisor.run_job(job,sleep=lambda _:None)
-            self.assertEqual(sizes,[2,1])
+            self.assertEqual(sizes,[4,1])
             self.assertEqual(result['state'],'complete')
             self.assertEqual(result['min_system_free_percent'],15)
             self.assertEqual(result['last_min_system_free_percent'],40)
+
+    def test_soft_memory_threshold_limits_attempt_then_restores_two_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.make_job(tmp)
+            attempts = []
+            peaks = [3000000, supervisor.RECYCLE_RSS_KIB, 3000000, 3000000, 3000000]
+            minima = [50, 50, 24, 50, 50]
+            cursors = [4, 12, 14, 16, 18]
+
+            def attempt(app, wrapper, **kwargs):
+                import re
+                self.assertEqual(kwargs['memory_limit_kib'], supervisor.RECYCLE_RSS_KIB)
+                text = Path(wrapper).read_text()
+                i = len(attempts)
+                attempts.append(tuple(int(re.search(key+r'=(\d+)', text)[1])
+                                      for key in ('MTA_SUPERVISED_BATCH_SIZE', 'MTA_SUPERVISED_MAX_BATCHES')))
+                response = {'state':'recycle', 'next_cursor':cursors[i]} if i < len(peaks) else {'state':'complete'}
+                write_json(Path(wrapper).with_suffix('.json'), response)
+                return SimpleNamespace(stderr='', peak_rss_kib=peaks[i] if i < len(peaks) else peaks[-1],
+                                       min_system_free_percent=minima[i] if i < len(minima) else minima[-1])
+
+            with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                 patch.object(supervisor, 'physical_memory_limit_kib', return_value=5500000), \
+                 patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
+                 patch.object(supervisor, 'system_free_percent', return_value=50), \
+                 patch.object(supervisor, 'process_alive', return_value=False), \
+                 patch.object(supervisor, 'start_photoshop', return_value=12):
+                result = supervisor.run_job(job, sleep=lambda _:None)
+            self.assertEqual(attempts, [(4,1),(4,2),(2,1),(2,1),(2,1),(4,2)])
+            self.assertEqual(result['state'],'complete')
 
     def test_cancellation_before_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:

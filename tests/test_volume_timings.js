@@ -4,7 +4,7 @@ const vm = require('vm');
 
 const source = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
 const sources = [{name:'001.jpg'}, {name:'002.jpg'}, {name:'003.jpg'}];
-const run = {id:'run_test', streaming:true, profile_revision:'r', blocked_ids:[], groups:[
+const run = {id:'run_test', streaming:true, profile_revision:'r', max_page_ordinal:3, blocked_ids:[], groups:[
     {id:'first_group', status:'completed', targets:[], results:[],
         attempts:[{at:'earlier', status:'completed', draft_seconds:2, review_seconds:3}]},
     {id:'next_group', status:'completed', targets:[], results:[],
@@ -73,6 +73,10 @@ const ctx = {
             elapsed += 3000;
             if(payment === op)throw new Error('API HTTP 402\nLog: mock');
             return {data:{done:true}};
+        case 'translation_visual_ocr_batch':
+            assert.deepStrictEqual(Array.from(request.page_ids), ['002.jpg','003.jpg']);
+            elapsed += 6000;
+            return {data:{done:true, attempted:3, attempted_by_page:{'002.jpg':1,'003.jpg':2}}};
         case 'translation_autopilot':
             hasRun = true;
             return {run_id:run.id, done:true, parked:[]};
@@ -145,6 +149,15 @@ assert.deepStrictEqual(beforeFirstRun.timings.pages['002.jpg'], {scan:1,baberu:2
 payment = null;
 ctx.runStreamingVolume({...cfg,startIndex:1,batchSize:1});
 assert.strictEqual(readCheckpoint().timings.pages['002.jpg'].visual_ocr, 6);
+
+reset();
+payment = null;
+run.max_page_ordinal = 0;
+ctx.runStreamingVolume(cfg);
+assert.strictEqual(attempts.filter(op=>op==='translation_visual_ocr_batch').length, 1);
+assert.strictEqual(readCheckpoint().timings.pages['002.jpg'].visual_ocr, 2);
+assert.strictEqual(readCheckpoint().timings.pages['003.jpg'].visual_ocr, 4);
+assert.deepStrictEqual(readCheckpoint().pages.map(page=>page.page), ['001.jpg','002.jpg']);
 
 const buildSource = source.slice(source.indexOf('        function build('),source.indexOf('        // Shared volume pipeline'));
 vm.runInContext(buildSource,ctx);

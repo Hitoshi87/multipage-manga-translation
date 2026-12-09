@@ -312,7 +312,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const streamCtx={File:MockFile,savePdf:{value:true},savePsd:{value:false},MTA:{sourceNameAllowed:()=>true,validOutput:p=>!!p && !p.includes('broken')},latestDraftLog:()=>null,
       rpc(req){if(req.operation==='translation_load')return {runs:[],profiles:[{revision:'a'}]};return {};},
       runVolume(part){
-        batches.push({indices:Array.from(part.indices),limit:part.streamLimit});
+        batches.push({indices:Array.from(part.indices),scan:Array.from(part.scanIndices),limit:part.streamLimit});
         const scoped=streamCtx.MTA.volumeSourceFiles(part.folder,part.pageNames);
         part.indices.forEach(i=>part.sharedLog.push({page:scoped[i].name,status:'draft',mapped:1,required:1,files:{pdf:'/out/'+scoped[i].name+'.pdf'}}));
         return {log:part.sharedLog,summary:{pages:part.sharedLog.length},html:null};
@@ -343,8 +343,8 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     assert.notStrictEqual(ctx.MTA.sourceProjectKey('/in',pages),ctx.MTA.sourceProjectKey('/in',all));
     batches.length=0;
     streamCtx.runStreamingVolume({...cfg,heavyPages:['3.png','7.png']});
-    assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1],[2],[3,4,5],[6],[7,8]],'large pages are isolated without skipping neighbors');
-    assert.deepStrictEqual(batches.map(b=>b.limit),[2,3,6,7,9]);
+    assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1],[2],[3],[4,5],[6],[7],[8]],'large pages are isolated without skipping neighbors');
+    assert.deepStrictEqual(batches.map(b=>b.scan),batches.map(b=>b.indices),'preparation never crosses a heavy page');
     const saved={run_id:'run1',pages:[0,1,2].map(i=>({page:all[i].name,status:'draft',mapped:1,required:1,files:{pdf:'/out/'+all[i].name+'.pdf'}}))};
     streamCtx.latestDraftLog=()=>({fsName:'/out/draft_run1.json'});
     streamCtx.MTA.read=()=>JSON.stringify(saved);streamCtx.MJSON=JSON;
@@ -383,6 +383,12 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const compact=streamCtx.runStreamingVolume({...cfg,maxBatches:1,openFinalReport:false});
     assert.strictEqual(compact.nextStart,2);
     assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1]]);
+    assert.deepStrictEqual(batches[0].scan,[0,1,2,3],'soft pressure keeps the four-page translation window');
+    assert.strictEqual(batches[0].limit,4);
+    batches.length=0;
+    const healthy=streamCtx.runStreamingVolume({...cfg,batchSize:4,maxBatches:2,openFinalReport:false});
+    assert.strictEqual(healthy.nextStart,8,'healthy Photoshop handles two four-page windows per launch');
+    assert.deepStrictEqual(batches.map(b=>b.limit),[4,8]);
     streamCtx.defaultVolumeBatchSize=4;
     streamCtx.runVolume=part=>({log:[{page:'1.png'}],failed:[],memoryYield:true,nextStart:1});
     const pressured=streamCtx.runStreamingVolume({...cfg,maxBatches:1,pressureFile:'/pressure',openFinalReport:false});

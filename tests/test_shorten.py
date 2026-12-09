@@ -81,6 +81,7 @@ class ShortenTests(unittest.TestCase):
 
     def test_a_shorter_rewrite_is_a_proposal_until_manually_approved(self):
         def provider(profile, prompt, payload):
+            self.assertEqual(profile['thinking'], 'disabled')
             return json.dumps({'items': [{'id': payload['items'][0]['id'], 'vi': SHORT}]}), {}
         with patch.object(service, 'call_provider', side_effect=provider):
             report = shorten.auto_shorten(self.project)

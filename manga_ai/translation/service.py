@@ -9,6 +9,7 @@ import unicodedata
 import time
 import uuid
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -377,88 +378,154 @@ def auto_ocr_page(path, page_id, cancel=None):
 
 
 def visual_ocr_page(path, page_id, cancel=None):
-    """Independently transcribe selected crops, without feeding the OCR to vision.
+    return _visual_ocr(path, [page_id], cancel, page_id=page_id)
 
-    One bounded request handles up to eight crops on a page. The model's text
-    remains a proposal; it never overwrites or verifies the Japanese source.
-    """
-    from .vision import focused_plan, image_parts, MAX_DETAIL_CROPS
-    state=load(path)
-    if not state['profiles']:raise ValueError('Cần cấu hình series')
-    profile=state['profiles'][-1];settings=profile['values']
-    if settings.get('vision_mode','off')=='off':
-        return envelope('visual_ocr','completed',{'page_id':page_id,'done':True,'skipped':'vision_off'})
-    page=next((p for p in state['pages'] if p['page_id']==page_id),None)
-    if not page:raise ValueError('Không tìm thấy trang')
-    ids={s['id'] for s in page['segments']}
-    for run in state['runs']:
-        if any(ids.intersection(t['id'] for t in g.get('targets',[])+g.get('context',[])) for g in run.get('groups',[])):
-            return envelope('visual_ocr','completed',{'page_id':page_id,'done':True,'skipped':'run_already_references_page'})
-    eligible=[]
-    for segment in page['segments']:
-        # Long runs of kanji may contain names or terms with small furigana.
-        # This is a retrieval heuristic, not a claim that a name is present.
-        jp=unicodedata.normalize('NFKC',segment.get('jp') or '')
-        raw=''.join((unicodedata.normalize('NFKC',segment.get('raw_ocr') or '')).split())
-        prefix=re.match(r'^[ァ-ヺー]{2,}',jp)
-        outside_sfx_suspect=bool(prefix and raw and prefix.group() not in raw)
-        if segment.get('source_status') in ('verified','user_corrected','excluded') or not (
-            re.search(r'[0-9]|[\u3400-\u9fff]{4,}',jp) or outside_sfx_suspect):continue
-        cached=segment.get('visual_ocr') or {}
-        if (cached.get('based_on_revision')==segment.get('source_revision') and
-            cached.get('image_digest')==page.get('image_digest') and cached.get('profile_revision')==profile['revision']):continue
-        eligible.append(segment)
-    if not eligible:return envelope('visual_ocr','completed',{'page_id':page_id,'done':True,'attempted':0})
-    targets=eligible[:MAX_DETAIL_CROPS]
-    if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
-    plan=focused_plan(state,targets)
-    call_profile={**settings,'_vision_images':image_parts(plan)}
-    payload={'crops':[{'id':s['id'],'image_number':i+1} for i,s in enumerate(targets)]}
-    system=('Independently transcribe Japanese text, Arabic digits and small furigana inside the target balloon in each image. '
+
+def visual_ocr_batch(path, page_ids, cancel=None):
+    """Independently transcribe up to eight selected crops across four pages."""
+    from .vision import MAX_PAGES
+    if (not isinstance(page_ids, list) or not 1 <= len(page_ids) <= MAX_PAGES
+            or any(not isinstance(page, str) or not page for page in page_ids)
+            or len(set(page_ids)) != len(page_ids)):
+        raise ValueError('Cần 1–4 trang OCR ảnh cận không trùng')
+    return _visual_ocr(path, page_ids, cancel)
+
+
+def _needs_visual_ocr(segment):
+    if segment.get('source_status') in ('verified', 'user_corrected', 'excluded'):
+        return False
+    jp = unicodedata.normalize('NFKC', segment.get('jp') or '').strip()
+    raw = unicodedata.normalize('NFKC', segment.get('raw_ocr') or '').strip()
+    if not jp or jp in SENTINELS:
+        return True
+    if re.search(r'[0-9]|[一二三四五六七八九十百千万億〇零]+(?:円|年|月|日|分|時|人|個|割)|'
+                 r'[\u3400-\u9fff]{4,}|[\u3400-\u9fff]{2,4}(?:さん|さま|様|君|ちゃん|先生)', jp):
+        return True
+    if raw and raw not in SENTINELS:
+        raw = ''.join(c for c in raw if c.isalnum())
+        text = ''.join(c for c in jp if c.isalnum())
+        prefix = re.match(r'^[ァ-ヺー]{2,}', jp)
+        if raw and prefix and prefix.group() not in raw:
+            return True
+        return min(len(raw), len(text)) >= 3 and SequenceMatcher(None, raw, text).ratio() < .65
+    return (segment.get('source_provenance') or {}).get('based_on') == 'baberu'
+
+
+def _visual_ocr_rows(raw, targets):
+    from .providers import ProviderJSONError
+    if isinstance(raw, str):
+        fence = re.fullmatch(r'\s*```(?:json)?\s*(.*?)\s*```\s*', raw, flags=re.I | re.S)
+        if fence:
+            raw = fence.group(1)
+    try:
+        document = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ProviderJSONError('OCR ảnh cận trả JSON không hợp lệ') from exc
+    rows = document.get('items') if isinstance(document, dict) and set(document)=={'items'} else None
+    if (not isinstance(rows,list) or len(rows)!=len(targets) or
+        any(not isinstance(row,dict) or not {'id','main_text','uncertain'}.issubset(row) or set(row)-{'id','main_text','uncertain','furigana'} or
+            row['id']!=target['id'] or not isinstance(row['main_text'],str) or
+            len(row['main_text'])>4000 or type(row['uncertain']) is not bool or
+            not isinstance(row.get('furigana',[]),list) or len(row.get('furigana',[]))>32
+            for row,target in zip(rows,targets))):
+        raise ProviderJSONError('OCR ảnh cận trả sai danh sách vùng')
+    return rows
+
+
+def _visual_ocr(path, page_ids, cancel, *, page_id=None):
+    from collections import Counter
+    from .providers import ProviderJSONError, ProviderResponseError
+    from .vision import focused_plan, image_parts, MAX_DETAIL_CROPS, MAX_IMAGE_BYTES
+
+    def result(status, **values):
+        scope = {'page_id': page_id} if page_id is not None else {'page_ids': page_ids}
+        return envelope('visual_ocr', status, {**scope, **values})
+
+    state = load(path)
+    if not state['profiles']:
+        raise ValueError('Cần cấu hình series')
+    profile = state['profiles'][-1]
+    settings = profile['values']
+    if settings.get('vision_mode','off') == 'off':
+        return result('completed', done=True, skipped='vision_off')
+    pages = {p['page_id']:p for p in state['pages']}
+    if any(name not in pages for name in page_ids):
+        raise ValueError('Không tìm thấy trang')
+    referenced = {target['id'] for run in state['runs'] for group in run.get('groups', [])
+                  for target in group.get('targets', []) + group.get('context', [])}
+    eligible = []
+    for name in page_ids:
+        page = pages[name]
+        if any(segment['id'] in referenced for segment in page['segments']):
+            if page_id is not None:
+                return result('completed', done=True, skipped='run_already_references_page')
+            continue
+        for segment in page['segments']:
+            if not _needs_visual_ocr(segment):
+                continue
+            cached = segment.get('visual_ocr') or {}
+            if (cached.get('based_on_revision') == segment.get('source_revision') and
+                    cached.get('image_digest') == page.get('image_digest') and cached.get('profile_revision') == profile['revision']):
+                continue
+            eligible.append(segment)
+    if not eligible:
+        return result('completed', done=True, attempted=0)
+    targets = eligible[:MAX_DETAIL_CROPS]
+    system = ('Independently transcribe Japanese text, Arabic digits and small furigana inside the target balloon in each image. '
         'Ignore sound effects and other lettering outside that balloon. '
         'The images are numbered in the same order as crops. Read each crop, including small digits and readings; '
         'do not translate or guess blurred characters. No OCR transcription is provided. '
         'Return JSON only: {"items":[{"id":"crop id","main_text":"Japanese text or empty string",'
         '"furigana":[{"base":"text in main_text","reading":"visible kana"}],'
         '"uncertain":true or false}]}. Use an empty furigana list if unreadable. Return one item per crop in order.')
-    raw,meta=call_provider(call_profile,system,payload)
-    try:result=json.loads(raw)
-    except (TypeError,ValueError) as exc:raise ValueError('OCR ảnh cận trả JSON không hợp lệ') from exc
-    rows=result.get('items') if isinstance(result,dict) and set(result)=={'items'} else None
-    if (not isinstance(rows,list) or len(rows)!=len(targets) or
-        any(not isinstance(row,dict) or not {'id','main_text','uncertain'}.issubset(row) or set(row)-{'id','main_text','furigana','uncertain'} or
-            row['id']!=target['id'] or not isinstance(row['main_text'],str) or
-            len(row['main_text'])>4000 or type(row['uncertain']) is not bool or
-            not isinstance(row.get('furigana',[]),list) or len(row.get('furigana',[]))>32
-            for row,target in zip(rows,targets))):
-        raise ValueError('OCR ảnh cận trả sai danh sách vùng')
-    # Invalid optional readings must not discard other useful transcriptions.
-    # They remain unverified and are explicitly marked uncertain.
-    for row in rows:
-        readings=row.get('furigana',[]);valid=[]
-        if not row['main_text'].strip():row['uncertain']=True
-        for f in readings:
-            if (isinstance(f,dict) and set(f)=={'base','reading'} and isinstance(f['base'],str) and
-                f['base'] and f['base'] in row['main_text'] and isinstance(f['reading'],str) and
-                re.fullmatch(r'[\u3040-\u30ffー]{1,80}',f['reading'])):
-                valid.append(f)
-        if len(valid)!=len(readings):row['uncertain']=True
-        row['furigana']=valid
-    if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
-    if any(sha256_file(item['image_path'])!=item['image_sha256'] for item in plan):raise ValueError('Ảnh đã đổi trong khi OCR ảnh cận')
-    latest=load(path);current_page=next(p for p in latest['pages'] if p['page_id']==page_id)
-    if latest['profiles'][-1]['revision']!=profile['revision'] or current_page.get('image_digest')!=page.get('image_digest'):
-        raise ValueError('Profile hoặc ảnh đã đổi trong khi OCR ảnh cận')
-    current={s['id']:s for s in current_page['segments']}
-    for target,row in zip(targets,rows):
-        segment=current.get(target['id'])
-        if not segment or segment_version(segment)!=segment_version(target):raise ValueError('Nguồn đã đổi trong khi OCR ảnh cận')
-        segment['visual_ocr']={'main_text':row['main_text'].strip(),'uncertain':row['uncertain'],
-            'furigana':row.get('furigana',[]),'status':'proposed','origin':'independent_vision_crop','based_on_revision':segment['source_revision'],
+    for attempt in range(2):
+        if cancel and Path(cancel).exists():
+            raise ValueError('Đã hủy')
+        plan = focused_plan(state, targets)
+        images = image_parts(plan)
+        while sum(len(image['image_url']['url']) for image in images) > MAX_IMAGE_BYTES:
+            if len(targets) == 1:
+                raise ValueError('Ảnh OCR cận vượt giới hạn tải lên')
+            targets, plan, images = targets[:-1], plan[:-1], images[:-1]
+        payload = {'crops':[{'id':s['id'],'image_number':i+1} for i,s in enumerate(targets)]}
+        try:
+            raw, meta = call_provider({**settings, 'thinking':'disabled', '_vision_images':images}, system, payload)
+            rows = _visual_ocr_rows(raw, targets)
+        except (ProviderJSONError, ProviderResponseError) as exc:
+            if attempt or (isinstance(exc, ProviderResponseError) and exc.metadata.get('finish_reason') != 'length'):
+                raise
+            targets = targets[:max(1, len(targets)//2)]
+        else:
+            break
+    if cancel and Path(cancel).exists():
+        raise ValueError('Đã hủy')
+    latest = load(path)
+    if latest['profiles'][-1]['revision'] != profile['revision']:
+        raise ValueError('Profile đã đổi trong khi OCR ảnh cận')
+    current_pages = {p['page_id']:p for p in latest['pages']}
+    current = {s['id']:s for p in latest['pages'] for s in p['segments']}
+    checked_images = set()
+    for target, row, item in zip(targets, rows, plan):
+        page = current_pages.get(item['page_id'])
+        if item['page_id'] not in checked_images:
+            if (not page or page.get('image_digest') != item['image_sha256']
+                    or sha256_file(Path(item['image_path'])) != item['image_sha256']):
+                raise ValueError('Ảnh đã đổi trong khi OCR ảnh cận')
+            checked_images.add(item['page_id'])
+        segment = current.get(target['id'])
+        if not segment or segment_version(segment) != segment_version(target):
+            raise ValueError('Nguồn đã đổi trong khi OCR ảnh cận')
+        readings = row.get('furigana', [])
+        valid = [f for f in readings if isinstance(f, dict) and set(f)=={'base','reading'}
+                 and isinstance(f['base'], str) and f['base'] and f['base'] in row['main_text']
+                 and isinstance(f['reading'], str) and re.fullmatch(r'[ぁ-ゖァ-ヺー]{1,80}', f['reading'])]
+        text = row['main_text'].strip()
+        segment['visual_ocr'] = {'main_text':text,'uncertain':row['uncertain'] or not text or len(valid)!=len(readings),
+            'furigana':valid,'status':'proposed','origin':'independent_vision_crop','based_on_revision':segment['source_revision'],
             'image_digest':page['image_digest'],'profile_revision':profile['revision']}
     save(path,latest)
-    return envelope('visual_ocr','review_required',{'page_id':page_id,'done':len(eligible)<=MAX_DETAIL_CROPS,
-        'attempted':len(targets),'verified':False,'metadata':meta})
+    return result('review_required', done=len(eligible)==len(targets), attempted=len(targets),
+                  attempted_by_page=dict(Counter(item['page_id'] for item in plan)), verified=False, metadata=meta)
 
 
 def verify_page(manifest_path, snapshot_path):
@@ -533,6 +600,7 @@ def refresh_stream_profile(run, profile):
 def prepare_stream(path, max_page_ordinal):
     """Append bounded chronological groups to a frozen streaming run."""
     from .grouping import build_groups
+    from .vision import MAX_PAGES
     if type(max_page_ordinal) is not int or max_page_ordinal < 1:
         raise ValueError('Giới hạn trang không hợp lệ')
     state=load(path)
@@ -579,7 +647,7 @@ def prepare_stream(path, max_page_ordinal):
         run['groups'].extend(build_groups(new,version=segment_version,system=run['compiled_system'],
             group_size=int(settings['group_size']),context_segments=int(settings.get('context_segments',2)),
             max_input_chars=int(settings.get('max_input_chars',24000)),
-            max_pages=4,
+            max_pages=MAX_PAGES,
             # Quote detection reaches farther back than the ordinary context
             # window, but selected context remains bounded by input limits.
             prior_context=ready[max(0,start-16):start]))

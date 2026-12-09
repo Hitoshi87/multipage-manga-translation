@@ -185,7 +185,7 @@ def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, bu
             payload = {'items': [{'id': c['segment_id'], 'jp': c['jp'], 'vi': c['vi'], 'max_chars': c['budget']} for c in group]}
             started = time.monotonic()
             try:
-                raw, _meta = service.call_provider(profile, SYSTEM, payload)
+                raw, _meta = service.call_provider({**profile, 'thinking':'disabled'}, SYSTEM, payload)
                 answers = _parse(raw)
             except Exception as exc:
                 report['errors'].append({'page_id': page_id, 'error': str(exc)[:160]})
