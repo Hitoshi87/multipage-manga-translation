@@ -1356,18 +1356,37 @@
             var context=reviewContext(item,chosenStyleId),at=context.at,old=context.old,cfg=context.options;
             cfg.lineCount=lineCount||0;
             var cut=old.name.indexOf(item.region+' |'),prefix=cut>0?old.name.substr(0,cut):'';
+            var wasVisible=old.visible;
             var created=MTA.addBubbleText(at.doc,context.group,context.region,newText,cfg),placed=MTA.lastLayout();
             try{
-                created.name=prefix+item.region+' | '+newText.substr(0,40).replace(/[\r\n]/g,' ');created.visible=old.visible;
+                created.name=prefix+item.region+' | '+newText.substr(0,40).replace(/[\r\n]/g,' ');created.visible=wasVisible;
                 if(/AI PHỤC HỒI/.test(old.name) && !MTA.addWhiteStroke(at.doc,created,Math.max(1,Math.min(4,at.doc.width.as('px')/480))))throw Error('Không tạo được viền tương phản.');
                 // Keep the original layer until the new one has passed placement and the file saves.
                 old.visible=false;reviewSave(at.doc);
-            }catch(e){old.visible=created.visible;created.remove();throw e;}
-            old.remove();reviewSave(at.doc);
+            }catch(e){
+                old.visible=wasVisible;
+                try{created.remove();}catch(_){}
+                throw Error('Chưa lưu file Photoshop (lỗi ở bước tạo layer / lưu lần 1): '+String(e.message||e));
+            }
+            try{
+                old.remove();
+            }catch(e){
+                throw Error('Đã lưu file Photoshop ở lần 1 (layer mới đã lưu, layer cũ đang ẩn), nhưng xóa layer cũ thất bại và sidecar chưa cập nhật: '+String(e.message||e));
+            }
+            try{
+                reviewSave(at.doc);
+            }catch(e){
+                throw Error('Đã lưu file Photoshop ở lần 1 (layer mới đã có trên đĩa), nhưng lưu lần 2 sau khi xóa layer cũ thất bại và sidecar chưa cập nhật. Layer mới vẫn còn trong tài liệu, có thể lưu lại hoặc thử lại an toàn: '+String(e.message||e));
+            }
             var snapshot=context.snapshot||{schema:1,options:cfg,regions:{}};
             snapshot.regions=snapshot.regions||{};snapshot.regions['$'+item.region]={styleId:placed&&placed.styleId||null,text:newText,lineCount:lineCount||0,layout:placed&&placed.selection||null,renderedText:placed&&placed.content||null};
-            MTA.writeCheckpoint(context.sidecar,MJSON.stringify(snapshot));
-            try{if(item.segment_id&&runId)rpc({operation:'translation_accept',project:project,run_id:runId,edits:[{id:item.segment_id,text:newText}]});}catch(_){}
+            try{
+                MTA.writeCheckpoint(context.sidecar,MJSON.stringify(snapshot));
+            }catch(e){
+                throw Error('Đã lưu file Photoshop thành công với layer mới, nhưng ghi sidecar (.lettering.json) thất bại. Không mất layer đã sửa; cần đối soát hoặc thử lại: '+String(e.message||e));
+            }
+            // H0: layer relayout/save only updates Photoshop + sidecar and never approves meaning or lettering in the project.
+            return {saved:true,sidecarSaved:true,styleId:placed&&placed.styleId||null,lineCount:lineCount||0,text:newText,renderedText:placed&&placed.content||null};
         }
         function openReview(expectedProject,reviewFolder){
             reviewFolder=reviewFolder||outputFolder;
@@ -1393,14 +1412,17 @@
             var srcLine=right.add('statictext',undefined,'',{multiline:true});srcLine.preferredSize=[420,38];
             var row1=right.add('group');
             var openBtn=row1.add('button',undefined,'Mở trang và chọn layer');
-            var applyBtn=row1.add('button',undefined,'Áp dụng lời sửa');
+            var applyBtn=row1.add('button',undefined,'Áp dụng lời sửa (chỉ layer)');
+            applyBtn.helpTip='Chỉ dàn lại layer chữ, lưu file Photoshop và cập nhật sidecar. Không tự đánh dấu duyệt nghĩa hay duyệt bản rút gọn trong project.';
+            var approvePanelBtn=row1.add('button',undefined,'Mở duyệt câu…');
+            approvePanelBtn.helpTip='Mở đúng câu này trong panel Duyệt bản dịch để chủ động xác nhận bản dịch nghĩa hoặc duyệt bản rút gọn (lettering).';
             var row2=right.add('group');row2.add('statictext',undefined,'Chỉnh nhanh:');
             var bLeft=row2.add('button',undefined,'Trái'),bRight=row2.add('button',undefined,'Phải'),bUp=row2.add('button',undefined,'Lên'),bDown=row2.add('button',undefined,'Xuống');
             var bBig=row2.add('button',undefined,'Chữ to hơn'),bSmall=row2.add('button',undefined,'Chữ nhỏ hơn');
             var row3=right.add('group');
             var doneBtn=row3.add('button',undefined,'Đã ổn, mục tiếp theo');
             var skipLook=row3.add('button',undefined,'Bỏ qua các mục "nên xem"');
-            var msg=d.add('statictext',undefined,'');msg.characters=88;
+            var msg=d.add('statictext',undefined,'',{multiline:true});msg.preferredSize=[760,40];
             var bottom=d.add('group');bottom.alignment='right';bottom.add('button',undefined,'Đóng',{name:'ok'});
             var shown=[];
             function current(){return list.selection?shown[list.selection.index]:null;}
@@ -1440,7 +1462,8 @@
             bLeft.onClick=function(){move(-1,0);};bRight.onClick=function(){move(1,0);};bUp.onClick=function(){move(0,-1);};bDown.onClick=function(){move(0,1);};
             bBig.onClick=function(){scale(106);};bSmall.onClick=function(){scale(94);};
             openBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var at=reviewFocus(it);msg.text=at.text?'Đã mở trang và chọn layer chữ '+it.region+'.':'Đã mở trang (không thấy layer chữ riêng của vùng này).';});};
-            applyBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var t=textBox.text.replace(/^\s+|\s+$/g,'');if(!t)throw Error('Câu trống.');reviewRelayout(it,t,it.source_run_id||queue.run_id,it.source_project||project,styleChoice(),chosenProposal&&chosenProposal.text===t?chosenProposal.lines:0);it.vi=t;resetProposals();msg.text='Đã áp dụng lời sửa, style và lưu file Photoshop.';});};
+            applyBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var t=textBox.text.replace(/^\s+|\s+$/g,'');if(!t)throw Error('Câu trống.');reviewRelayout(it,t,it.source_run_id||queue.run_id,it.source_project||project,styleChoice(),chosenProposal&&chosenProposal.text===t?chosenProposal.lines:0);it.vi=t;it._layerSaved=true;resetProposals();msg.text=it.segment_id?'Đã cập nhật layer, lưu file Photoshop và sidecar. Trạng thái duyệt trong project chưa đổi — dùng "Mở duyệt câu…" nếu muốn xác nhận nghĩa hoặc bản rút gọn.':'Đã cập nhật layer, lưu file Photoshop và sidecar (không đổi project).';});};
+            approvePanelBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var targetProject=it.source_project||project,targetRunId=it.source_run_id||queue.run_id;if(!it.segment_id||!targetRunId)throw Error('Mục này chưa gắn mã câu (segment_id) hoặc lượt dịch trong project để mở duyệt.');var draft=textBox.text.replace(/^\s+|\s+$/g,'');var outcome=openTranslationReview(targetProject,{runId:targetRunId,segmentId:it.segment_id,draftText:draft,fromLayerSaved:!!it._layerSaved});if(outcome&&outcome.action==='semantic')msg.text='Đã xác nhận bản dịch nghĩa trong project.';else if(outcome&&outcome.action==='lettering')msg.text='Đã duyệt bản rút gọn (lettering) trong project; trạng thái duyệt nghĩa được giữ nguyên.';else msg.text='Đã đóng panel duyệt câu; trạng thái duyệt trong project không thay đổi.';});};
             function markDone(items){
                 var keys=[],i;for(i=0;i<items.length;i++){items[i].done=true;keys.push(items[i].key);}
                 rpc({operation:'review_mark',state:stateFile.fsName,keys:keys,status:'done'});
@@ -1450,6 +1473,60 @@
             refill();if(current())list.onChange();
             d.show();
             if(reviewDoc){try{reviewSave(reviewDoc);}catch(_){}}
+        }
+        function openTranslationReview(targetProject,opts){
+            opts=opts||{};
+            var data=rpc({operation:'translation_load',project:targetProject});
+            if(!data.runs||!data.runs.length)throw Error('Chưa có lượt dịch');
+            var run=null;
+            if(opts.runId){
+                for(var ri=0;ri<data.runs.length;ri++)if(data.runs[ri].id===opts.runId){run=data.runs[ri];break;}
+                if(!run)throw Error('Không tìm thấy lượt dịch '+opts.runId+' trong project.');
+            }else run=data.runs[data.runs.length-1];
+            var rows=[],source={},owners={};
+            for(var p=0;p<data.pages.length;p++)for(var s=0;s<data.pages[p].segments.length;s++)source[data.pages[p].segments[s].id]=data.pages[p].segments[s];
+            for(var g=0;g<run.groups.length;g++)for(var j=0;j<run.groups[g].results.length;j++){rows.push(run.groups[g].results[j]);owners[run.groups[g].results[j].id]=run.groups[g].id;}
+            if(!rows.length)throw Error('Chưa có bản dịch');
+            var initialIndex=0;
+            if(opts.segmentId){
+                initialIndex=-1;
+                for(var fi=0;fi<rows.length;fi++)if(rows[fi].id===opts.segmentId){initialIndex=fi;break;}
+                if(initialIndex<0)throw Error('Không tìm thấy câu '+opts.segmentId+' trong lượt dịch '+run.id+'.');
+            }
+            var r=new Window('dialog','Duyệt bản dịch');r.orientation='column';r.alignChildren='fill';
+            var list=r.add('listbox',undefined,[]);list.preferredSize=[700,180];
+            for(var n=0;n<rows.length;n++)list.add('item',rows[n].id+' | '+rows[n].status+' ['+rows[n].flags.join(', ')+'] | '+rows[n].semantic_translation.substr(0,50));
+            var jp=r.add('edittext',undefined,'',{multiline:true,readonly:true});jp.preferredSize=[700,60];
+            var layerRef=null,copyToSemantic=null,copyToLettering=null,hasDraft=opts.draftText!==undefined&&opts.draftText!=='';
+            if(hasDraft){
+                r.add('statictext',undefined,'Chữ đang hiển thị trên layer (từ Rà soát nhanh — không tự ghi đè, chọn rõ hành động bên dưới):');
+                layerRef=r.add('edittext',undefined,opts.draftText,{multiline:true,readonly:true});layerRef.preferredSize=[700,48];
+                var draftActions=r.add('group');
+                copyToSemantic=draftActions.add('button',undefined,'Chép chữ layer vào bản dịch nghĩa');
+                copyToLettering=draftActions.add('button',undefined,'Chép chữ layer vào bản rút gọn');
+            }
+            var vi=r.add('edittext',undefined,'',{multiline:true,scrolling:true});vi.preferredSize=[700,80];
+            r.add('statictext',undefined,'Bản rút gọn để chèn (chỉ dùng sau khi duyệt):');
+            var lettering=r.add('edittext',undefined,'',{multiline:true,scrolling:true});lettering.preferredSize=[700,60];
+            var buttons=r.add('group');buttons.add('statictext',undefined,'Điểm thủ công (1–5, tùy chọn):');var score=buttons.add('edittext',undefined,'');score.characters=3;var approve=buttons.add('button',undefined,'Lưu và xác nhận câu');var qa=buttons.add('button',undefined,'QA nhóm (dùng API)');buttons.add('button',undefined,'Đóng',{name:'cancel'});
+            var approveLettering=buttons.add('button',undefined,'Duyệt bản rút gọn');
+            qa.helpTip='Gợi ý độc lập cùng provider, có thể vẫn sai hoặc trùng thiên lệch; không tự sửa bản dịch.';
+            var lastAction=null,lastError=null;
+            function syncDraftButtons(row){
+                if(!hasDraft)return;
+                var sameRow=!opts.segmentId||(row&&row.id===opts.segmentId);
+                copyToSemantic.enabled=sameRow;copyToLettering.enabled=sameRow;
+            }
+            if(hasDraft){
+                copyToSemantic.onClick=function(){if(!list.selection)return;var row=rows[list.selection.index];if(opts.segmentId&&row.id!==opts.segmentId)return;vi.text=opts.draftText;};
+                copyToLettering.onClick=function(){if(!list.selection)return;var row=rows[list.selection.index];if(opts.segmentId&&row.id!==opts.segmentId)return;lettering.text=opts.draftText;};
+            }
+            list.onChange=function(){if(!list.selection)return;var row=rows[list.selection.index];jp.text=source[row.id]?source[row.id].jp:'';if(row.source_evidence)jp.text+='\nVision gợi ý (chưa xác nhận): '+row.source_evidence.main_text+'\nFurigana: '+MJSON.stringify(row.source_evidence.furigana);vi.text=row.semantic_translation;lettering.text=row.lettering_translation||'';syncDraftButtons(row);};
+            approve.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_accept',project:targetProject,run_id:run.id,edits:[{id:row.id,text:vi.text,quality_score:score.text?Number(score.text):null}]});row.semantic_translation=vi.text;row.status='human_approved';row.lettering_translation='';row.lettering_status='';lettering.text='';list.selection.text=row.id+' | đã duyệt | '+vi.text.substr(0,50);lastAction='semantic';lastError=null;}catch(e){lastError=String(e.message||e);alert((opts.fromLayerSaved?'File Photoshop vẫn giữ layer đã lưu; xác nhận bản dịch nghĩa trong project thất bại (cần đối soát): ':'')+lastError);}};
+            approveLettering.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_approve_lettering',project:targetProject,run_id:run.id,segment_id:row.id,text:lettering.text});row.lettering_translation=lettering.text;row.lettering_status='human_approved';lastAction='lettering';lastError=null;alert('Đã duyệt bản rút gọn; bản đầy đủ vẫn được giữ.');}catch(e){lastError=String(e.message||e);alert((opts.fromLayerSaved?'File Photoshop vẫn giữ layer đã lưu; duyệt bản rút gọn trong project thất bại (cần đối soát): ':'')+lastError);}};
+            qa.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];var q=rpc({operation:'translation_review_group',project:targetProject,run_id:run.id,group_id:owners[row.id]}).data;alert('QA chỉ gợi ý, hãy đối chiếu nguồn:\n'+MJSON.stringify(q.issues));}catch(e){alert(e.message);}};
+            list.selection=initialIndex;list.onChange();r.show();
+            return {action:lastAction,error:lastError,runId:run.id,segmentId:list.selection?rows[list.selection.index].id:null};
         }
         function currentLines() { var parsed = translations(); return parsed.pages[MTA.translationKey(parsed,selectedDoc().name,page.selection.index)] || []; }
         page.onChange = function () { state = null; };
@@ -1635,27 +1712,7 @@
                 useSuggestion.onClick=function(){if(candidate.text){edit.text=candidate.text;basedOn='baberu';}};
                 list.selection=0;list.onChange();d.show();
             }catch(e){alert(e.message);}};
-            reviewTranslation.onClick=function(){try{
-                var data=loadProject(),run=latestRun(data),rows=[],source={},owners={};
-                for(var p=0;p<data.pages.length;p++)for(var s=0;s<data.pages[p].segments.length;s++)source[data.pages[p].segments[s].id]=data.pages[p].segments[s];
-                for(var g=0;g<run.groups.length;g++)for(var j=0;j<run.groups[g].results.length;j++){rows.push(run.groups[g].results[j]);owners[run.groups[g].results[j].id]=run.groups[g].id;}
-                if(!rows.length)throw Error('Chưa có bản dịch');
-                var r=new Window('dialog','Duyệt bản dịch');r.orientation='column';r.alignChildren='fill';
-                var list=r.add('listbox',undefined,[]);list.preferredSize=[700,180];
-                for(var n=0;n<rows.length;n++)list.add('item',rows[n].id+' | '+rows[n].status+' ['+rows[n].flags.join(', ')+'] | '+rows[n].semantic_translation.substr(0,50));
-                var jp=r.add('edittext',undefined,'',{multiline:true,readonly:true});jp.preferredSize=[700,60];
-                var vi=r.add('edittext',undefined,'',{multiline:true,scrolling:true});vi.preferredSize=[700,80];
-                r.add('statictext',undefined,'Bản rút gọn để chèn (chỉ dùng sau khi duyệt):');
-                var lettering=r.add('edittext',undefined,'',{multiline:true,scrolling:true});lettering.preferredSize=[700,60];
-                var buttons=r.add('group');buttons.add('statictext',undefined,'Điểm thủ công (1–5, tùy chọn):');var score=buttons.add('edittext',undefined,'');score.characters=3;var approve=buttons.add('button',undefined,'Lưu và xác nhận câu');var qa=buttons.add('button',undefined,'QA nhóm (dùng API)');buttons.add('button',undefined,'Đóng',{name:'cancel'});
-                var approveLettering=buttons.add('button',undefined,'Duyệt bản rút gọn');
-                qa.helpTip='Gợi ý độc lập cùng provider, có thể vẫn sai hoặc trùng thiên lệch; không tự sửa bản dịch.';
-                list.onChange=function(){if(!list.selection)return;var row=rows[list.selection.index];jp.text=source[row.id]?source[row.id].jp:'';if(row.source_evidence)jp.text+='\nVision gợi ý (chưa xác nhận): '+row.source_evidence.main_text+'\nFurigana: '+MJSON.stringify(row.source_evidence.furigana);vi.text=row.semantic_translation;lettering.text=row.lettering_translation||'';};
-                approve.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_accept',project:project,run_id:run.id,edits:[{id:row.id,text:vi.text,quality_score:score.text?Number(score.text):null}]});row.semantic_translation=vi.text;row.status='human_approved';row.lettering_translation='';lettering.text='';list.selection.text=row.id+' | đã duyệt | '+vi.text.substr(0,50);}catch(e){alert(e.message);}};
-                approveLettering.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_approve_lettering',project:project,run_id:run.id,segment_id:row.id,text:lettering.text});row.lettering_translation=lettering.text;row.lettering_status='human_approved';alert('Đã duyệt bản rút gọn; bản đầy đủ vẫn được giữ.');}catch(e){alert(e.message);}};
-                qa.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];var q=rpc({operation:'translation_review_group',project:project,run_id:run.id,group_id:owners[row.id]}).data;alert('QA chỉ gợi ý, hãy đối chiếu nguồn:\n'+MJSON.stringify(q.issues));}catch(e){alert(e.message);}};
-                list.selection=0;list.onChange();r.show();
-            }catch(e){alert(e.message);}};
+            reviewTranslation.onClick=function(){try{openTranslationReview(project);}catch(e){alert(e.message);}};
             draftReview.onClick=function(){try{
                 var run=latestRun(loadProject()),doc=selectedDoc(),pages=rpc({operation:'translation_draft_mapping',project:project,run_id:run.id}).data.pages,found=null;
                 for(var q=0;q<pages.length;q++)if(pages[q].page_id===decodeURI(doc.name))found=pages[q];
