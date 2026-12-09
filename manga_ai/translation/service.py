@@ -105,7 +105,7 @@ def save(path, obj):
     write_json(path, obj)
 
 
-SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy'})
+SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_terms'})
 
 
 def save_profile(path, profile):
@@ -113,7 +113,7 @@ def save_profile(path, profile):
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
-               'address_policy', 'dialogue_review')
+               'address_policy', 'dialogue_review', 'forbidden_terms')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
@@ -134,6 +134,12 @@ def save_profile(path, profile):
         if state['profiles'] and field not in state['profiles'][-1]['values'] and field not in profile:
             defaults.pop(field)
     defaults.update(profile)
+    if 'forbidden_terms' in defaults:
+        from .dialogue import is_latin_name
+        terms = defaults['forbidden_terms']
+        if not isinstance(terms, list) or not all(isinstance(term, str) and is_latin_name(term.strip()) for term in terms):
+            raise ValueError('Từ cấm phải là danh sách tên hoặc thuật ngữ viết bằng chữ Latin')
+        defaults['forbidden_terms'] = list(dict.fromkeys(term.strip() for term in terms))
     if not isinstance(defaults.get('address_policy', ''), str) or len(defaults.get('address_policy', '')) > 6000 or type(defaults.get('dialogue_review', False)) is not bool:
         raise ValueError('Quy tắc xưng hô tối đa 6000 ký tự; kiểm tra ngữ cảnh cần true/false')
     compose(defaults)
@@ -634,6 +640,65 @@ def _apply_no_dialogue(row, segment, has_images):
         row['flags'].append('needs_review')
 
 
+def _confirmed_speaker(segment):
+    speaker = segment.get('speaker') or {}
+    if speaker.get('status') in ('confirmed', 'verified'):
+        return speaker.get('candidate')
+    return None
+
+
+def _apply_text_qa(rows, group, run, sources, positions, profile):
+    from .dialogue import glossary_replacements, replace_glossary_aliases, strip_honorifics
+    from .grouping import completed_before
+    from .qa import qa_warnings
+
+    terms = profile.get('forbidden_terms', [])
+    replacements = glossary_replacements(profile.get('glossary', ''), terms) if terms else {}
+    strip_suffixes = run.get('translation_quality_version', 0) >= 2 and profile.get('strip_honorifics', True)
+    current_rows = {row['id']: row for row in rows}
+    ordered_ids = list(sources)
+    for target, row in zip(group['targets'], rows):
+        original = row['vi']
+        clean, adjustments = replace_glossary_aliases(original, replacements)
+        glossary_changed = bool(adjustments)
+        if strip_suffixes:
+            clean, removed = strip_honorifics(clean)
+            if removed:
+                adjustments.append({'kind': 'honorific_removed', 'count': removed})
+        if adjustments:
+            row.update(vi=clean, _provider_translation=original, _text_adjustments=adjustments)
+
+        speaker = _confirmed_speaker(sources[row['id']])
+        previous_speaker, previous_text = None, ''
+        position = positions[row['id']]
+        if speaker and position:
+            previous_id = ordered_ids[position - 1]
+            previous_source = sources[previous_id]
+            previous_speaker = _confirmed_speaker(previous_source)
+            if speaker == previous_speaker:
+                previous = current_rows.get(previous_id)
+                if previous:
+                    previous_text = previous['vi']
+                else:
+                    for earlier in reversed(completed_before(run, group, positions)):
+                        previous = next((item for item in earlier['results'] if item['id'] == previous_id), None)
+                        if previous and same_source(previous, previous_source):
+                            previous_text = previous['semantic_translation']
+                            break
+
+        existing = row.pop('_qa_warnings', [])
+        if adjustments:
+            existing = [w for w in existing if w.startswith('dialogue_') or w == 'address_terms_changed']
+        else:
+            existing = [w for w in existing if w not in ('choppy_commas', 'ai_appositive', 'repeated_particle')]
+        warnings = qa_warnings(target['jp'], clean, forbidden_terms=terms, speaker=speaker,
+                               previous_text=previous_text, previous_speaker=previous_speaker)
+        if glossary_changed:
+            warnings.append('glossary_leftover')
+        if existing or warnings:
+            row['_qa_warnings'] = list(dict.fromkeys(existing + warnings))
+
+
 def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
     from .grouping import completed_before, payload_for_group, prior_readings, reading_order
     from .ledger import causal_ledger
@@ -778,17 +843,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             meta['dialogue_memory_ids']=[t['id'] for t in payload['dialogue_memory']]
         if payload.get('prior_translations'):
             meta['context_translation_ids']=[t['id'] for t in payload['prior_translations']]
-        if run.get('translation_quality_version', 0) >= 2 and profile.get('strip_honorifics', True):
-            from .dialogue import strip_honorifics
-            from .qa import qa_warnings
-            for target,row in zip(group['targets'],rows):
-                clean,removed=strip_honorifics(row['vi'])
-                if removed:
-                    row['_provider_translation']=row['vi'];row['vi']=clean
-                    row['_text_adjustments']=[{'kind':'honorific_removed','count':removed}]
-                    warnings=list(dict.fromkeys([w for w in row.get('_qa_warnings',[]) if w.startswith('dialogue_') or w=='address_terms_changed']+qa_warnings(target['jp'],clean)))
-                    if warnings:row['_qa_warnings']=warnings
-                    else:row.pop('_qa_warnings',None)
+        _apply_text_qa(rows, group, run, current, positions, profile)
         _quote_consistency(rows,group.get('quote_links',[]))
         def content(text):return ''.join(c for c in unicodedata.normalize('NFKC',text) if c.isalnum())
         for target,row in zip(group['targets'],rows):

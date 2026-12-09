@@ -1,5 +1,6 @@
 """Bounded dialogue continuity and deterministic lettering cleanup."""
 import re
+import unicodedata
 
 HONORIFIC = re.compile(r'(?<=[^\W\d_])\s*[-\u2010-\u2015\u2212\uff0d]\s*'
                        r'(?:senpai|sensei|sama|chan|dono|san|kun)(?!\w)', re.I)
@@ -18,6 +19,56 @@ def strip_honorifics(text):
         removed += 1
         return ''
     return HONORIFIC.sub(replace, text), removed
+
+
+LATIN_NAME = re.compile(r"[^\W\d_]+(?:[ ’'-][^\W\d_]+)*")
+
+
+def is_latin_name(value):
+    return (isinstance(value, str) and bool(LATIN_NAME.fullmatch(value))
+            and all(c in " ’'-" or unicodedata.name(c, '').startswith('LATIN ') for c in value))
+
+
+def forbidden_matches(text, terms):
+    """Match complete terms outside placeholders and markup."""
+    if not terms:
+        return []
+    pattern = r'(?<!\w)(?:' + '|'.join(map(re.escape, sorted(terms, key=len, reverse=True))) + r')(?!\w)'
+    protected = [match.span() for match in PROTECTED.finditer(text)]
+    return [match for match in re.finditer(pattern, text)
+            if not any(start < match.end() and match.start() < end for start, end in protected)]
+
+
+def glossary_replacements(glossary, forbidden_terms):
+    """Read unambiguous alias → name lines from a series glossary."""
+    replacements = {}
+    for line in glossary.splitlines():
+        aliases, separator, canonical = line.strip().removeprefix('- ').replace('->', '→').partition('→')
+        canonical = canonical.strip()
+        if not separator or not is_latin_name(canonical) or canonical in forbidden_terms:
+            continue
+        # Multiword names are written as names. Leave free-form glossary notes advisory.
+        words = canonical.split()
+        if len(words) > 1 and not all(word[0].isupper() for word in words):
+            continue
+        for alias in map(str.strip, aliases.split('/')):
+            if alias in forbidden_terms:
+                replacements.setdefault(alias, set()).add(canonical)
+    return {alias: next(iter(names)) for alias, names in replacements.items() if len(names) == 1}
+
+
+def replace_glossary_aliases(text, replacements):
+    parts = []
+    end = 0
+    changes = []
+    for match in forbidden_matches(text, replacements):
+        original = match.group()
+        canonical = replacements[original]
+        parts.extend((text[end:match.start()], canonical))
+        end = match.end()
+        changes.append({'kind': 'glossary_replaced', 'from': original, 'to': canonical})
+    parts.append(text[end:])
+    return ''.join(parts), changes
 
 
 def prior_translations(run, group):

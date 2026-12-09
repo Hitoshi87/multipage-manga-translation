@@ -1360,6 +1360,7 @@
             var style=field('Văn phong tiếng Việt',prior.style_prompt || 'Tự nhiên, sát nghĩa.',true);
             var localization=field('Quy tắc Việt hóa',prior.localization_policy,true);
             var glossary=field('Glossary / nhân vật',prior.glossary,true);
+            var forbidden=field('Từ cấm (phân cách bằng dấu phẩy)',(prior.forbidden_terms||[]).join(', '),false);
             var addressPolicy=field('Quy tắc xưng hô theo cặp nhân vật (chỉ quan hệ đã xác nhận)',prior.address_policy,true);
             var dialogueReview=dlg.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');dialogueReview.value=prior.dialogue_review!==false;
             var stripJapaneseSuffixes=dlg.add('checkbox',undefined,'Tự bỏ hậu tố Nhật -san/-kun/-chan… trong bản dịch mới');stripJapaneseSuffixes.value=prior.strip_honorifics!==false;
@@ -1394,7 +1395,12 @@
             var stopVolume=dlg.add('button',undefined,'Dừng tại điểm an toàn');stopVolume.enabled=false;
             action.add('button',undefined,'Đóng',{name:'cancel'});
             var note=dlg.add('statictext',undefined,'',{multiline:true});note.preferredSize=[700,44];
-            function profile(){return {series_name:series.text,general_prompt:general.text,style_prompt:style.text,localization_policy:localization.text,glossary:glossary.text,address_policy:addressPolicy.text,dialogue_review:dialogueReview.value,base_url:url.text,model:model.text,key_env:keyEnv.text,max_tokens:Number(tokens.text),group_size:Number(groupSize.text),max_input_chars:Number(inputLimit.text),context_segments:Number(contextLimit.text),timeout:Number(timeout.text),retries:Number(retries.text),input_price_per_million:priceIn.text?Number(priceIn.text):null,output_price_per_million:priceOut.text?Number(priceOut.text):null,json_mode:jsonMode.value,thinking:thinking.selection.text,vision_mode:vision.selection.text,auto_accept:autoAccept.value,strip_honorifics:stripJapaneseSuffixes.value===true};}
+            function profile(){
+                var value={series_name:series.text,general_prompt:general.text,style_prompt:style.text,localization_policy:localization.text,glossary:glossary.text,address_policy:addressPolicy.text,dialogue_review:dialogueReview.value,base_url:url.text,model:model.text,key_env:keyEnv.text,max_tokens:Number(tokens.text),group_size:Number(groupSize.text),max_input_chars:Number(inputLimit.text),context_segments:Number(contextLimit.text),timeout:Number(timeout.text),retries:Number(retries.text),input_price_per_million:priceIn.text?Number(priceIn.text):null,output_price_per_million:priceOut.text?Number(priceOut.text):null,json_mode:jsonMode.value,thinking:thinking.selection.text,vision_mode:vision.selection.text,auto_accept:autoAccept.value,strip_honorifics:stripJapaneseSuffixes.value===true};
+                var terms=MTADialogue.parseTerms(forbidden.text);
+                if(terms.length||prior.forbidden_terms!==undefined)value.forbidden_terms=terms;
+                return value;
+            }
             function loadProject(){return rpc({operation:'translation_load',project:project});}
             function latestRun(data){if(!data.runs.length)throw Error('Chưa có lượt dịch');return data.runs[data.runs.length-1];}
             var volumeRunning=false;
@@ -1404,7 +1410,7 @@
                 runVolume({project:project,profile:profile(),title:'Báo cáo: '+(series.text||'bộ truyện'),note:function(t){note.text=t;}});
             }catch(e){alert(e.message);}finally{volumeRunning=false;activeTaskDialog=null;oneClick.enabled=true;draftReview.enabled=true;action.enabled=true;stopVolume.enabled=false;cancelled=false;dlg.update();}};
             saveProfile.onClick=function(){try{rpc({operation:'translation_profile',project:project,profile:profile()});note.text='Đã lưu profile theo revision.';}catch(e){alert(e.message);}};
-            sampleProfile.onClick=function(){try{var p=rpc({operation:'translation_preset',name:'mayonaka_sample'});series.text=p.series_name;general.text=p.general_prompt;style.text=p.style_prompt;localization.text=p.localization_policy;glossary.text=p.glossary;addressPolicy.text=p.address_policy||'';dialogueReview.value=p.dialogue_review!==false;note.text='Đã điền mẫu từ trang 04–07; kiểm tra rồi bấm Lưu profile. Không tự tạo canon.';}catch(e){alert(e.message);}};
+            sampleProfile.onClick=function(){try{var p=rpc({operation:'translation_preset',name:'mayonaka_sample'});series.text=p.series_name;general.text=p.general_prompt;style.text=p.style_prompt;localization.text=p.localization_policy;glossary.text=p.glossary;forbidden.text=(p.forbidden_terms||[]).join(', ');addressPolicy.text=p.address_policy||'';dialogueReview.value=p.dialogue_review!==false;note.text='Đã điền mẫu từ trang 04–07; kiểm tra rồi bấm Lưu profile. Không tự tạo canon.';}catch(e){alert(e.message);}};
             previewPrompt.onClick=function(){try{
                 var p=rpc({operation:'translation_preview_prompt',project:project,profile:profile()});
                 var d=new Window('dialog','Prompt đã ghép');var t=d.add('edittext',undefined,p.prompt,{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];d.add('button',undefined,'Đóng',{name:'ok'});d.show();

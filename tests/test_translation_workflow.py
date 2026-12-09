@@ -54,6 +54,53 @@ class WorkflowTest(unittest.TestCase):
             result=service.run_group(self.project,run['id'],group['id'])['data']['results'][0]
         self.assertEqual(result['semantic_translation'],'Ken-san.')
 
+    def test_terms_follow_profile_glossary_and_record_exact_replacements(self):
+        service.save_profile(self.project, {
+            'group_size': 1, 'forbidden_terms': [' Ajisawa ', 'Ajizawa', 'Ajisawa', 'Unmapped'],
+            'glossary': 'Ajisawa / Ajizawa → Shinjuku\nUnmapped → Destination chỉ khi nói về nhân vật chính',
+        })
+        profile = service.load(self.project)['profiles'][-1]['values']
+        self.assertEqual(profile['forbidden_terms'], ['Ajisawa', 'Ajizawa', 'Unmapped'])
+        with self.assertRaisesRegex(ValueError, 'Latin'):
+            service.save_profile(self.project, {'forbidden_terms': ['新宿']})
+        source = service.load(self.project)['pages'][0]['segments'][0]
+        service.edit_source(self.project, source['id'], 'こんにちは', verified=True)
+        run = service.prepare(self.project)['data']
+        group = run['groups'][0]
+        original = 'Anh Ajisawa-san, Ajizawa, Unmapped.'
+        raw = json.dumps({'translations': [{'id': group['targets'][0]['id'], 'vi': original, 'flags': []}]})
+        with patch.object(service, 'call_provider', return_value=(raw, {})):
+            row = service.run_group(self.project, run['id'], group['id'])['data']['results'][0]
+        self.assertEqual(row['semantic_translation'], 'Anh Shinjuku, Shinjuku, Unmapped.')
+        self.assertEqual(row['provider_translation'], original)
+        self.assertEqual(row['text_adjustments'], [
+            {'kind': 'glossary_replaced', 'from': 'Ajisawa', 'to': 'Shinjuku'},
+            {'kind': 'glossary_replaced', 'from': 'Ajizawa', 'to': 'Shinjuku'},
+            {'kind': 'honorific_removed', 'count': 1},
+        ])
+        self.assertIn('glossary_leftover', row['qa_warnings'])
+        self.assertEqual(row['flags'], [])
+
+    def test_repeated_particle_across_groups_requires_confirmed_speaker(self):
+        state = service.load(self.project)
+        for page in state['pages']:
+            segment = page['segments'][0]
+            segment['speaker'] = {'status': 'confirmed', 'candidate': 'A'}
+            segment['source_status'] = 'verified'
+        service.save(self.project, state)
+        run = service.prepare(self.project)['data']
+
+        def provider(profile, prompt, payload):
+            return json.dumps({'translations': [{'id': target['id'], 'vi': 'Đúng nhỉ!', 'flags': []}
+                                                for target in payload['segments']]}), {}
+
+        with patch.object(service, 'call_provider', side_effect=provider):
+            first, second = [service.run_group(self.project, run['id'], group['id'])['data']['results'][0]
+                             for group in run['groups']]
+        self.assertNotIn('repeated_particle', first.get('qa_warnings', []))
+        self.assertIn('repeated_particle', second['qa_warnings'])
+        self.assertEqual(second['flags'], [])
+
     def test_bilingual_context_uses_completed_previous_group_without_extra_calls(self):
         run=service.prepare(self.project)['data'];first,second=run['groups'];payloads=[]
         def provider(profile,prompt,payload):

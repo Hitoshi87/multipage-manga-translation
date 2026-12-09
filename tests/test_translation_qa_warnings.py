@@ -24,6 +24,33 @@ class QaWarningTests(unittest.TestCase):
         self.assertEqual(qa_warnings('あ', 'Ơ kìa, thật không ngờ!'), [])
         self.assertEqual(qa_warnings('ありがとう', 'Cảm ơn nhé.'), [])
 
+    def test_choppy_commas_and_appositives(self):
+        self.assertIn('choppy_commas', qa_warnings('そうだね', 'Tôi, nói thật, cũng, không, biết.'))
+        self.assertIn('choppy_commas', qa_warnings(
+            'そうだね', 'Tôi biết chuyện này từ năm ngoái, tôi, anh, và cả mọi người đều hiểu rồi.'))
+        self.assertNotIn('choppy_commas', qa_warnings('そうだね', 'Tôi nói thật, tôi cũng không biết.'))
+        self.assertIn('ai_appositive', qa_warnings('内野優二', 'Uchino Yuji, người mở đường…'))
+        self.assertIn('ai_appositive', qa_warnings('田中', 'Tanaka, một đầu bếp có tiếng.'))
+        self.assertNotIn('ai_appositive', qa_warnings('田中', 'Tanaka là đầu bếp có tiếng.'))
+
+    def test_forbidden_terms_match_whole_words_and_leave_placeholders_alone(self):
+        terms = ['Ajisawa', 'Ajizawa']
+        self.assertIn('glossary_leftover', qa_warnings('こんにちは', 'Anh Ajisawa!', forbidden_terms=terms))
+        for text in ('Ajisawako', '{Ajisawa}', '<Ajisawa>', 'ajisawa'):
+            self.assertNotIn('glossary_leftover', qa_warnings('こんにちは', text, forbidden_terms=terms))
+        self.assertNotIn('glossary_leftover', qa_warnings('こんにちは', 'Anh Ajisawa!'))
+
+    def test_repeated_particle_requires_same_identified_speaker_and_final_particle(self):
+        def warnings(previous, current, previous_speaker):
+            return qa_warnings('そうだね', current, previous_text=previous, speaker='A',
+                               previous_speaker=previous_speaker)
+
+        self.assertIn('repeated_particle', warnings('Hay nhỉ!', 'Đúng nhỉ?”', 'A'))
+        self.assertIn('repeated_particle', warnings('Biết rồi đấy.', 'Anh nghe đấy!', 'A'))
+        self.assertNotIn('repeated_particle', warnings('Hay nhỉ!', 'Đúng nhỉ!', 'B'))
+        self.assertNotIn('repeated_particle', warnings('Hay nhỉ!', 'Đúng nhỉ!', None))
+        self.assertNotIn('repeated_particle', warnings('Hay nhỉ!', 'Đúng nhỉ, anh ơi!', 'A'))
+
     def test_dash_not_in_source_is_warned_but_real_dash_is_not(self):
         self.assertEqual(qa_warnings('今日学校でさー', 'Hôm nay ở trường — ấy'), ['dash_added'])
         self.assertEqual(qa_warnings('みんなー', 'Các bạn ơi—'), ['dash_added'])

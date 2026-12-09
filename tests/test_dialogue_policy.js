@@ -3,13 +3,15 @@ const ctx=vm.createContext({});
 for(const file of ['scripts/json.jsxinc','scripts/dialogue_policy.jsxinc'])vm.runInContext(fs.readFileSync(file,'utf8'),ctx);
 const get=code=>JSON.parse(vm.runInContext('MJSON.stringify('+code+')',ctx));
 vm.runInContext(`
-var a=MTADialogue.entry({name:'Truyện A',address_policy:'A xưng tớ, gọi B là cậu.',style_prompt:'Giọng thân mật.',dialogue_review:true});
+var a=MTADialogue.entry({name:'Truyện A',address_policy:'A xưng tớ, gọi B là cậu.',style_prompt:'Giọng thân mật.',dialogue_review:true,forbidden_terms:['Old Name']});
 var b=MTADialogue.entry({name:'Truyện B',address_policy:'C xưng tôi, gọi D là ngài.',dialogue_review:false});
 var bank=MTADialogue.library({schema:1,profiles:[a,b]});
 `,ctx);
 assert.strictEqual(get("MTADialogue.find(bank,'  TRUYỆN A  ')").address_policy,'A xưng tớ, gọi B là cậu.');
 assert.strictEqual(get("MTADialogue.find(bank,'Truyện mới')"),null,'Never carry another book\'s policy into a new series');
 assert.strictEqual(get('MTADialogue.merge({},false,a)').dialogue_review,true);
+assert.deepStrictEqual(get('MTADialogue.merge({},false,a)').forbidden_terms,['Old Name']);
+assert(!('forbidden_terms' in get("MTADialogue.merge({forbidden_terms:['Old Name']},false,b)")));
 assert.strictEqual(get('MTADialogue.merge({},false,null)').dialogue_review,true,'Automatic new projects enable the explicitly advertised review');
 assert.strictEqual(get("MTADialogue.merge({address_policy:'Frozen',dialogue_review:false},true,a)").address_policy,'Frozen');
 assert.strictEqual(get("MTADialogue.merge({address_policy:'Frozen',dialogue_review:false},true,a)").dialogue_review,false,'Resume must not gain an extra paid API pass');
@@ -26,6 +28,7 @@ vm.runInContext('var dialogueLibrary=bank;',ctx);
 vm.runInContext(source.slice(source.indexOf('        function easyProfile('),source.indexOf('        // Resuming must keep',source.indexOf('        function easyProfile('))),ctx);
 assert.strictEqual(get("easyProfile('/new/project.json',0)").address_policy,'A xưng tớ, gọi B là cậu.');
 assert.strictEqual(get("easyProfile('/new/project.json',0)").dialogue_review,true);
+assert.deepStrictEqual(get("easyProfile('/new/project.json',0)").forbidden_terms,['Old Name']);
 ctx.rpc=()=>({profiles:[{values:{address_policy:'Old rules',dialogue_review:false}}],runs:[{id:'existing'}]});
 assert.strictEqual(get("easyProfile('/existing/project.json',0)").address_policy,'Old rules');
 assert.strictEqual(get("easyProfile('/existing/project.json',0)").dialogue_review,false);
@@ -46,6 +49,7 @@ function editor(saveIt){
     function control(type,text){const c={type,text:typeof text==='string'?text:'',value:false,preferredSize:{},
         add(type,_,text){return control(type,text);},close(){},show(){
             const fields=controls.filter(c=>c.type==='edittext');fields[3].text='A xưng mình, gọi B là cậu.';
+            fields[5].text='Tên cũ, Tên khác';
             controls.find(c=>c.type==='checkbox').value=false;
             if(saveIt)controls.find(c=>c.type==='button'&&c.text==='Lưu').onClick();
         }};controls.push(c);return c;}
@@ -54,5 +58,6 @@ function editor(saveIt){
 }
 assert.strictEqual(editor(false).length,0);
 const saved=editor(true)[0];assert.strictEqual(saved.address_policy,'A xưng mình, gọi B là cậu.');assert.strictEqual(saved.dialogue_review,false);
+assert.deepStrictEqual(saved.forbidden_terms,['Tên cũ','Tên khác']);
 assert.strictEqual(get('a').address_policy,'A xưng tớ, gọi B là cậu.');
 console.log('Dialogue policy: series isolation, explicit review cost setting, new volume reuse, frozen resume, validation and editor save/cancel PASS');
