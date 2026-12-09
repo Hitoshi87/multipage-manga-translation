@@ -69,10 +69,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result['attempts'][-1]['context_translation_ids'],[first['targets'][0]['id']])
 
     def test_bilingual_context_cannot_exceed_input_limit(self):
-        service.save_profile(self.project,{'group_size':1,'max_input_chars':16000})
+        profile = service.load(self.project)['profiles'][-1]['values']
+        limit = len(service.compose(profile)) + 2000
+        service.save_profile(self.project, {'group_size': 1, 'max_input_chars': limit})
         run=service.prepare(self.project)['data'];first,second=run['groups'];payloads=[]
         def provider(profile,prompt,payload):
-            self.assertLessEqual(len(prompt)+len(json.dumps(payload,ensure_ascii=False)),16000)
+            self.assertLessEqual(len(prompt) + len(json.dumps(payload, ensure_ascii=False)), limit)
             payloads.append(payload)
             return json.dumps({'translations':[{'id':t['id'],'vi':'a'*6000,'flags':[]} for t in payload['segments']]}),{}
         with patch.object(service,'call_provider',side_effect=provider):

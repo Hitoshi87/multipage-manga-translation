@@ -13,7 +13,7 @@ ODD_SYMBOLS = re.compile(
     r'|[\U0001F300-\U0001FAFF\u2600-\u27BF]|\.{4,}|\u2026\.+|[^\W\d_]/[^\W\d_]|\((?:TN|Note|lit\.)[^)]*\)', re.I)
 DASH_IN_TEXT = re.compile(r'[\u2014\u2013]|\s-\s|--')
 DASH_IN_SOURCE = re.compile(r'[\u2015\u2500\u2014\u2013\uff0d-]')
-FLAGS = frozenset(('ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'needs_review'))
+FLAGS = frozenset(('ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'needs_review', 'no_dialogue'))
 
 
 def term_matches(jp, vi, source, translation):
@@ -61,7 +61,6 @@ def validate_response(raw, targets, *, notes=None):
     expected = [s['id'] for s in targets]
     if len(expected) != len(set(expected)):
         raise ValueError('Duplicate target IDs')
-    by_id = {s['id']: s.get('jp', '') for s in targets if isinstance(s, dict) and 'id' in s}
     rows = obj['translations']
     for r in rows:
         if not isinstance(r, dict):
@@ -84,12 +83,10 @@ def validate_response(raw, targets, *, notes=None):
                 else:
                     norm_flags.append(f)
             r['flags'] = norm_flags
-        if isinstance(r.get('vi'), str) and not r['vi'].strip():
-            src_jp = by_id.get(r.get('id'), '')
-            if isinstance(src_jp, str) and src_jp.strip() and not re.search(r'[0-9A-Za-z\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff]', src_jp):
-                r['vi'] = '…'
     if any(not isinstance(r, dict) or not {'id', 'vi', 'flags'}.issubset(r) or set(r)-{'id','vi','flags','source_evidence'} or not isinstance(r['id'], str)
-           or not isinstance(r['vi'], str) or not r['vi'].strip() or not isinstance(r['flags'], list)
+           or not isinstance(r['vi'], str) or not isinstance(r['flags'], list)
+           or (r['vi'] == '') != ('no_dialogue' in r['flags'])
+           or (r['vi'] != '' and not r['vi'].strip())
            or any(not isinstance(f, str) or f not in FLAGS for f in r['flags']) for r in rows):
         raise ValueError('Invalid translation entry')
     if [r['id'] for r in rows] != expected:

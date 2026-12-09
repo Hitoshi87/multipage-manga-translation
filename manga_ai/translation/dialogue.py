@@ -31,7 +31,7 @@ def prior_translations(run, group):
         targets = {t['id']: t for t in previous.get('targets', [])}
         for row in previous.get('results', []):
             target = targets.get(row['id'])
-            if target and isinstance(row.get('semantic_translation'), str):
+            if target and isinstance(row.get('semantic_translation'), str) and row['semantic_translation'].strip():
                 prior[row['id']] = (target, row)
     result = []
     for context in group.get('context', []):

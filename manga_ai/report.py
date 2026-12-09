@@ -33,6 +33,7 @@ REASONS = {
     'contrast': (LOOK, 'Chữ trên nền tranh, kiểm tra viền chữ có đọc được'),
     'ocr_suspect': (LOOK, 'Máy có thể đọc sai chữ Nhật'),
     'needs_review': (LOOK, 'Máy chưa chắc bản dịch; cần đối chiếu nguồn'),
+    'no_dialogue': (LOOK, 'Máy đề xuất bỏ trống vùng này; đối chiếu ảnh gốc trước khi chèn chữ'),
     'speaker_unclear': (LOOK, 'Chưa rõ ai nói với ai (cách xưng hô)'),
     'address_terms_changed': (LOOK, 'Lượt kiểm tra ngữ cảnh đã sửa cách xưng hô; cần duyệt quan hệ người nói/người nghe'),
     'dialogue_review_failed': (LOOK, 'Lượt kiểm tra xưng hô chưa chạy được; bản dịch ban đầu được giữ lại'),

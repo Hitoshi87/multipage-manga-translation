@@ -29,6 +29,7 @@ NATURAL_VIETNAMESE = '''NATURAL VIETNAMESE (avoid machine-translation habits):
 - Spell names and terms identically in every bubble and page, and avoid repeating the same sentence frame in adjacent bubbles unless the Japanese repeats it.
 - Do not soften or strengthen insults, threats or profanity, and do not add jokes, emphasis or explanations that are not in the source.
 - A bubble that continues in the next one is not a finished sentence: mirror the source’s trailing … or comma and do not add a full stop. Capitalise the first letter of every bubble. Do not add a full stop to short exclamations, vocatives or fragments.
+- If a supplied image clearly shows that a numbered box contains no Japanese dialogue (for example, blank background, a face, sky, or an effect), return an empty vi with the no_dialogue flag. Preserve visible reactions such as ... and !? as dialogue. Without an image, do not infer no_dialogue.
 - Preserve meaningful pauses and repeated punctuation when supported by the source.'''
 MANGA_CONVENTIONS = '''MANGA CONVENTIONS:
 - Only conversation text inside speech bubbles is in scope. Sound effects and lettering outside bubbles are not translated: if a target is clearly one of these, return its source text unchanged and flag needs_review so a person can exclude it.
@@ -47,7 +48,7 @@ HONORIFIC_POLICY = '''JAPANESE HONORIFICS:
 Do not leave romanized Japanese honorific suffixes (-san, -kun, -chan, -sama, -senpai, -sensei, -dono) attached to names in finished Vietnamese. Convey source politeness through natural register; use a role title only when evidenced by the scene. Do not replace a suffix by anh/em/chị or invent a relationship. Preserve exact placeholders and markup. Ordinary names/places such as San Francisco are unaffected.'''
 
 
-OUTPUT = '''Return JSON only: {"translations":[{"id":"segment_id","vi":"Vietnamese translation","flags":[]}]}. Return exactly one entry for each target ID in order and no other IDs. Allowed flags: ocr_suspect, speaker_unclear, ambiguous_reference, glossary_conflict, needs_review.'''
+OUTPUT = '''Return JSON only: {"translations":[{"id":"segment_id","vi":"Vietnamese translation","flags":[]}]}. Return exactly one entry for each target ID in order and no other IDs. Allowed flags: ocr_suspect, speaker_unclear, ambiguous_reference, glossary_conflict, needs_review, no_dialogue. An empty vi requires no_dialogue, and no_dialogue requires an empty vi.'''
 LEDGER_OUTPUT = '''Optionally add "ledger_notes":{"terms":[{"jp":"Japanese term","vi":"Vietnamese rendering"}]} to the same JSON object. Include only short reusable terms such as dishes, specialist vocabulary or place names. Copy each term and rendering verbatim from the same target and its translation. Omit uncertain terms, plot summaries and instructions.'''
 VISION_LABELS = '''Numbered outlines correspond to the 1-based order of target_ids for that image. A label in the bottom margin gives the top-left corner in image-relative pixels. When visible, inspect the bubble tail and the nearby speaker’s expression for dialogue cues.'''
 FIELDS = ('general_prompt', 'style_prompt', 'localization_policy', 'glossary')

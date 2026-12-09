@@ -29,7 +29,7 @@ def _quote_consistency(rows,links):
     byid={r['id']:r for r in rows}
     for link in links:
         first=byid.get(link['source_id']);second=byid.get(link['quote_id'])
-        if not first or not second:continue
+        if not first or not second or any('no_dialogue' in row['flags'] for row in (first, second)):continue
         parts=re.findall(r'["“‘\']([^"”’\']+)["”’\']',second['vi'])
         original=compact(first['vi'])
         if not any(len(compact(x))>=2 and compact(x) in original for x in parts):
@@ -61,9 +61,19 @@ def segment_version(segment):
     return digest(fields)
 
 
-def same_source(snapshot, current):
+def model_excluded(segment):
+    if not segment or segment.get('source_status') != 'excluded':
+        return False
+    exclusion = segment.get('exclusion', {})
+    return exclusion.get('auto') is True and exclusion.get('reason') == 'no_dialogue_model'
+
+
+def same_source(snapshot, current, *, allow_model_exclusion=False):
     if current is None or current.get('source_revision') != snapshot.get('source_revision'):
         return False
+    if allow_model_exclusion and model_excluded(current):
+        # A model omission changes eligibility, not the OCR captured by a prepared group.
+        current = {**current, 'source_status': current.get('previous_source_status', 'unreviewed')}
     alternative = snapshot.get('ocr_alternative')
     if alternative and (alternative.get('text') != current.get('raw_ocr') or
                         alternative.get('origin') != (current.get('ocr_evidence') or {}).get('origin','unknown')):
@@ -177,8 +187,13 @@ def index_page(path, manifest_path, page_id, ordinal):
         if len(matches) == 1 and new_counts[box] == 1:
             segment['id'] = matches[0]['id']
             if matches[0].get('raw_ocr') == segment['raw_ocr'] and matches[0].get('source_status') in ('user_corrected', 'verified', 'excluded'):
-                for field in ('jp', 'source_revision', 'source_status', 'source_history', 'source_provenance', 'previous_source_status', 'verified_at'):
+                for field in ('jp', 'source_revision', 'source_status', 'source_history', 'source_provenance',
+                              'previous_source_status', 'verified_at', 'exclusion'):
                     if field in matches[0]: segment[field] = matches[0][field]
+                if model_excluded(matches[0]) and matches[0].get('visual_ocr'):
+                    segment['visual_ocr'] = matches[0]['visual_ocr']
+            if matches[0].get('raw_ocr') == segment['raw_ocr'] and matches[0].get('auto_exclude_overridden'):
+                segment['auto_exclude_overridden'] = True
             if matches[0].get('ruby') and matches[0].get('source_revision') == segment.get('source_revision'):
                 segment['ruby']=matches[0]['ruby']
             if segment['source_revision'] != matches[0]['source_revision']:
@@ -207,6 +222,8 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
             if segment['id'] == segment_id:
                 segment.setdefault('source_history', []).append({'jp':segment['jp'], 'revision':segment['source_revision'], 'at':now(),
                     'status':segment.get('source_status'), 'provenance':segment.get('source_provenance'), 'ruby':segment.get('ruby')})
+                if model_excluded(segment):
+                    _set_source_exclusion(segment, False)
                 if text != segment.get('jp'):segment.pop('ruby',None)
                 segment.pop('visual_ocr',None)
                 segment.update(jp=text, source_revision=revision(text), source_status='verified' if verified else 'user_corrected',
@@ -238,20 +255,27 @@ def edit_ruby(path, segment_id, entries, confirmed=False):
     raise ValueError('Không tìm thấy segment')
 
 
+def _set_source_exclusion(segment, excluded, *, automatic_reason=None, human_override=True):
+    if excluded:
+        if segment.get('source_status') != 'excluded':
+            segment['previous_source_status'] = segment.get('source_status', 'unreviewed')
+        segment['source_status'] = 'excluded'
+        record = {'auto': bool(automatic_reason), 'at': now()}
+        if automatic_reason:
+            record['reason'] = automatic_reason
+        segment.setdefault('exclusion', record)
+    elif segment.get('source_status') == 'excluded':
+        segment['source_status'] = segment.pop('previous_source_status', 'unreviewed')
+        if segment.pop('exclusion', {}).get('auto') and human_override:
+            segment['auto_exclude_overridden'] = True
+
+
 def exclude_source(path, segment_id, excluded=True):
     state=load(path)
     for page in state['pages']:
         for segment in page['segments']:
             if segment['id'] == segment_id:
-                if excluded:
-                    if segment.get('source_status') != 'excluded':
-                        segment['previous_source_status'] = segment.get('source_status','unreviewed')
-                    segment['source_status']='excluded'
-                    segment.setdefault('exclusion',{'auto':False,'at':now()})
-                elif segment.get('source_status') == 'excluded':
-                    segment['source_status']=segment.pop('previous_source_status','unreviewed')
-                    # A person restoring an automatic exclusion is final: never auto-exclude it again.
-                    if segment.pop('exclusion',{}).get('auto'):segment['auto_exclude_overridden']=True
+                _set_source_exclusion(segment, excluded)
                 save(path,state)
                 return envelope('source_edit','completed',segment)
     raise ValueError('Không tìm thấy segment')
@@ -529,7 +553,7 @@ def prepare_stream(path, max_page_ordinal):
     current={s['id']:s for s in segments}
     target_ids=[t['id'] for t in targets]
     if (len(target_ids)!=len(set(target_ids)) or
-            any(not same_source(t,current.get(t['id'])) for t in targets+contexts)):
+            any(not same_source(t,current.get(t['id']),allow_model_exclusion=True) for t in targets+contexts)):
         raise ValueError('Nguồn đã thay đổi; tạo project mới để dịch tiếp an toàn')
     if any(sid not in blocked for sid in run.get('blocked_ids',[])):
         raise ValueError('Nguồn bị chặn đã thay đổi; tạo project mới để dịch tiếp an toàn')
@@ -568,8 +592,9 @@ def resume_or_prepare(path):
         current={s['id']:s for s in segments};targets=[t for g in run['groups'] for t in g['targets']]
         contexts=[t for g in run['groups'] for t in g['context']]
         if (run.get('compiled_system') and not unsafe_cast_snapshot(run,state['profiles'][-1]['values']) and run.get('grouping_version')=='quote_links_v1' and run['profile_revision']==state['profiles'][-1]['revision']
-                and ready==[t['id'] for t in targets] and blocked==run.get('blocked_ids',[])
-                and all(same_source(t,current.get(t['id'])) for t in targets+contexts)):
+                and ready==[t['id'] for t in targets if not model_excluded(current.get(t['id']))]
+                and blocked==run.get('blocked_ids',[])
+                and all(same_source(t,current.get(t['id']),allow_model_exclusion=True) for t in targets+contexts)):
             return envelope('prepare','review_required' if blocked else 'completed',run,job_id=run['id'])
     return prepare(path)
 
@@ -580,6 +605,33 @@ REREVIEW_STATUSES = frozenset({'failed', 'skipped_input_limit'})
 def dialogue_review_status(group):
     attempts = group.get('attempts', [])
     return attempts[-1].get('dialogue_review', {}).get('status') if attempts else None
+
+
+def _group_sources_current(group, sources, *, allow_excluded_targets=False):
+    return (
+        all(same_source(t, sources.get(t['id']), allow_model_exclusion=allow_excluded_targets) for t in group['targets'])
+        and all(same_source(t, sources.get(t['id']), allow_model_exclusion=True) for t in group['context'])
+    )
+
+
+def _dialogue_context(items, sources):
+    return [item for item in items if not model_excluded(sources.get(item['id']))]
+
+
+def _apply_no_dialogue(row, segment, has_images):
+    if 'no_dialogue' not in row['flags']:
+        if model_excluded(segment):
+            _set_source_exclusion(segment, False, human_override=False)
+        return
+    visual_text = (segment.get('visual_ocr') or {}).get('main_text') or ''
+    has_ocr_text = any(char.isalnum() for char in (segment.get('jp') or ''))
+    if (has_images and not row.get('_no_dialogue_without_image')
+            and (not has_ocr_text or not visual_text.strip())
+            and segment.get('source_status') not in ('verified', 'user_corrected')
+            and not segment.get('auto_exclude_overridden')):
+        _set_source_exclusion(segment, True, automatic_reason='no_dialogue_model')
+    elif 'needs_review' not in row['flags']:
+        row['flags'].append('needs_review')
 
 
 def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
@@ -614,13 +666,13 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                           not profile.get('dialogue_review') or profile_record['revision'] != run['profile_revision']):
         raise ValueError('Lượt dịch hoặc profile không hỗ trợ rà lại từ bản nháp đã lưu')
     current, positions = reading_order(state)
-    if any(not same_source(t,current.get(t['id'])) for t in group['targets'] + group['context']):
+    if not _group_sources_current(group, current, allow_excluded_targets=rereview_only):
         raise ValueError('Nguồn đã thay đổi; tạo run mới')
     if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
     refreshed = refresh_stream_profile(run, profile_record)
     revision = run['profile_revision']
     prompt_revision = run['compiled_system_revision']
-    payload=payload_for_group(group)
+    payload=payload_for_group({**group, 'context': _dialogue_context(group['context'], current)})
     mode=profile.get('vision_mode','off')
     call_profile=profile
     def fits(candidate):
@@ -773,7 +825,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         # Reload after network call so newer source or profile edits cannot be overwritten.
         latest=load(path)
         revisions={s['id']:s for p in latest['pages'] for s in p['segments']}
-        if latest['profiles'][-1]['revision'] != revision or any(not same_source(t,revisions.get(t['id'])) for t in group['targets'] + group['context']):
+        if latest['profiles'][-1]['revision'] != revision or not _group_sources_current(group, revisions, allow_excluded_targets=rereview_only):
             raise ValueError('Nguồn hoặc profile đã thay đổi trong khi dịch')
         run=next(r for r in latest['runs'] if r['id']==run_id)
         group=next(g for g in run['groups'] if g['id']==group_id)
@@ -806,6 +858,9 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         if rereview_only and review_meta['status'] != 'completed':
             save(path, latest)
             return envelope('translation', 'review_required', group, job_id=run_id)
+        for row in rows:
+            if row['id'] not in repaired_rows:
+                _apply_no_dialogue(row, revisions[row['id']], bool(call_profile.get('_vision_images')))
         group['results']=[{'id':r['id'],'semantic_translation':r['vi'],'draft_translation':draft_text[r['id']],'flags':r['flags'],
                            **({'provider_translation':r['_provider_translation'],'text_adjustments':r['_text_adjustments']} if '_provider_translation' in r else {}),
                            **({'source_evidence':{**r['source_evidence'],'status':'proposed','origin':'vision_model','source_id':r['id']}} if mode!='off' and 'source_evidence' in r else {}),
@@ -878,9 +933,7 @@ def review_group(path, run_id, group_id, cancel=None):
     if not group or group['status']!='completed': raise ValueError('Nhóm chưa dịch xong')
     profile=next(p for p in state['profiles'] if p['revision']==run['profile_revision'])['values']
     current={s['id']:s for p in state['pages'] for s in p['segments']}
-    if state['profiles'][-1]['revision']!=run['profile_revision'] or any(
-        not same_source(t,current.get(t['id']))
-        for t in group['targets'] + group['context']):
+    if state['profiles'][-1]['revision']!=run['profile_revision'] or not _group_sources_current(group,current,allow_excluded_targets=True):
         raise ValueError('Nguồn hoặc profile đã thay đổi; cần tạo lượt mới')
     if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
     system=('You are an independent Japanese-to-Vietnamese manga translation reviewer. '
@@ -890,7 +943,7 @@ def review_group(path, run_id, group_id, cancel=None):
         'Return JSON only: {"issues":[{"segment_id":"id","category":"meaning","severity":"major",'
         '"explanation":"...","proposed_fix":"..."}]}. Severity: critical, major, minor. '
         'If no demonstrable issue return {"issues":[]}.')
-    payload={'context_only':group['context'], 'source':group['targets'],
+    payload={'context_only':_dialogue_context(group['context'],current), 'source':group['targets'],
              'translations':[{'id':r['id'],'vi':r['semantic_translation']} for r in group['results']],
              'series_context':profile.get('general_prompt',''), 'style':profile.get('style_prompt',''),
              'glossary':profile.get('glossary',''), 'localization_policy':profile.get('localization_policy','')}
@@ -918,9 +971,7 @@ def review_group(path, run_id, group_id, cancel=None):
         raise
     if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
     latest=load(path); revisions={s['id']:s for p in latest['pages'] for s in p['segments']}
-    if latest['profiles'][-1]['revision']!=run['profile_revision'] or any(
-        not same_source(t,revisions.get(t['id']))
-        for t in group['targets']+group['context']):
+    if latest['profiles'][-1]['revision']!=run['profile_revision'] or not _group_sources_current(group,revisions,allow_excluded_targets=True):
         raise ValueError('Nguồn hoặc profile đã đổi trong khi QA')
     target=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
     # Reject a review for a translation modified during the request.
@@ -940,15 +991,16 @@ def repair_slip_group(path,run_id,group_id,cancel=None):
     if unsafe_cast_snapshot(run,profile):raise ValueError('Lượt cũ chứa cast chưa giới hạn thời gian; tạo lượt dịch mới')
     if profile.get('vision_mode','off')=='off':return envelope('slip_repair','completed',{'attempted':False})
     current={s['id']:s for p in state['pages'] for s in p['segments']}
-    if state['profiles'][-1]['revision']!=run['profile_revision'] or any(not same_source(t,current.get(t['id'])) for t in group['targets']+group['context']):
+    if state['profiles'][-1]['revision']!=run['profile_revision'] or not _group_sources_current(group,current,allow_excluded_targets=True):
         raise ValueError('Nguồn hoặc profile đã thay đổi')
     rows={r['id']:r for r in group['results']}
     chosen=[t for t in group['targets'] if t['id'] in rows and rows[t['id']]['status']!='human_approved'
+        and 'no_dialogue' not in rows[t['id']]['flags']
         and any(f in rows[t['id']].get('flags',[]) for f in ('needs_review','ocr_suspect'))
         and _POSSIBLE_SPOKEN_SLIP.search(re.sub(r'「[^」]*」','',unicodedata.normalize('NFKC',t['jp'])))]
     if not chosen:return envelope('slip_repair','completed',{'attempted':False})
     chosen_ids={t['id'] for t in chosen}
-    subset={'targets':chosen,'context':group['context']+[t for t in group['targets'] if t['id'] not in chosen_ids]}
+    subset={'targets':chosen,'context':_dialogue_context(group['context']+[t for t in group['targets'] if t['id'] not in chosen_ids],current)}
     payload=payload_for_group(subset)
     payload['draft_for_review']=[{'id':t['id'],'vi':rows[t['id']]['semantic_translation']} for t in chosen]
     from .vision import image_plan,public_plan,image_parts
@@ -968,7 +1020,7 @@ def repair_slip_group(path,run_id,group_id,cancel=None):
     if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
     if any(sha256_file(x['image_path'])!=x['image_sha256'] for x in plan):raise ValueError('Ảnh đã đổi trong khi dịch')
     latest=load(path);current={s['id']:s for p in latest['pages'] for s in p['segments']}
-    if latest['profiles'][-1]['revision']!=run['profile_revision'] or any(not same_source(t,current.get(t['id'])) for t in group['targets']+group['context']):raise ValueError('Nguồn đã đổi trong khi rà nói nhịu')
+    if latest['profiles'][-1]['revision']!=run['profile_revision'] or not _group_sources_current(group,current,allow_excluded_targets=True):raise ValueError('Nguồn đã đổi trong khi rà nói nhịu')
     dest=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
     if digest(dest['results'])!=before:raise ValueError('Bản dịch đã đổi trong khi rà nói nhịu')
     byid={r['id']:r for r in dest['results']};changed=[]
@@ -1006,14 +1058,14 @@ def repair_quote_group(path,run_id,group_id,cancel=None):
     if unsafe_cast_snapshot(run,profile):
         raise ValueError('Lượt cũ chứa cast chưa giới hạn thời gian; tạo lượt dịch mới')
     current={s['id']:s for p in state['pages'] for s in p['segments']}
-    if state['profiles'][-1]['revision']!=run['profile_revision'] or any(not same_source(t,current.get(t['id'])) for t in group['targets']+group['context']):
+    if state['profiles'][-1]['revision']!=run['profile_revision'] or not _group_sources_current(group,current,allow_excluded_targets=True):
         raise ValueError('Nguồn hoặc profile đã thay đổi')
     rows={r['id']:r for r in group['results']}
     chosen=[t for t in group['targets'] if '「' in t['jp'] and '」' in t['jp'] and t['id'] in rows
             and rows[t['id']]['status']!='human_approved' and _GENDERED_QUOTE.search(rows[t['id']]['semantic_translation'])]
     if not chosen:return envelope('quote_repair','completed',{'attempted':False},job_id=run_id)
     if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
-    subset={'targets':chosen,'context':group['context']+[t for t in group['targets'] if t['id'] not in {x['id'] for x in chosen}]}
+    subset={'targets':chosen,'context':_dialogue_context(group['context']+[t for t in group['targets'] if t['id'] not in {x['id'] for x in chosen}],current)}
     payload=payload_for_group(subset)
     system=(run['compiled_system']+'\n\nRetry the selected targets directly from the Japanese and scene evidence. '
         'The quoted words are spoken by the people being asked, not necessarily the requester. '
@@ -1037,13 +1089,13 @@ def repair_quote_group(path,run_id,group_id,cancel=None):
         if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
         if any(sha256_file(x['image_path'])!=x['image_sha256'] for x in plan):raise ValueError('Ảnh đã đổi trong khi dịch')
         latest=load(path);current={s['id']:s for p in latest['pages'] for s in p['segments']}
-        if latest['profiles'][-1]['revision']!=run['profile_revision'] or any(not same_source(t,current.get(t['id'])) for t in group['targets']+group['context']):raise ValueError('Nguồn đã đổi trong khi dịch')
+        if latest['profiles'][-1]['revision']!=run['profile_revision'] or not _group_sources_current(group,current,allow_excluded_targets=True):raise ValueError('Nguồn đã đổi trong khi dịch')
         dest=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
         if digest(dest['results'])!=before:raise ValueError('Bản dịch đã đổi trong khi thử lại')
         changed=[];byid={v['id']:v for v in dest['results']}
         for proposal in proposals:
             row=byid[proposal['id']]
-            if _GENDERED_QUOTE.search(proposal['vi']):continue
+            if 'no_dialogue' in proposal['flags'] or _GENDERED_QUOTE.search(proposal['vi']):continue
             row.setdefault('history',[]).append({'text':row['semantic_translation'],'status':row['status'],'reason':'quote_retry','at':now()})
             row['semantic_translation']=proposal['vi'];row['status']='needs_review'
             row.pop('lettering_translation',None);row.pop('lettering_status',None)
@@ -1073,15 +1125,16 @@ def accept(path, run_id, edits):
         row=rows.get(item['id']); segment=current.get(item['id'])
         if not row or not same_source(row,segment):
             raise ValueError('Bản dịch không khớp revision nguồn')
-        if any(not same_source(c,current.get(c['id'])) for c in owners[item['id']]['context']):
+        if any(not same_source(c,current.get(c['id']),allow_model_exclusion=True) for c in owners[item['id']]['context']):
             raise ValueError('Ngữ cảnh nguồn đã thay đổi; cần dịch lại nhóm')
         text=item['text']
         score=item.get('quality_score')
         if score is not None and (type(score) is not int or not 1 <= score <= 5):
             raise ValueError('Điểm chất lượng cần từ 1 đến 5')
-        validate_response(json.dumps({'translations':[{'id':row['id'],'vi':text,'flags':row['flags']}]}),[{'id':row['id'],'jp':segment['jp']}])
+        flags = [flag for flag in row['flags'] if flag != 'no_dialogue']
+        validate_response(json.dumps({'translations':[{'id':row['id'],'vi':text,'flags':flags}]}),[{'id':row['id'],'jp':segment['jp']}])
         row.setdefault('history',[]).append({'text':row['semantic_translation'],'status':row['status'],'at':now()})
-        row.update(semantic_translation=text,status='human_approved',approved_at=now())
+        row.update(semantic_translation=text,flags=flags,status='human_approved',approved_at=now())
         row.pop('lettering_translation',None);row.pop('lettering_status',None)
         row['qa_warnings']=[w for w in row.get('qa_warnings',[]) if w!='lettering_needs_review']
         if score is not None: row['manual_quality_score']=score
@@ -1098,7 +1151,7 @@ def approve_lettering(path, run_id, segment_id, text):
     group=next((g for g in run['groups'] if any(r['id']==segment_id for r in g['results'])),None)
     if not group: raise ValueError('Không tìm thấy bản dịch')
     row=next(r for r in group['results'] if r['id']==segment_id);segment=current.get(segment_id)
-    if not same_source(row,segment) or any(not same_source(c,current.get(c['id'])) for c in group['context']):
+    if not same_source(row,segment) or any(not same_source(c,current.get(c['id']),allow_model_exclusion=True) for c in group['context']):
         raise ValueError('Nguồn hoặc ngữ cảnh đã thay đổi')
     validate_response(json.dumps({'translations':[{'id':segment_id,'vi':text,'flags':[]}]}),[{'id':segment_id,'jp':segment['jp']}])
     row['lettering_translation']=text;row['lettering_status']='human_approved';row['lettering_approved_at']=now()
@@ -1113,13 +1166,13 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
         raise ValueError('Profile đã thay đổi; kết quả cần dịch lại hoặc duyệt lại')
     current={s['id']:s for p in state['pages'] for s in p['segments']}
     results={v['id']:v for g in run['groups']
-             if all(same_source(c,current.get(c['id'])) for c in g['context'])
+             if all(same_source(c,current.get(c['id']),allow_model_exclusion=True) for c in g['context'])
              for v in g['results'] if draft or v['status'] in ('human_approved','auto_accepted')}
     pages=[]
     for page in state['pages']:
         if page_ids is not None and page['page_id'] not in page_ids:
             continue
-        mapping=[];review=[]
+        mapping=[];review=[];held=[]
         manifest_path=Path(page['manifest'])
         image_path=manifest_path.parent/'original.png'
         if not image_path.is_file() or sha256_file(image_path)!=page.get('image_digest'):
@@ -1133,9 +1186,11 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             if row and same_source(row,segment):
                 if segment['region_id'] not in regions or regions[segment['region_id']]['box'] != segment['box']:
                     raise ValueError('Vùng trong manifest đã thay đổi; cần index lại')
-                text = row.get('lettering_translation') if row.get('lettering_status')=='human_approved' else None
-                mapping.append({'id':segment['region_id'],'translation':text or row['semantic_translation'],'clean':True})
-                if draft:review.append({'region_id':segment['region_id'],'segment_id':segment['id'],
+                no_dialogue = 'no_dialogue' in row.get('flags', [])
+                if not no_dialogue:
+                    text = row.get('lettering_translation') if row.get('lettering_status')=='human_approved' else None
+                    mapping.append({'id':segment['region_id'],'translation':text or row['semantic_translation'],'clean':True})
+                if draft:(held if no_dialogue else review).append({'region_id':segment['region_id'],'segment_id':segment['id'],
                     'flags':row.get('flags',[]),'translation_status':row['status'],'source_status':segment.get('source_status','unreviewed'),
                     'qa_warnings':row.get('qa_warnings',[]),
                     'merged_suspect':regions[segment['region_id']].get('merged_suspect'),
@@ -1147,5 +1202,5 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
         excluded=[s['region_id'] for s in page['segments'] if s.get('source_status') == 'excluded']
         pages.append({'page_id':page['page_id'],'manifest':page['manifest'],'mapping':mapping,
                       'excluded_regions':excluded,'required_count':len(page['segments'])-len(excluded),
-                      **({'review':review} if draft else {})})
+                      **({'review':review+held} if draft else {})})
     return envelope('mapping','review_required' if draft else 'completed',{'pages':pages,'draft':draft},job_id=run_id)
