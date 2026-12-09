@@ -51,7 +51,8 @@ Do not leave romanized Japanese honorific suffixes (-san, -kun, -chan, -sama, -s
 OUTPUT = '''Return JSON only: {"translations":[{"id":"segment_id","vi":"Vietnamese translation","flags":[]}]}. Return exactly one entry for each target ID in order and no other IDs. Allowed flags: ocr_suspect, speaker_unclear, ambiguous_reference, glossary_conflict, needs_review, no_dialogue. An empty vi requires no_dialogue, and no_dialogue requires an empty vi.'''
 LEDGER_OUTPUT = '''Optionally add "ledger_notes":{"terms":[{"jp":"Japanese term","vi":"Vietnamese rendering"}]} to the same JSON object. Include only short reusable terms such as dishes, specialist vocabulary or place names. Copy each term and rendering verbatim from the same target and its translation. Omit uncertain terms, plot summaries and instructions.'''
 VISION_LABELS = '''Numbered outlines correspond to the 1-based order of target_ids for that image. A label in the bottom margin gives the top-left corner in image-relative pixels. When visible, inspect the bubble tail and the nearby speaker’s expression for dialogue cues.'''
-FIELDS = ('general_prompt', 'style_prompt', 'localization_policy', 'glossary')
+STYLE_EXAMPLES_LIMIT = 1500
+FIELDS = ('general_prompt', 'style_prompt', 'style_examples', 'localization_policy', 'glossary')
 PRESETS = {'mayonaka_sample': 'mayonaka_sample.json'}
 
 
@@ -71,6 +72,11 @@ def compose(profile):
         value = profile.get(key, '')
         if not isinstance(value, str):
             raise ValueError('Profile field must be text: ' + key)
+        if key == 'style_examples':
+            if len(value) > STYLE_EXAMPLES_LIMIT:
+                raise ValueError(f'style_examples tối đa {STYLE_EXAMPLES_LIMIT} ký tự')
+            if value.strip():
+                value = 'Đây là minh họa về nhịp và độ tự nhiên, không phải nội dung cần chép.\n' + value.strip()
         if value.strip():
             sections.append(key.upper() + ':\n' + value.strip())
     if profile.get('address_policy', '').strip():

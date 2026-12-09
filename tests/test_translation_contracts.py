@@ -41,13 +41,31 @@ class TranslationContractTests(unittest.TestCase):
         with self.assertRaises(ValueError): envelope('translation', 'invented')
 
     def test_sample_fields_are_composed_once_between_core_and_contract(self):
-        values=preset('mayonaka_sample');prompt=compose(values)
+        values={**preset('mayonaka_sample'), 'style_examples': 'Trước → Sau'}
+        prompt=compose(values)
         self.assertTrue(prompt.startswith(CORE))
         self.assertTrue(prompt.endswith(OUTPUT))
         for field in FIELDS:
             self.assertTrue(values[field])
             self.assertEqual(prompt.count(values[field].strip()),1)
         with self.assertRaises(ValueError):preset('../untrusted')
+
+    def test_style_examples_follow_style_prompt_and_are_optional_and_bounded(self):
+        examples = 'Câu cứng → Câu mượt'
+        prompt = compose({'style_prompt': 'Văn nói.', 'style_examples': examples, 'localization_policy': 'Dễ hiểu.'})
+        self.assertEqual(prompt.count('STYLE_EXAMPLES:'), 1)
+        self.assertIn(
+            'STYLE_PROMPT:\nVăn nói.\n\nSTYLE_EXAMPLES:\n'
+            'Đây là minh họa về nhịp và độ tự nhiên, không phải nội dung cần chép.\n'
+            'Câu cứng → Câu mượt\n\nLOCALIZATION_POLICY:',
+            prompt,
+        )
+        self.assertNotIn('STYLE_EXAMPLES:', compose({'style_examples': '   '}))
+        self.assertIn('x' * 1500, compose({'style_examples': 'x' * 1500}))
+        with self.assertRaisesRegex(ValueError, '1500'):
+            compose({'style_examples': 'x' * 1501})
+        with self.assertRaisesRegex(ValueError, 'must be text'):
+            compose({'style_examples': []})
 
     def test_dialogue_contract_is_shared_with_vision_and_keeps_user_style(self):
         for mode in ('off','target_crop'):

@@ -101,6 +101,26 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('repeated_particle', second['qa_warnings'])
         self.assertEqual(second['flags'], [])
 
+    def test_style_examples_fit_draft_and_review_without_adding_requests(self):
+        examples = 'x' * 1500
+        saved = service.save_profile(self.project, {'style_examples': examples})['data']['values']
+        self.assertEqual(saved['group_size'], 1)
+        profile = {**saved, 'dialogue_review': True}
+        limit = len(service.compose(profile)) + 4000
+        service.save_profile(self.project, {**profile, 'max_input_chars': limit})
+        run = service.prepare(self.project)['data']
+
+        def provider(values, prompt, payload):
+            self.assertEqual(prompt.count('STYLE_EXAMPLES:'), 1)
+            self.assertIn(examples, prompt)
+            self.assertLessEqual(len(prompt) + len(json.dumps(payload, ensure_ascii=False)), limit)
+            return self.provider(values, prompt, payload)
+
+        with patch.object(service, 'call_provider', side_effect=provider) as call:
+            result = service.run_group(self.project, run['id'], run['groups'][0]['id'])['data']
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(result['attempts'][-1]['dialogue_review']['status'], 'completed')
+
     def test_bilingual_context_uses_completed_previous_group_without_extra_calls(self):
         run=service.prepare(self.project)['data'];first,second=run['groups'];payloads=[]
         def provider(profile,prompt,payload):

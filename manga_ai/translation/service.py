@@ -105,11 +105,11 @@ def save(path, obj):
     write_json(path, obj)
 
 
-SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_terms'})
+SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_terms', 'style_examples'})
 
 
 def save_profile(path, profile):
-    allowed = ('series_name', 'general_prompt', 'style_prompt', 'localization_policy', 'glossary',
+    allowed = ('series_name', 'general_prompt', 'style_prompt', 'style_examples', 'localization_policy', 'glossary',
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
