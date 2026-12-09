@@ -1,11 +1,38 @@
 """Conservative second opinion for text in learned white speech balloons.
 
 Requires agreement of balloon, text-box and text-pixel models, excludes heads,
-and is recomputed from source pixels when rendering. No rectangle is erased.
+and checks the proposed mask against the same source pixels when rendering.
 """
+import hashlib
+import os
+from collections import OrderedDict
+
 import cv2
 import numpy as np
 from .text_recovery import outline_interior
+
+
+_PAGE_EVIDENCE = OrderedDict()
+
+
+def page_evidence(rgb, *, remember=False):
+    """Reuse CPU model evidence from the same scan pixels, then recheck the mask."""
+    from .comic_text_ai import detect as detect_text
+    from .head_protection import detect as detect_heads
+    from .model_preview import ctd_mask
+
+    key = None
+    if os.environ.get('MANGA_ACCEL', 'auto') == 'cpu':
+        key = (rgb.shape, hashlib.sha256(np.ascontiguousarray(rgb)).digest())
+        if key in _PAGE_EVIDENCE:
+            _PAGE_EVIDENCE.move_to_end(key)
+            return _PAGE_EVIDENCE[key]
+    evidence = (ctd_mask(rgb), detect_text(rgb), detect_heads(rgb))
+    if key is not None and remember:
+        _PAGE_EVIDENCE[key] = evidence
+        if len(_PAGE_EVIDENCE) > 4:
+            _PAGE_EVIDENCE.popitem(last=False)
+    return evidence
 
 
 def supported_mask(rgb, region, text_mask, detections, heads):

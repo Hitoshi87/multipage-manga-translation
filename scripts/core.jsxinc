@@ -182,13 +182,13 @@ var MTA = (function () {
             var launcher=new File(dir.fsName+'/launch.vbs');launcher.encoding='UTF-16';launcher.lineFeed='Windows';
             if(!launcher.open('w'))throw Error('Không tạo được launcher Windows.');
             try { launcher.write('Set sh = CreateObject("WScript.Shell")\r\n' +
-                'sh.Environment("PROCESS")("OMP_THREAD_LIMIT") = "1"\r\nsh.Environment("PROCESS")("OPENBLAS_NUM_THREADS") = "1"\r\n' +
+                'sh.Environment("PROCESS")("OMP_THREAD_LIMIT") = "4"\r\nsh.Environment("PROCESS")("OPENBLAS_NUM_THREADS") = "4"\r\n' +
                 'sh.Environment("PROCESS")("MANGA_ACCEL") = "' + accel + '"\r\n' +
                 'q = Chr(34)\r\ncmd = q & '+vbLiteral(paths[0])+' & q & " " & q & '+vbLiteral(paths[1])+' & q & " --prefer-daemon --request " & q & '+vbLiteral(paths[2])+' & q & " --response " & q & '+vbLiteral(paths[3])+' & q\r\nsh.Run cmd, 0, False\r\n'); }
             finally { launcher.close(); }
             app.system('wscript.exe //B "'+launcher.fsName+'"');
         } else {
-            var command = 'OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 MANGA_ACCEL=' + shell(accel) + ' ' + shell(python.fsName) + ' ' +
+            var command = 'OMP_THREAD_LIMIT=4 OPENBLAS_NUM_THREADS=4 MANGA_ACCEL=' + shell(accel) + ' ' + shell(python.fsName) + ' ' +
                 shell(root.fsName + '/manga_typesetter.py') + ' --prefer-daemon --request ' + shell(input.fsName) +
                 ' --response ' + shell(output.fsName) + ' > ' + shell(dir.fsName + '/worker.log') + ' 2>&1 &';
             app.system('/bin/sh -c ' + shell(command));

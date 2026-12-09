@@ -209,7 +209,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
       selectedEngine:()=>({id:'baseline'}),tick:()=>true,
       app:{open:f=>({name:f.name,width:{as:()=>10},height:{as:()=>10},close(){}})},SaveOptions:{DONOTSAVECHANGES:0},
       MTA:{sourceNameAllowed:()=>true,mkdir:()=>({fsName:'/tmp'}),unique:()=>1,snapshot:()=>({fsName:'/tmp/snapshot.png'}),read:()=>JSON.stringify({regions:[],layout_model:'opencv'}),write:(f,s)=>{written[f.fsName]=JSON.parse(s);},writeCheckpoint:(f,s)=>{written[f.fsName]=JSON.parse(s);},validateManifest(){}},
-      detect(doc){if(doc.name==='1.png')throw Error('Không đọc được trang');return {manifestPath:'/tmp/manifest.json'};},
+      detect(doc, reuseOcrEvidence){assert.strictEqual(reuseOcrEvidence,true);if(doc.name==='1.png')throw Error('Không đọc được trang');return {manifestPath:'/tmp/manifest.json'};},
       build(s){s.cleanResult={skipped:[],applied:[]};s.savedFiles={pdf:'/out/2.pdf'};},
       rpc(req){
         assert.strictEqual(volumeCtx.activeWorkerScope,'/out/project.json','scan and translation RPCs share the project worker scope');

@@ -413,7 +413,7 @@
             }
             return {pages: pages, marked: marked, filename_pages: /\[Trang\s+\d+\]/i.test(translation.text)};
         }
-        function detect(doc) {
+        function detect(doc, reuseOcrEvidence) {
             var chosen=selectedEngine();
             if (!lang.selection) throw Error("Chọn OCR đúng chữ gốc: Nhật dọc = jpn_vert; Nhật ngang = jpn; Anh = eng.");
             var folder = MTA.mkdir(root.fsName + '/work/pages/' + MTA.unique());
@@ -421,7 +421,7 @@
             var input = MTA.snapshot(doc, folder);
             tick((aiDetector.value ? 'AI bo bong bóng + OCR: ' : 'OpenCV + OCR: ') + doc.name, 25);
             var result = rpc({operation: 'scan', input: input.fsName, out: folder.fsName,
-                              lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu'][detailChoice.selection.index]});
+                              lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu'][detailChoice.selection.index], skip_tesseract:reuseOcrEvidence===true});
             var stored=new File(result.manifest),savedData=MJSON.parse(MTA.read(stored));
             savedData.engine_selection=chosen;savedData.ui_version=MTA.uiVersion;MTA.write(stored,MJSON.stringify(savedData));result.engine_selection=chosen;
             return {doc: doc, folder: folder, manifestPath: result.manifest, data: result, mapping: null, engine:chosen,
@@ -967,10 +967,10 @@
                             var oldManifest=MJSON.parse(MTA.read(new File(existing.manifest))),wantedLayout=magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv');
                             var oldLayout=oldManifest.layout_model||'opencv';
                             if(canRefreshPageLayout(data,existing,oldLayout,wantedLayout)){
-                                var rescanned=detect(doc);rpc({operation:'translation_index',project:project,manifest:rescanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});
+                                var rescanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:rescanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});
                             }else if(oldLayout!==wantedLayout)layoutWarnings[decodeURI(doc.name)]=oldLayout;
                         }
-                        else{var scanned=detect(doc);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
+                        else{var scanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
                         });
                         measurePage(page,'baberu',function(){rpc({operation:'translation_auto_ocr_page',project:project,page_id:decodeURI(doc.name)});});
                         if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off'){

@@ -265,7 +265,8 @@ def _dispatch(request):
     if operation == "scan":
         from .engine import analyse
         return analyse(request["input"], request["out"], request.get("lang", "eng"),
-                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"), request.get('detector', 'opencv'), request.get('layout','opencv'), request.get('detail','standard'))
+                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"), request.get('detector', 'opencv'), request.get('layout','opencv'), request.get('detail','standard'),
+                       skip_tesseract=request.get('skip_tesseract') is True)
     if operation == 'inspect_input_memory':
         from .input_memory import inspect_inputs
         return {'items': inspect_inputs(request['paths'], int(request.get('requested_channels', 0)))}

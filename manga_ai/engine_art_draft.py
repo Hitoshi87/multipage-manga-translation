@@ -7,8 +7,7 @@ balloon interior. It does not silently change the default clean engine.
 from pathlib import Path
 import cv2
 import numpy as np
-from PIL import Image
-from .engine import check_cancel,read_image,render_clean,save_image
+from .engine import check_cancel,clean_overlay,read_image,save_image
 from .io import checked_mapping,read_json,validate_manifest
 from .text_recovery import outline_interior
 from .tone_screentone import restore_gradient, restore_screentone
@@ -56,15 +55,15 @@ def render(manifest_path,mapping,cancel=None,preview=False):
     manifest_path=Path(manifest_path).resolve();root=manifest_path.parent
     manifest=validate_manifest(read_json(manifest_path));mapping=checked_mapping(manifest,mapping)
     original=read_image(root/'original.png')
-    result=render_clean(manifest_path,mapping,cancel,preview=True)
+    overlay,result=clean_overlay(original,manifest,mapping,root,cancel)
     skipped=set(result['skipped']);regions={r['id']:r for r in manifest['regions']}
     selected = [m['id'] for m in mapping if m['clean'] and m['id'] in skipped
                 and regions[m['id']].get('clean_method') != 'review_only'
                 and regions[m['id']].get('ocr_status') != 'unconfirmed']
-    with Image.open(result['overlay']) as im:overlay=np.asarray(im.convert('RGBA')).copy()
     risk=[];tone_ids=[];art_mask=np.zeros(original.shape[:2],np.uint8)
     if selected:
-        check_cancel(cancel);base,detections=detailed_mask(original,'ctd',cancel)
+        check_cancel(cancel)
+        base,detections=detailed_mask(original,'ctd',cancel,target_boxes=[regions[rid]['box'] for rid in selected])
         for rid in selected:
             check_cancel(cancel);candidate=_local_glyph_mask(original,regions[rid],base,detections)
             if candidate is None:continue

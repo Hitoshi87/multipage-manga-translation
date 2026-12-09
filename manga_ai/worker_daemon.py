@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .daemon_client import claim_job
-from .hardware import is_low_memory_machine, windows_memory
+from .hardware import is_low_memory_machine, performance_thread_count, windows_memory
 from .io import read_json, write_json
 from .worker_heartbeat import heartbeat
 
@@ -48,7 +48,7 @@ HEAVY_INPAINT_CACHES = (
     ('manga_ai.aot_inpaint', 'session'),
 )
 
-MAX_DAEMON_RSS_KIB = int(1.2 * 1024 * 1024)
+MAX_DAEMON_RSS_KIB = int(2.2 * 1024 * 1024)
 
 
 def current_rss_kib() -> int:
@@ -69,18 +69,18 @@ def current_rss_kib() -> int:
     return 0
 
 
-def system_memory_tight() -> bool:
+def system_memory_tight(min_free=25) -> bool:
     try:
         if sys.platform == 'darwin':
             from .photoshop_supervisor import system_free_percent
             free = system_free_percent()
-            return free is not None and free < 25
+            return free is not None and free < min_free
         if sys.platform == 'win32':
             total, available, _ = windows_memory()
         else:
             info = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
             total, available = (int(info[key].split()[0]) for key in ('MemTotal', 'MemAvailable'))
-        return total > 0 and available / total < .25
+        return total > 0 and available / total < min_free / 100
     except (OSError, ValueError, KeyError, AttributeError):
         return False
     return False
@@ -129,7 +129,12 @@ def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool
 
 
 def release_detectors_for_inpaint():
-    if should_constrain_memory() and _clear_targets(SCAN_CACHES + CLEAN_CACHES + SHARED_CACHES):
+    if not should_constrain_memory():
+        return
+    targets = SCAN_CACHES + CLEAN_CACHES
+    if performance_thread_count() is None or current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
+        targets += SHARED_CACHES
+    if _clear_targets(targets):
         gc.collect()
 
 
@@ -156,7 +161,7 @@ class MemoryBudgetTracker:
         if self.active_stage is None or time.monotonic() - self.last_pressure_check < 2:
             return []
         self.last_pressure_check = time.monotonic()
-        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight():
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
             self.active_stage = None
             return release_models()['released']
         return []
@@ -174,20 +179,20 @@ class MemoryBudgetTracker:
         if stage is None:
             return released + self._release_under_pressure()
         constrained = should_constrain_memory()
-        if constrained and (self.active_stage != stage or not self.constrained):
+        if self.active_stage != stage or (constrained and not self.constrained):
             released.extend(release_models(keep_stage=stage)['released'])
         self.constrained = constrained
         self.active_stage = stage
         return released
 
-    def after_dispatch(self, operation: str | None) -> list[str]:
+    def after_dispatch(self, operation: str | None, *, failed=False) -> list[str]:
         stage = stage_for_operation(operation)
         if stage is None:
             return self._release_under_pressure()
-        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or (not self.constrained and system_memory_tight()):
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
             self.active_stage = None
             return release_models(None)['released']
-        if stage == 'clean':
+        if stage == 'clean' and failed:
             released = _clear_targets(HEAVY_INPAINT_CACHES)
             if released:
                 gc.collect()
@@ -209,6 +214,7 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
 
     with heartbeat(request_path.parent / 'heartbeat'):
         operation = 'unknown'
+        code = 1
         try:
             request = read_json(request_path)
             request['cancel'] = str(request_path.with_name('cancel'))
@@ -228,7 +234,7 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
             code = 1
         finally:
             try:
-                tracker.after_dispatch(operation)
+                tracker.after_dispatch(operation, failed=code != 0)
             except Exception:
                 pass
         worker_log('Daemon worker kết thúc: ' + str(code) + '; thời gian ' + str(round(time.monotonic() - started, 1)) + ' giây')

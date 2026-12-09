@@ -8,10 +8,29 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from manga_ai.model_preview import preview, batch_clean
+from manga_ai.model_preview import preview, batch_clean, detailed_mask
 
 
 class PreviewTest(unittest.TestCase):
+    def test_targeted_ctd_preserves_glyph_evidence_and_skips_disjoint_regions(self):
+        rgb = np.full((100, 280, 3), 255, np.uint8)
+        rgb[38:45, 37:45] = 0
+        rgb[38:45, 68:73] = 0
+        detections = [{'box': box, 'confidence': .99, 'kind': 'in_bubble'}
+                      for box in ([25, 28, 40, 35], [60, 28, 36, 35], [210, 28, 32, 35])]
+        def ctd(crop):
+            return (crop[:,:,0] < 200).astype(np.uint8) if crop.shape == rgb.shape else np.ones(crop.shape[:2], np.uint8)
+        with patch('manga_ai.comic_text_ai.detect_multiscale', return_value=detections), \
+             patch('manga_ai.model_preview.ctd_mask', side_effect=ctd) as infer:
+            full, _ = detailed_mask(rgb, 'ctd')
+            self.assertEqual(infer.call_count, 4)
+            infer.reset_mock()
+            focused, returned = detailed_mask(rgb, 'ctd', target_boxes=[[28, 30, 31, 31]])
+        self.assertEqual(infer.call_count, 3)
+        self.assertEqual(returned, detections)
+        self.assertTrue(np.any(full[30:61, 28:59]))
+        self.assertTrue(np.array_equal(full[30:61, 28:59], focused[30:61, 28:59]))
+
     def test_preview_preserves_source_and_only_changes_masked_pixels(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

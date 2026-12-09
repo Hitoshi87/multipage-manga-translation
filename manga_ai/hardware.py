@@ -170,11 +170,29 @@ def configure_low_memory_session_options(options, max_threads=2):
     return options
 
 
+def performance_thread_count():
+    cores = os.cpu_count() or 4
+    if cores >= 8 and (total_physical_memory_bytes() or 0) >= 16 * 1024**3:
+        return min(6, cores - 2)
+    return None
+
+
+def configure_worker_session_options(options):
+    threads = performance_thread_count()
+    if threads is not None:
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        options.enable_cpu_mem_arena = True
+        options.enable_mem_pattern = True
+    elif is_low_memory_machine(20):
+        configure_low_memory_session_options(options)
+    return options
+
+
 def create_session(ort, model_path, options, model):
-    if is_low_memory_machine(20):
-        if options is None:
-            options = ort.SessionOptions()
-        configure_low_memory_session_options(options, max_threads=2)
+    if options is None:
+        options = ort.SessionOptions()
+    configure_worker_session_options(options)
     selected=select_providers(platform.system(),platform.machine(),ort.get_available_providers(),model,os.environ.get('MANGA_ACCEL','auto').lower())
     if any((p[0] if isinstance(p,tuple) else p)=='CUDAExecutionProvider' for p in selected):
         _preload_cuda_libs()

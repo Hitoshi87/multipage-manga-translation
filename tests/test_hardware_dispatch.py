@@ -50,9 +50,17 @@ class HardwareDispatchTests(unittest.TestCase):
  def test_low_ram_limits_ort_arenas_and_threads(self):
   ort=FakeOrt()
   opts=SimpleNamespace(intra_op_num_threads=4,inter_op_num_threads=3,enable_cpu_mem_arena=True,enable_mem_pattern=True)
-  with patch('manga_ai.hardware.total_physical_memory_bytes',return_value=20*1024**3),patch.dict('os.environ',{'MANGA_ACCEL':'cpu'}):
+  with patch('manga_ai.hardware.total_physical_memory_bytes',return_value=12*1024**3),patch.dict('os.environ',{'MANGA_ACCEL':'cpu'}):
    create_session(ort,'model',opts,'lama')
   self.assertIs(ort.last_options,opts)
   self.assertFalse(opts.enable_cpu_mem_arena)
   self.assertFalse(opts.enable_mem_pattern)
   self.assertEqual((opts.intra_op_num_threads,opts.inter_op_num_threads),(2,1))
+ def test_performance_threads_require_both_ram_and_cores(self):
+  for cores, expected in [(4, 2), (8, 6), (12, 6)]:
+   with self.subTest(cores=cores), patch('manga_ai.hardware.os.cpu_count',return_value=cores), patch('manga_ai.hardware.total_physical_memory_bytes',return_value=16*1024**3):
+    ort=FakeOrt()
+    create_session(ort,'model',None,'text')
+    self.assertEqual((ort.last_options.intra_op_num_threads,ort.last_options.inter_op_num_threads),(expected,1))
+    self.assertEqual(ort.last_options.enable_cpu_mem_arena,cores>=8)
+    self.assertEqual(ort.last_options.enable_mem_pattern,cores>=8)
