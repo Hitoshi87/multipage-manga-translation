@@ -106,7 +106,11 @@ def _dispatch_locked(request, lock_wait_ms=None):
 def _dispatch_with_project_lock(request, lock_wait_ms=None):
     project = request.get('project')
     operation = request.get('operation', '')
-    if project and (str(operation).startswith('translation_') or operation == 'scan_and_ocr_batch'):
+    if project and (
+        str(operation).startswith('translation_')
+        or str(operation).startswith('feedback_')
+        or operation == 'scan_and_ocr_batch'
+    ):
         from .project_lock import project_lock
         t0 = time.perf_counter() if lock_wait_ms is not None else 0.0
         with project_lock(project, request.get('cancel')):
@@ -132,6 +136,61 @@ def _dispatch(request):
     if operation == 'review_mark':
         from .report import mark_reviewed
         return {'marked': mark_reviewed(request['state'], request['keys'], request.get('status', 'done'))}
+    if isinstance(operation, str) and operation.startswith('feedback_'):
+        from . import feedback_importer
+        if operation == 'feedback_discover':
+            held_out = feedback_importer.load_held_out_pages(
+                request.get('held_out_path') or feedback_importer.DEFAULT_EVAL_PAGES_PATH
+            )
+            if request.get('batch_path'):
+                batch = read_json(request['batch_path'])
+                return {
+                    'schema': 1,
+                    'source': str(request['batch_path']),
+                    'candidates': list(batch.get('candidates') or []),
+                    'conflicts': list(batch.get('conflicts') or []),
+                    'summary': batch.get('summary') or {
+                        'candidate_queue': len(batch.get('candidates') or []),
+                        'conflict_queue': len(batch.get('conflicts') or []),
+                    },
+                }
+            if request.get('sidecars') is not None:
+                return feedback_importer.discover_sidecar_candidates(
+                    request['project'],
+                    request['sidecars'],
+                    series=request.get('series', ''),
+                    volume=request.get('volume', ''),
+                    edition=request.get('edition', 'default'),
+                    held_out_pages=held_out,
+                )
+            return feedback_importer.discover_job_candidates(
+                request['jobs'],
+                request['projects_by_volume'],
+                series=request.get('series', ''),
+                edition=request.get('edition', 'default'),
+                held_out_pages=held_out,
+            )
+        if operation == 'feedback_apply_decision':
+            receipt_path = request.get('receipt_path')
+            held_out_path = request.get('held_out_path') or feedback_importer.DEFAULT_EVAL_PAGES_PATH
+            if receipt_path:
+                return feedback_importer.apply_decision_with_receipt(
+                    request['project'],
+                    request['decision'],
+                    receipt_path,
+                    use_lock=False,
+                    cancel=request.get('cancel'),
+                    held_out_path=held_out_path,
+                )
+            return feedback_importer.apply_decision(
+                request['project'],
+                request['decision'],
+                use_lock=False,
+                cancel=request.get('cancel'),
+                held_out_path=held_out_path,
+            )
+        if operation == 'feedback_reconcile':
+            return feedback_importer.reconcile_receipts(request['project'], request['receipts'])
     if isinstance(operation, str) and operation.startswith('translation_'):
         from .translation import service
         action = operation[len('translation_'):]
