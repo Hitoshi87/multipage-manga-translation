@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -37,7 +38,7 @@ SHARED_CACHES = (
 )
 
 SCAN_OPERATIONS = frozenset((
-    'scan', 'ocr_assist', 'translation_auto_ocr_page',
+    'scan', 'scan_and_ocr_batch', 'ocr_assist', 'translation_auto_ocr_page',
     'translation_ocr_crop', 'translation_ocr_suggest_batch', 'alignment_suggest',
 ))
 CLEAN_OPERATIONS = frozenset((
@@ -198,6 +199,74 @@ class MemoryBudgetTracker:
                 gc.collect()
             return released
         return []
+
+
+def scan_and_ocr_batch(project, entries, settings, cancel=None):
+    from . import volume_scan
+
+    entries = volume_scan.batch_entries(entries)
+    known = volume_scan.existing_replies(project, entries)
+    todo = [entry for entry in entries if entry['page_id'] not in known]
+    if todo:
+        volume_scan.PAGES_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.jpeg-scan-', dir=volume_scan.PAGES_ROOT) as scratch:
+            staged = volume_scan.stage(todo, settings, Path(scratch), cancel)
+            volume_scan.publish(project, staged, cancel)
+            known.update((reply['page_id'], reply) for reply in staged)
+    return {'pages':volume_scan.public_replies([known[entry['page_id']] for entry in entries])}
+
+
+def with_scan_ahead(project, plan, window_end, cancel, translate):
+    """Overlap one private scan with the last API group, then join before releasing the lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import volume_scan
+    from .engine import Cancelled
+    from .translation import service
+
+    entries = volume_scan.batch_entries(plan['pages'])
+    if type(window_end) is not int or any(not window_end < e['ordinal'] <= window_end+4 for e in entries):
+        raise ValueError('Chỉ được chuẩn bị tối đa bốn trang ngay sau cửa sổ dịch hiện tại')
+    pressure = plan.get('pressure')
+    known = {p['page_id'] for p in service.load(project)['pages']}
+    entries = [entry for entry in entries if entry['page_id'] not in known and volume_scan.can_scan(entry['input'])]
+    if not entries:
+        return translate(None)
+    stop = threading.Event()
+
+    def cancelled():
+        return stop.is_set() or (cancel and Path(cancel).exists()) or (pressure and Path(pressure).exists())
+
+    volume_scan.PAGES_ROOT.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(prefix='.jpeg-ahead-', dir=volume_scan.PAGES_ROOT) as scratch,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix='manga-scan-ahead') as pool):
+        future = None
+
+        def start():
+            nonlocal future
+            if future is None and not cancelled():
+                # The API is the only foreground work during prefetch.
+                # Release clean/inpaint models before the private scan.
+                release_models(keep_stage='scan')
+                future = pool.submit(volume_scan.stage, entries, plan['settings'], Path(scratch), cancelled)
+
+        try:
+            report = translate(start)
+            if future is None:
+                return report
+            if not report['done'] or report['aborted'] or cancelled():
+                stop.set()
+                return report
+            try:
+                staged = future.result()
+                volume_scan.publish(project, staged, cancelled)
+                report['scan_ahead'] = volume_scan.public_replies(staged)
+            except Cancelled:
+                pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                report['scan_ahead_error'] = str(exc)
+            return report
+        finally:
+            stop.set()
 
 
 def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudgetTracker) -> int:

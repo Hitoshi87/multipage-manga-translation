@@ -45,7 +45,9 @@ def sessions():
     return load('onnx/vision_int4.onnx'),load('onnx/decoder_prefill_int8.onnx'),load('onnx/decoder_step_int8.onnx'),chars
 
 
-def read(rgb,max_tokens=160):
+def read(rgb,max_tokens=160,*,cancel=None):
+    from .engine import check_cancel
+    check_cancel(cancel)
     vis,pre,step,chars=sessions()
     image=Image.fromarray(rgb).convert('RGB').resize((224,224),Image.Resampling.BICUBIC)
     x=np.asarray(image,dtype=np.float32)/255
@@ -55,6 +57,7 @@ def read(rgb,max_tokens=160):
     logits,past=out[0][0,-1].astype(np.float64),out[1:];seq=[1];tokens=[];pos=emb.shape[1]+1
     names=['past_k'+str(i) for i in range(6)]+['past_v'+str(i) for i in range(6)]
     for _ in range(max_tokens):
+        check_cancel(cancel)
         for tid in set(seq):logits[tid]=logits[tid]*1.2 if logits[tid]<0 else logits[tid]/1.2
         if tokens:
             last=tokens[-1];ch=chars[last-4] if 4<=last<len(chars)+4 else ''

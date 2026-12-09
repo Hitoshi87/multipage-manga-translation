@@ -339,6 +339,7 @@ def ocr_suggest_batch(path, segment_ids, cancel=None):
 
 def auto_ocr_page(path, page_id, cancel=None):
     """OCR one page in a bounded worker; never overwrite human edits or verify results."""
+    from ..engine import check_cancel
     state=load(path);page=next((p for p in state['pages'] if p['page_id']==page_id),None)
     if not page:raise ValueError('Không tìm thấy trang')
     if page.get('baberu_auto_complete'):return envelope('ocr','completed',{'page_id':page_id,'resumed':True})
@@ -353,13 +354,13 @@ def auto_ocr_page(path, page_id, cancel=None):
         pixels=np.asarray(image.convert('RGB'))
     regions={r['id']:r for r in manifest['regions']};suggestions={}
     for s in page['segments']:
-        if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
+        check_cancel(cancel)
         if s.get('source_status') in ('user_corrected','verified','excluded'):continue
         region=regions.get(s['region_id'])
         if not region or region['box']!=s['box']:raise ValueError('Vùng đã đổi; index lại')
-        x,y,w,h=region['box'];value=read(pixels[y:y+h,x:x+w]).strip()
+        x,y,w,h=region['box'];value=read(pixels[y:y+h,x:x+w], cancel=cancel).strip()
         if value and value not in SENTINELS:suggestions[s['id']]=value
-    if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
+    check_cancel(cancel)
     if sha256_file(image_path)!=page.get('image_digest'):raise ValueError('Ảnh nguồn đã đổi trong khi OCR')
     latest=load(path);target=next(p for p in latest['pages'] if p['page_id']==page_id)
     if target.get('image_digest')!=page.get('image_digest') or len(target['segments'])!=len(page['segments']):raise ValueError('Trang đã đổi trong khi OCR')
@@ -1335,6 +1336,7 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             row['display']=shown
         excluded=[s['region_id'] for s in page['segments'] if s.get('source_status') == 'excluded']
         pages.append({'page_id':page['page_id'],'manifest':page['manifest'],'mapping':mapping,
+                      **({'source_jpeg':True} if page.get('source_jpeg') else {}),
                       'excluded_regions':excluded,'required_count':len(page['segments'])-len(excluded),
                       **({'review':review+held} if draft else {})})
     return envelope('mapping','review_required' if draft else 'completed',{'pages':pages,'draft':draft},job_id=run_id)

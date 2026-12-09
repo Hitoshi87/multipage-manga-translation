@@ -75,7 +75,7 @@ class Cancelled(RuntimeError):
 
 
 def check_cancel(path):
-    if path and Path(path).exists():
+    if path and (path() if callable(path) else Path(path).exists()):
         raise Cancelled("Đã hủy tác vụ")
 
 

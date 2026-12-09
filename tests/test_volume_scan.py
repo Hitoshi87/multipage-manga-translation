@@ -1,0 +1,182 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from manga_ai import cli, volume_scan
+from manga_ai.engine import check_cancel
+from manga_ai.io import write_json
+from manga_ai.project_lock import project_lock
+from manga_ai.translation import service
+
+
+class VolumeScanTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.project = self.root/'live.json'
+        self.pages_root = self.root/'cache'
+        self.settings = {'lang':'jpn_vert','rtl':True,'psm':5,'detector':'ai','layout':'opencv','detail':'standard'}
+        self.entries = []
+        for ordinal in range(1, 6):
+            name = f'{ordinal:03}.jpg'
+            path = self.root/name
+            Image.new('RGB', (80,100), (ordinal*30,)*3).save(path)
+            self.entries.append({'input':str(path),'page_id':name,'ordinal':ordinal})
+        service.save_profile(self.project, {'group_size':2})
+        for target, value in [
+                ('manga_ai.volume_scan.PAGES_ROOT', self.pages_root),
+                ('manga_ai.baberu_ocr.read', lambda _, **kwargs: '料理です'),
+                ('manga_ai.worker_daemon.release_models', lambda **kwargs: {'released':[]})]:
+            mock = patch(target, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def fake_analyse(self, image, folder, lang, rtl, psm, cancel, detector, layout, detail, *, skip_tesseract):
+        self.assertTrue(skip_tesseract)
+        check_cancel(cancel)
+        with Image.open(image) as source:
+            source.convert('RGB').save(folder/'original.png')
+        manifest = folder/'manifest.json'
+        write_json(manifest, {'schema':1,'width':80,'height':100,'layout_model':layout,
+            'regions':[{'id':'B001','box':[10,10,30,40],'safe':[11,11,27,35],
+                        'source':'元の文字','fill':[255,255,255],'auto_clean':False}]})
+        return {'manifest':str(manifest)}
+
+    def dispatch(self, operation, **request):
+        return cli.dispatch({'operation':operation, 'project':str(self.project),
+                             'worker_scope':str(self.project), **request})
+
+    def prepare_first(self):
+        with patch.object(volume_scan,'analyse',side_effect=self.fake_analyse):
+            result = self.dispatch('scan_and_ocr_batch', pages=self.entries[:2], settings=self.settings)
+        self.assertEqual([p['status'] for p in result['pages']], ['ready','ready'])
+        self.assertEqual([p['segments'][0]['jp'] for p in service.load(self.project)['pages']], ['料理です']*2)
+
+    @staticmethod
+    def answer(payload):
+        return json.dumps({'translations':[{'id':row['id'],'vi':'Món ăn đây.','flags':[]} for row in payload['segments']]}), {}
+
+    def test_direct_jpeg_records_provenance_and_reuses_index_without_overwriting_edits(self):
+        self.prepare_first()
+        page = service.load(self.project)['pages'][0]
+        service.edit_source(self.project,page['segments'][0]['id'],'編集者の修正',verified=True)
+        self.dispatch('translation_verify_jpeg',page_id='001.jpg',input=self.entries[0]['input'])
+        with patch.object(volume_scan,'analyse') as analyse:
+            result = self.dispatch('scan_and_ocr_batch',pages=self.entries[:1],settings=self.settings)
+        analyse.assert_not_called()
+        self.assertEqual(result['pages'][0]['status'],'ready')
+        self.assertEqual(service.load(self.project)['pages'][0]['segments'][0]['jp'],'編集者の修正')
+        Image.new('L',(80,100),100).save(self.entries[0]['input'])
+        with self.assertRaisesRegex(ValueError,'thay đổi'):
+            self.dispatch('translation_verify_jpeg',page_id='001.jpg',input=self.entries[0]['input'])
+
+    def test_prefetch_overlaps_api_but_cannot_publish_or_read_future_context_early(self):
+        self.prepare_first()
+        started, release = threading.Event(), threading.Event()
+        calls = []
+        def analyse(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(4))
+            return self.fake_analyse(*args, **kwargs)
+        def provider(_, __, payload):
+            calls.append([row['page_id'] for row in payload['segments']])
+            if len(calls)==1:
+                self.assertTrue(started.wait(4))
+                self.assertEqual([p['page_id'] for p in service.load(self.project)['pages']], ['001.jpg','002.jpg'])
+                with self.assertRaises(TimeoutError):
+                    with project_lock(self.project, timeout=0):
+                        self.fail('Live project lock escaped')
+                release.set()
+            else:
+                self.assertEqual([row['page_id'] for row in payload['context_only']],['001.jpg','002.jpg'])
+            return self.answer(payload)
+        with patch.object(volume_scan,'analyse',side_effect=analyse), patch.object(service,'call_provider',side_effect=provider):
+            report = self.dispatch('translation_autopilot', max_page_ordinal=2, ordered=True,
+                scan_ahead={'pages':self.entries[2:4],'settings':self.settings})
+            self.assertEqual([row['page_id'] for row in report['scan_ahead']],['003.jpg','004.jpg'])
+            self.assertEqual(len(calls),1)
+            self.assertEqual(service.load(self.project)['runs'][-1]['max_page_ordinal'],2)
+            self.dispatch('translation_autopilot',max_page_ordinal=4,ordered=True)
+        self.assertEqual(calls,[['001.jpg','002.jpg'],['003.jpg','004.jpg']])
+        self.assertEqual([group['status'] for group in service.load(self.project)['runs'][-1]['groups']],['completed','completed'])
+        self.assertFalse(list(self.pages_root.glob('.jpeg-ahead-*')))
+
+    def test_cancel_joins_scan_worker_and_releases_both_locks_without_importing(self):
+        self.prepare_first()
+        marker = self.root/'cancel'
+        started, stopped = threading.Event(), threading.Event()
+
+        def analyse(image, folder, lang, rtl, psm, cancel, detector, layout, detail, **kwargs):
+            started.set()
+            try:
+                for _ in range(400):
+                    check_cancel(cancel)
+                    time.sleep(.01)
+                self.fail('Worker did not observe cancel marker')
+            finally:
+                stopped.set()
+
+        def provider(*_):
+            self.assertTrue(started.wait(4))
+            marker.touch()
+            self.assertTrue(stopped.wait(4), 'Worker should see cancellation even in flight')
+            raise ValueError('Đã hủy')
+
+        with patch.object(volume_scan,'analyse',side_effect=analyse), patch.object(service,'call_provider',side_effect=provider):
+            report = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True,cancel=str(marker),
+                scan_ahead={'pages':self.entries[2:4],'settings':self.settings})
+        self.assertTrue(report['aborted'])
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(len(service.load(self.project)['pages']),2)
+        self.assertFalse(list(self.pages_root.glob('.jpeg-ahead-*')))
+        with project_lock(str(self.project)+'.workers', timeout=0), project_lock(self.project, timeout=0):
+            pass
+
+    def test_prefetch_rejects_more_than_one_window(self):
+        with self.assertRaisesRegex(ValueError,'1–4'):
+            self.dispatch('scan_and_ocr_batch', pages=self.entries, settings=self.settings)
+        with self.assertRaisesRegex(ValueError,'ngay sau'):
+            self.dispatch('translation_autopilot', max_page_ordinal=1, ordered=True,
+                          scan_ahead={'pages':[dict(self.entries[-1], ordinal=6)], 'settings':self.settings})
+
+    def test_ordered_translation_stops_at_failed_earlier_group_in_a_legacy_run(self):
+        service.save_profile(self.project, {'group_size':1})
+        self.prepare_first()
+        service.prepare_stream(self.project,2)
+        state = service.load(self.project)
+        state['runs'][-1]['groups'].reverse()
+        service.save(self.project,state)
+        calls = []
+        def provider(_, __, payload):
+            calls.append(payload['segments'][0]['page_id'])
+            if len(calls)==1:
+                raise ValueError('API HTTP 400')
+            return self.answer(payload)
+        with patch.object(service,'call_provider',side_effect=provider):
+            first = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True)
+            self.assertEqual(calls,['001.jpg'])
+            second = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True)
+        self.assertTrue(first['aborted'])
+        self.assertTrue(second['done'])
+        self.assertEqual(calls,['001.jpg','001.jpg','002.jpg'])
+
+    def test_gray_and_rotated_jpegs_keep_photoshop_conversion(self):
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new('RGB',(80,100),'white').save(self.entries[0]['input'], exif=exif)
+        Image.new('L',(80,100),100).save(self.entries[1]['input'])
+        with patch.object(volume_scan,'analyse') as analyse:
+            result = self.dispatch('scan_and_ocr_batch', pages=self.entries[:2], settings=self.settings)
+        self.assertEqual([page['status'] for page in result['pages']],['fallback','fallback'])
+        analyse.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

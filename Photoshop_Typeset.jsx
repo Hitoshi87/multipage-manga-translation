@@ -904,6 +904,19 @@
                     ' Hãy kiểm tra API key/quyền truy cập với nhà cung cấp; nhập key mới vào ô API key trong script rồi chạy lại cùng thư mục kết quả.':'');
             return 'Đã dừng dịch: '+reason+'. Các trang đã xuất vẫn được giữ; chạy lại để tiếp tục.'+hint;
         }
+        function jpegInputs(sources, indices){
+            var pages=[];
+            for(var i=0;i<indices.length;i++){
+                var index=indices[i],file=sources[index],name=decodeURI(file.name);
+                if(file.fsName && /\.jpe?g$/i.test(name))pages.push({input:file.fsName,page_id:name,ordinal:index+1});
+            }
+            return pages;
+        }
+        function jpegScanSettings(){
+            return {lang:lang.selection.text,psm:lang.selection.text==='jpn_vert'?5:11,rtl:rtl.value,
+                detector:aiDetector.value?'ai':'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'),
+                detail:['standard','multiscale','koharu'][detailChoice.selection.index],engine:selectedEngine(),ui_version:MTA.uiVersion};
+        }
         function runVolume(cfg){
             var project=cfg.project;cfg.label=cfg.label||'';
             var oldWorkerScope=activeWorkerScope;activeWorkerScope=project;
@@ -958,11 +971,28 @@
                 var names={};for(var ck=0;ck<sources.length;ck++){var nm=decodeURI(sources[ck].name);if(names[nm])throw Error('Tên trang bị trùng: '+nm);names[nm]=true;}
                 var order=[];if(cfg.indices){for(var oi=0;oi<cfg.indices.length;oi++)if(cfg.indices[oi]>=0&&cfg.indices[oi]<sources.length)order.push(cfg.indices[oi]);}else{for(var oj=0;oj<sources.length;oj++)order.push(oj);}
                 var chunkPageIds=[];for(var cp=0;cp<order.length;cp++)chunkPageIds.push(decodeURI(sources[order[cp]].name));
-                var scanOrder=cfg.scanIndices||order,scannedOrder=[],layoutWarnings={},scanYield=false;
+                var scanOrder=cfg.scanIndices||order,scannedOrder=[],layoutWarnings={},scanYield=false,nativeReplies={};
                 for(var ox=0;ox<scanOrder.length;ox++){
                     var ix=scanOrder[ox];volumeProgress=cfg.label+'Trang '+(ox+1)+'/'+scanOrder.length;if(!tick('Nhận diện và đọc chữ',5+10*ox/scanOrder.length))throw Error('Đã hủy');var doc=null,own=false;
                     var page=decodeURI(sources[ix].name);
+                    if(srcFolder && !nativeReplies['$'+page] && jpegInputs(sources,[ix]).length){
+                        var partSize=cfg.pressureFile && (new File(cfg.pressureFile)).exists?1:4;
+                        var inputs=jpegInputs(sources,scanOrder.slice(ox,ox+partSize)),pendingJpegs=[];
+                        for(var jp=0;jp<inputs.length;jp++)if(!nativeReplies['$'+inputs[jp].page_id])pendingJpegs.push(inputs[jp]);
+                        var scanResult=rpc({operation:'scan_and_ocr_batch',project:project,pages:pendingJpegs,settings:jpegScanSettings()});
+                        for(var nr=0;nr<scanResult.pages.length;nr++)nativeReplies['$'+scanResult.pages[nr].page_id]=scanResult.pages[nr];
+                    }
                     try{measurePage(page,'scan',function(){
+                        var nativePage=nativeReplies['$'+page];
+                        if(nativePage && nativePage.status==='failed')throw Error(nativePage.error);
+                        if(nativePage && nativePage.status==='ready'){
+                            var pageTimes=pageTiming(page),nativeTimes=nativePage.timings||{};
+                            if(pageTimes.scan===undefined && typeof nativeTimes.scan==='number')addVolumeTiming(pageTimes,'scan',nativeTimes.scan);
+                            if(pageTimes.baberu===undefined && typeof nativeTimes.baberu==='number')addVolumeTiming(pageTimes,'baberu',nativeTimes.baberu);
+                            var desiredLayout=magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv');
+                            if(nativePage.layout!==desiredLayout)layoutWarnings[page]=nativePage.layout;
+                            return;
+                        }
                         doc=srcFolder?app.open(sources[ix]):sources[ix];own=!!srcFolder;var existing=null,data=loadProject();
                         for(var pi=0;pi<data.pages.length;pi++)if(data.pages[pi].page_id===decodeURI(doc.name))existing=data.pages[pi];
                         if(existing){if(existing.ordinal!==ix+1)throw Error('Thứ tự trang đã đổi; hãy tạo project mới hoặc index lại.');var tmp=MTA.mkdir(root.fsName+'/work/pages/'+MTA.unique());var snap=MTA.snapshot(doc,tmp);rpc({operation:'translation_verify_page',manifest:existing.manifest,snapshot:snap.fsName});try{snap.remove();tmp.remove();}catch(_){}
@@ -974,7 +1004,9 @@
                         }
                         else{var scanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
                         });
-                        measurePage(page,'baberu',function(){rpc({operation:'translation_auto_ocr_page',project:project,page_id:decodeURI(doc.name)});});
+                        if(!nativeReplies['$'+page] || nativeReplies['$'+page].status!=='ready'){
+                            measurePage(page,'baberu',function(){rpc({operation:'translation_auto_ocr_page',project:project,page_id:decodeURI(doc.name)});});
+                        }
                         scannedOrder.push(ix);
                     }catch(scanError){
                         if(cancelled||scanError.workerUnresponsive||paymentRequired(scanError))throw scanError;
@@ -982,6 +1014,7 @@
                         for(var sl=log.length-1;sl>=0;sl--)if(log[sl].page===failedName)log.splice(sl,1);
                         log.push({page:failedName,status:'failed',stage:'scan',error:String(scanError.message||scanError)});
                         scanFailures.push(failedName);
+                        if(cfg.ordered)return abortVolume('Chưa chuẩn bị được trang '+failedName+'; '+String(scanError.message||scanError));
                     }finally{if(own&&doc)doc.close(SaveOptions.DONOTSAVECHANGES);if(own && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     // Finish at least one scanned page, then checkpoint it and
                     // restart before opening more pages under memory pressure.
@@ -1037,6 +1070,13 @@
                     if(!tick(cfg.label+'Dịch tự động'+(report?': '+report.completed+'/'+report.total+' nhóm':'…'),30))throw Error('Đã hủy');
                     var autoRequest={operation:'translation_autopilot',project:project,budget_seconds:140};
                     if(cfg.streamLimit){autoRequest.max_page_ordinal=cfg.streamLimit;autoRequest.max_groups=1;autoRequest.max_slice_attempts=1;}
+                    if(cfg.ordered){
+                        autoRequest.ordered=true;
+                        if(!scanYield && cfg.nextScanIndices && !(cfg.pressureFile && (new File(cfg.pressureFile)).exists)){
+                            var aheadJpegs=jpegInputs(sources,cfg.nextScanIndices);
+                            if(aheadJpegs.length)autoRequest.scan_ahead={pages:aheadJpegs,settings:jpegScanSettings(),pressure:cfg.pressureFile||null};
+                        }
+                    }
                     if(run)autoRequest.run_id=run.id; else autoRequest.retry_parked=true;
                     report=rpc(autoRequest);run={id:report.run_id};
                     if(report.auto_excluded)autoExcluded=report.auto_excluded.count;
@@ -1090,6 +1130,7 @@
                     for(var oldLog=log.length-1;oldLog>=0;oldLog--)if(log[oldLog].page===decodeURI(sources[bi].name))log.splice(oldLog,1);
                     try{d=srcFolder?app.open(sources[bi]):sources[bi];owned=!!srcFolder;var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
                         if(!found)throw Error('Thiếu mapping trang');var mf=new File(found.manifest),saved=MJSON.parse(MTA.read(mf));MTA.validateManifest(saved,d.width.as('px'),d.height.as('px'));
+                        if(found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
                         var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],allowOmitted:true,offline:false,engine:chosen,draft:true,chapterOutput:!!cfg.streamLimit,draftReview:found.review,timings:pageTiming(found.page_id)};
                         build(s,false,true,false);var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
                         log.push({page:found.page_id,manifest:found.manifest,status:'draft',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
@@ -1205,6 +1246,15 @@
                 cfg.note('Nhóm trang '+(start+1)+'–'+end+'/'+files.length+': OCR → dịch → clean → xuất PDF…');
                 var part={};for(var key in cfg)part[key]=cfg[key];
                 part.indices=indices;part.scanIndices=scanIndices;part.streamLimit=windowEnd;part.sharedLog=shared;part.sharedFailures=sharedFailures;part.sharedTimings=sharedTimings;part.openReport=false;
+                part.ordered=true;part.nextScanIndices=[];
+                if(size>1 && windowEnd<files.length){
+                    var nextEnd=memoryBatchEnd(files,windowEnd,4-windowEnd%4,cfg.heavyPages);
+                    for(var ni=windowEnd;ni<nextEnd;ni++){
+                        var nextName=decodeURI(files[ni].name),heavy=false;
+                        for(var hp=0;hp<(cfg.heavyPages||[]).length;hp++)if(cfg.heavyPages[hp]===nextName){heavy=true;break;}
+                        if(!heavy)part.nextScanIndices.push(ni);
+                    }
+                }
                 part.label='[Nhóm '+(start+1)+'–'+end+'/'+files.length+'] ';
                 last=runVolume(part);shared=last.log;sharedFailures=last.failed;count+=indices.length;
                 if(last.aborted)throw Error(volumeAbortMessage(last.abortReason));

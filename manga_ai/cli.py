@@ -62,7 +62,8 @@ def dispatch(request):
 
 def _dispatch_with_project_lock(request):
     project = request.get('project')
-    if project and str(request.get('operation', '')).startswith('translation_'):
+    operation = request.get('operation', '')
+    if project and (str(operation).startswith('translation_') or operation == 'scan_and_ocr_batch'):
         from .project_lock import project_lock
         with project_lock(project, request.get('cancel')):
             return _dispatch(request)
@@ -73,6 +74,9 @@ def _dispatch(request):
     if request.get("accel"):
         os.environ["MANGA_ACCEL"] = str(request["accel"]).lower()
     operation = request.get("operation")
+    if operation == 'scan_and_ocr_batch':
+        from .worker_daemon import scan_and_ocr_batch
+        return scan_and_ocr_batch(request['project'], request['pages'], request['settings'], request.get('cancel'))
     if operation == "release_models":
         from .worker_daemon import release_models
         return release_models(request.get("keep_stage"), release_heavy_inpaint=bool(request.get("release_heavy_inpaint")))
@@ -144,6 +148,10 @@ def _dispatch(request):
             return service.visual_ocr_batch(request['project'], request['page_ids'], request.get('cancel'))
         if action == 'verify_page':
             return service.verify_page(request['manifest'], request['snapshot'])
+        if action == 'verify_jpeg':
+            from .volume_scan import verify_jpeg
+            verify_jpeg(request['project'], request['page_id'], request['input'])
+            return {'verified':True}
         if action == 'prepare':
             return service.prepare(request['project'])
         if action == 'resume_or_prepare':
@@ -165,10 +173,17 @@ def _dispatch(request):
                     'omitted_context_count':group.get('omitted_context_count',0)}
         if action == 'autopilot':
             from .translation import autopilot
-            return autopilot.autopilot(request['project'], request.get('run_id'), max_attempts=int(request.get('max_attempts',3)),
-                budget_seconds=request.get('budget_seconds'), auto_exclude=request.get('auto_exclude') is not False, cancel=request.get('cancel'),
-                max_page_ordinal=request.get('max_page_ordinal'), max_groups=request.get('max_groups'),
-                max_slice_attempts=request.get('max_slice_attempts'), retry_parked=request.get('retry_parked') is True)
+            def translate(before_last_group=None):
+                return autopilot.autopilot(request['project'], request.get('run_id'), max_attempts=int(request.get('max_attempts',3)),
+                    budget_seconds=request.get('budget_seconds'), auto_exclude=request.get('auto_exclude') is not False, cancel=request.get('cancel'),
+                    max_page_ordinal=request.get('max_page_ordinal'), max_groups=request.get('max_groups'),
+                    max_slice_attempts=request.get('max_slice_attempts'), retry_parked=request.get('retry_parked') is True,
+                    ordered=request.get('ordered') is True, before_last_group=before_last_group)
+            if request.get('scan_ahead') and request.get('ordered') is True:
+                from .worker_daemon import with_scan_ahead
+                return with_scan_ahead(request['project'], request['scan_ahead'], request.get('max_page_ordinal'),
+                                       request.get('cancel'), translate)
+            return translate()
         if action == 'review_queue':
             from .report import review_queue
             return review_queue(request['project'], request['log'], request.get('state'))
@@ -375,19 +390,22 @@ def main(argv=None):
         return code
     if args.command == "translate":
         import json
-        from .translation import autopilot, service as translation_service
-        if args.estimate_only:
-            print(json.dumps(autopilot.estimate(args.project), ensure_ascii=False, indent=2))
-            return 0
+        from .project_lock import project_lock
+        from .translation import autopilot
         def show(info):
             print(json.dumps({'group': f"{info['index']}/{info['total']}", 'status': info['status'], 'attempts': info['attempts'],
                               'error': info['error']}, ensure_ascii=False), flush=True)
         # Automatic cast lookahead is disabled until facts can be retrieved
         # with a verified temporal boundary; --no-cast remains accepted.
-        report = autopilot.autopilot(args.project, max_attempts=args.max_attempts, auto_exclude=not args.no_exclude, progress=show)
-        if report['done'] and not args.no_shorten:
-            from .translation import shorten
-            report['shorten'] = shorten.auto_shorten(args.project, report['run_id'])
+        with project_lock(args.project):
+            if args.estimate_only:
+                print(json.dumps(autopilot.estimate(args.project), ensure_ascii=False, indent=2))
+                return 0
+            report = autopilot.autopilot(args.project, max_attempts=args.max_attempts,
+                                         auto_exclude=not args.no_exclude, progress=show)
+            if report['done'] and not args.no_shorten:
+                from .translation import shorten
+                report['shorten'] = shorten.auto_shorten(args.project, report['run_id'])
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report['done'] else 3
     if args.command == "doctor":

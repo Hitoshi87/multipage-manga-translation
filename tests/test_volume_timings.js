@@ -14,7 +14,7 @@ const run = {id:'run_test', streaming:true, profile_revision:'r', max_page_ordin
 const exported = {page:'001.jpg', status:'draft', mapped:1, required:1, files:{pdf:'/out/001.pdf'}};
 const pending = '/out/draft_run_test.json';
 const scanPending = '/out/draft_scan_pending.json';
-let logs, attempts, payment, elapsed, indexed, hasRun;
+let logs, attempts, payment, elapsed, indexed, hasRun, native, opened, aheadPlan;
 function File(path) {
     this.fsName = path;
     this.parent = {fsName:'/work'};
@@ -29,6 +29,7 @@ const ctx = {
     app:{
         documents:[],
         open(sourcePage) {
+            opened.push(sourcePage.name);
             elapsed += 200;
             return {name:sourcePage.name, close(){}, width:{as:()=>100}, height:{as:()=>100}};
         },
@@ -48,6 +49,8 @@ const ctx = {
         return logs[file] ? new File(file) : null;
     },
     magiOrder:{value:false}, koharuOrder:{value:false},
+    rtl:{value:true}, aiDetector:{value:true}, detailChoice:{selection:{index:0}},
+    selectedEngine:()=>({id:'baseline'}),
     tick:()=>true,
     detect(){
         elapsed += 800;
@@ -61,6 +64,12 @@ const ctx = {
             return {profiles:[{revision:'r'}], runs:hasRun ? [run] : [], pages:indexed};
         case 'translation_profile':
             break;
+        case 'scan_and_ocr_batch':
+            assert.deepStrictEqual(Array.from(request.pages,page=>page.page_id),['002.jpg']);
+            return {pages:[{page_id:'002.jpg',ordinal:2,status:'ready',layout:'opencv',timings:{scan:4,baberu:2}}]};
+        case 'translation_verify_jpeg':
+            assert.strictEqual(request.input,'/input/002.jpg');
+            return {verified:true};
         case 'translation_index':
             indexed.push({page_id:request.page_id, ordinal:request.ordinal, manifest:request.manifest, segments:[]});
             break;
@@ -79,12 +88,13 @@ const ctx = {
             return {data:{done:true, attempted:3, attempted_by_page:{'002.jpg':1,'003.jpg':2}}};
         case 'translation_autopilot':
             hasRun = true;
+            aheadPlan=request.scan_ahead;
             return {run_id:run.id, done:true, parked:[]};
         case 'translation_auto_shorten':
             return {shortened:[], done:payment !== op, timings:{'002.jpg':4},
                 abort_reason:payment === op ? 'API HTTP 402' : undefined};
         case 'translation_draft_mapping':
-            return {data:{pages:[{page_id:'002.jpg', manifest:'/work/manifest.json', mapping:[{}], required_count:1, review:[]}]}};
+            return {data:{pages:[{page_id:'002.jpg', manifest:'/work/manifest.json', mapping:[{}], required_count:1, review:[],source_jpeg:native}]}};
         case 'translation_report':
             return {summary:{ok:2,look:0,fix:0}};
         default:throw new Error(op);
@@ -109,6 +119,9 @@ function reset() {
     indexed = [];
     elapsed = 0;
     hasRun = true;
+    native = false;
+    opened = [];
+    aheadPlan = null;
     logs = {[pending]:JSON.stringify({run_id:run.id, pages:[exported], translation_failures:[]})};
 }
 reset();
@@ -158,6 +171,15 @@ assert.strictEqual(attempts.filter(op=>op==='translation_visual_ocr_batch').leng
 assert.strictEqual(readCheckpoint().timings.pages['002.jpg'].visual_ocr, 2);
 assert.strictEqual(readCheckpoint().timings.pages['003.jpg'].visual_ocr, 4);
 assert.deepStrictEqual(readCheckpoint().pages.map(page=>page.page), ['001.jpg','002.jpg']);
+
+reset();
+native = true;
+for(const sourcePage of sources)sourcePage.fsName='/input/'+sourcePage.name;
+ctx.runVolume({...cfg,ordered:true,indices:[1],scanIndices:[1],streamLimit:2,nextScanIndices:[2]});
+assert.deepStrictEqual(opened,['002.jpg'],'the only Photoshop open for a JPEG is the export');
+assert(!attempts.includes('translation_auto_ocr_page'));
+assert(attempts.includes('translation_verify_jpeg'));
+assert.deepStrictEqual(Array.from(aheadPlan.pages,page=>page.page_id),['003.jpg']);
 
 const buildSource = source.slice(source.indexOf('        function build('),source.indexOf('        // Shared volume pipeline'));
 vm.runInContext(buildSource,ctx);
