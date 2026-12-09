@@ -1,0 +1,158 @@
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+const source = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
+const sources = [{name:'001.jpg'}, {name:'002.jpg'}, {name:'003.jpg'}];
+const run = {id:'run_test', streaming:true, profile_revision:'r', blocked_ids:[], groups:[
+    {id:'first_group', status:'completed', targets:[], results:[],
+        attempts:[{at:'earlier', status:'completed', draft_seconds:2, review_seconds:3}]},
+    {id:'next_group', status:'completed', targets:[], results:[],
+        attempts:[{at:'prior', status:'failed', draft_seconds:4},
+            {at:'latest', status:'completed', draft_seconds:5, review_seconds:6}]}
+]};
+const exported = {page:'001.jpg', status:'draft', mapped:1, required:1, files:{pdf:'/out/001.pdf'}};
+const pending = '/out/draft_run_test.json';
+const scanPending = '/out/draft_scan_pending.json';
+let logs, attempts, payment, elapsed, indexed, hasRun;
+function File(path) {
+    this.fsName = path;
+    this.parent = {fsName:'/work'};
+    this.exists = true;
+    this.length = 1024;
+}
+function Clock() { this.getTime = () => elapsed; }
+const ctx = {
+    Date:Clock, File, MJSON:JSON, root:{fsName:'/repo'}, outputFolder:{fsName:'/out'}, activeWorkerScope:null,
+    volumeProgress:'', lang:{selection:{text:'jpn'}}, savePsd:{value:false}, savePdf:{value:true},
+    cancelled:false, SaveOptions:{DONOTSAVECHANGES:0}, PurgeTarget:{ALLCACHES:0}, $:{gc(){}},
+    app:{
+        documents:[],
+        open(sourcePage) {
+            elapsed += 200;
+            return {name:sourcePage.name, close(){}, width:{as:()=>100}, height:{as:()=>100}};
+        },
+        purge(){}
+    },
+    MTA:{
+        volumeSourceFiles:()=>sources,
+        read:file=>logs[file.fsName] || '{}',
+        mkdir:path=>({fsName:path, remove(){}}),
+        snapshot:()=>({fsName:'/work/snapshot.png', remove(){}}),
+        unique:()=> 'temporary',
+        writeCheckpoint:(file, body)=>{ logs[file.fsName] = body; },
+        validOutput:()=>true, validateManifest(){}
+    },
+    latestDraftLog:(_, project, runId)=> {
+        const file = runId ? pending : scanPending;
+        return logs[file] ? new File(file) : null;
+    },
+    magiOrder:{value:false}, koharuOrder:{value:false},
+    tick:()=>true,
+    detect(){
+        elapsed += 800;
+        return {manifestPath:'/work/manifest.json'};
+    },
+    rpc(request){
+        const op = request.operation;
+        attempts.push(op);
+        switch(op) {
+        case 'translation_load':
+            return {profiles:[{revision:'r'}], runs:hasRun ? [run] : [], pages:indexed};
+        case 'translation_profile':
+            break;
+        case 'translation_index':
+            indexed.push({page_id:request.page_id, ordinal:request.ordinal, manifest:request.manifest, segments:[]});
+            break;
+        case 'translation_verify_page':
+            break;
+        case 'translation_auto_ocr_page':
+            elapsed += 2000;
+            break;
+        case 'translation_visual_ocr_page':
+            elapsed += 3000;
+            if(payment === op)throw new Error('API HTTP 402\nLog: mock');
+            return {data:{done:true}};
+        case 'translation_autopilot':
+            hasRun = true;
+            return {run_id:run.id, done:true, parked:[]};
+        case 'translation_auto_shorten':
+            return {shortened:[], done:payment !== op, timings:{'002.jpg':4},
+                abort_reason:payment === op ? 'API HTTP 402' : undefined};
+        case 'translation_draft_mapping':
+            return {data:{pages:[{page_id:'002.jpg', manifest:'/work/manifest.json', mapping:[{}], required_count:1, review:[]}]}};
+        case 'translation_report':
+            return {summary:{ok:2,look:0,fix:0}};
+        default:throw new Error(op);
+        }
+    },
+    build(state){
+        state.timings.clean = 5;
+        state.timings.photoshop_typeset_save = 6;
+        state.cleanResult = {};
+        state.savedFiles = {pdf:'/out/002.pdf'};
+    }
+};
+vm.createContext(ctx);
+vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),
+    source.indexOf('        // ---------- Rà soát nhanh')), ctx);
+const cfg = {project:'/out/project.json', profile:{vision_mode:'page'}, engine:{id:'art_draft'},
+    output:{fsName:'/out'}, folder:{fsName:'/input'}, resumeSavedProfile:true, batchSize:2,
+    maxBatches:1, note(){}, openFinalReport:false};
+function readCheckpoint(){ return JSON.parse(logs[pending]); }
+function reset() {
+    attempts = [];
+    indexed = [];
+    elapsed = 0;
+    hasRun = true;
+    logs = {[pending]:JSON.stringify({run_id:run.id, pages:[exported], translation_failures:[]})};
+}
+reset();
+payment = 'translation_visual_ocr_page';
+assert.throws(()=>ctx.runStreamingVolume(cfg), /API HTTP 402.*[\s\S]*số dư/);
+assert.strictEqual(attempts.filter(op=>op===payment).length, 1);
+assert(!attempts.includes('translation_autopilot'));
+assert.deepStrictEqual(readCheckpoint().pages, [exported]);
+assert.deepStrictEqual(readCheckpoint().timings.pages['002.jpg'], {scan:1,baberu:2,visual_ocr:3});
+assert.deepStrictEqual(readCheckpoint().timings.groups.next_group, [
+    {at:'prior',status:'failed',draft:4}, {at:'latest',status:'completed',draft:5,review:6}
+]);
+
+payment = 'translation_auto_shorten';
+attempts = [];
+assert.throws(()=>ctx.runStreamingVolume(cfg), /API HTTP 402/);
+assert(!attempts.includes('translation_draft_mapping'));
+assert.strictEqual(readCheckpoint().timings.pages['002.jpg'].shorten, 4);
+assert.deepStrictEqual(readCheckpoint().pages, [exported]);
+
+payment = null;
+const result = ctx.runStreamingVolume(cfg);
+assert.strictEqual(result.nextStart, 2);
+const saved = readCheckpoint();
+assert.deepStrictEqual(saved.pages[0], exported);
+assert.strictEqual(saved.pages[1].files.pdf, '/out/002.pdf');
+assert.deepStrictEqual(saved.timings.pages['002.jpg'],
+    {scan:1.4,baberu:6,visual_ocr:9,shorten:8,clean:5,photoshop_typeset_save:6});
+assert.deepStrictEqual(saved.translation_failures, []);
+
+reset();
+hasRun = false;
+payment = 'translation_visual_ocr_page';
+assert.throws(()=>ctx.runStreamingVolume({...cfg,startIndex:1,batchSize:1}), /API HTTP 402/);
+const beforeFirstRun = JSON.parse(logs[scanPending]);
+assert.strictEqual(beforeFirstRun.run_id, null);
+assert.deepStrictEqual(beforeFirstRun.timings.pages['002.jpg'], {scan:1,baberu:2,visual_ocr:3});
+payment = null;
+ctx.runStreamingVolume({...cfg,startIndex:1,batchSize:1});
+assert.strictEqual(readCheckpoint().timings.pages['002.jpg'].visual_ocr, 6);
+
+const buildSource = source.slice(source.indexOf('        function build('),source.indexOf('        // Shared volume pipeline'));
+vm.runInContext(buildSource,ctx);
+ctx.MTA.unmappedTranslations=()=>[];
+ctx.options=()=>({});
+ctx.prepareClean=()=>{ elapsed += 7000; return {}; };
+ctx.app.activeDocument=null;
+const timedState={timings:{}, mapping:[], doc:{name:'002.jpg', duplicate(){ elapsed+=9000; throw new Error('mock Photoshop failure'); }}};
+assert.throws(()=>ctx.build(timedState,false,true,false), /mock Photoshop failure/);
+assert.deepStrictEqual(timedState.timings,{clean:7,photoshop_typeset_save:9});
+console.log('Volume timing, 402 checkpoint and resume PASS');

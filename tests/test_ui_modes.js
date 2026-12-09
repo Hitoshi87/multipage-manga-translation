@@ -227,14 +227,13 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
       }};
     vm.createContext(volumeCtx);
     useVolumeSources(volumeCtx);
-    vm.runInContext(source.slice(source.indexOf('        function runVolume('),source.indexOf('        // Bounded, chronological batches')),volumeCtx);
+    vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),source.indexOf('        // Bounded, chronological batches')),volumeCtx);
     const result=volumeCtx.runVolume({folder:{getFiles:()=>files},project:'/out/project.json',profile:{},output:{fsName:'/out'},note(){},streamLimit:2,openReport:false});
     assert.deepStrictEqual(Array.from(result.log,x=>x.status),['failed','draft'],'scan failure does not prevent another page from exporting');
     assert.match(result.log[0].error,/Không đọc được trang/);
     assert.strictEqual(written['/out/draft_run1.json'].pages.length,2,'failure and exported page are checkpointed');
     assert.strictEqual(volumeCtx.activeWorkerScope,null,'worker scope is restored after the run');
     pages=[{page_id:'2.png',ordinal:2,manifest:'/tmp/old.json',segments:[{id:'s',source_status:'unreviewed'}]}];calls.length=0;
-    vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),source.indexOf('        function runVolume(')),volumeCtx);
     volumeCtx.runVolume({folder:{getFiles:()=>files},project:'/out/project.json',profile:{},output:{fsName:'/out'},note(){},streamLimit:2,openReport:false});
     assert(calls.includes('translation_verify_page')&&calls.includes('translation_index'),'unreferenced old OpenCV scan is refreshed to MAGI');
     pages=[];calls.length=0;failNumeric=true;

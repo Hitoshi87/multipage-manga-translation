@@ -12,6 +12,7 @@ callers such as the Photoshop bridge that wait a limited time per request.
 import time
 
 from . import service
+from .providers import is_payment_required
 
 PERMANENT = ('Chưa có API key', 'API HTTP 4', 'Nguồn đã thay đổi', 'Nguồn hoặc profile', 'Profile đã thay đổi',
              'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn', 'Không tìm thấy')
@@ -22,7 +23,7 @@ SYSTEMIC = ('Chưa có API key', 'API HTTP 401', 'API HTTP 403', 'Đã hủy',
 def classify_error(message):
     """Return 'systemic', 'permanent' or 'transient' for an error message."""
     text = str(message)
-    if any(marker in text for marker in SYSTEMIC):
+    if is_payment_required(text) or any(marker in text for marker in SYSTEMIC):
         return 'systemic'
     if any(marker in text for marker in PERMANENT) and 'API HTTP 429' not in text:
         return 'permanent'

@@ -1,12 +1,17 @@
 """Explicit registry of translation transports; no dynamic code discovery."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 API_DEADLINE_SECONDS = 160  # The Photoshop bridge waits 180 seconds per RPC.
+
+
+def is_payment_required(error):
+    return bool(re.search(r'\bAPI HTTP 402\b', str(error)))
 
 
 class ProviderResponseError(ValueError):

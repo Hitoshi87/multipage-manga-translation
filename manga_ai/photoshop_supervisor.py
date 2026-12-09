@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .io import read_json, write_json
 from .hardware import default_volume_batch_size, total_physical_memory_bytes
+from .translation.providers import is_payment_required
 
 try:
     import fcntl
@@ -225,7 +226,7 @@ def notify_user(state):
         'cancelled': 'Tác vụ đã dừng tại checkpoint.',
         'failed': 'Tác vụ đã dừng vì lỗi. Xem supervisor_status.json để tiếp tục.',
         'waiting_memory': 'Máy đang thiếu bộ nhớ; tác vụ chờ tại checkpoint.',
-        'waiting_auth': 'API từ chối xác thực. Cập nhật API key hoặc quyền truy cập để tiếp tục.',
+        'waiting_auth': 'API đang chờ xử lý. Xem supervisor_status.json để tiếp tục.',
     }
     if sys.platform != 'darwin' or state not in messages:
         return
@@ -253,12 +254,13 @@ def credential_version(key_env):
 
 
 def wait_for_auth_repair(job, directory, state, status_path, before, *, sleep=time.sleep,
-                         now=time.monotonic, timeout=12*60*60):
+                         now=time.monotonic, timeout=12*60*60, payment_required=False):
     """Wait for changed key metadata or an explicit retry, without API polling."""
     key_env = job.get('profile', {}).get('key_env', 'MANGA_TRANSLATION_API_KEY')
     cancel, retry = directory/'cancel', directory/'resume'
-    state.update(state='waiting_auth', credential_source=before[0],
-                 message='API từ chối xác thực. Cập nhật key/quyền hoặc mở Tiep_tuc.command; Dung.command để dừng.')
+    message = ('API HTTP 402. Kiểm tra thanh toán hoặc số dư, rồi mở Tiep_tuc.command để tiếp tục.'
+               if payment_required else 'API từ chối xác thực. Cập nhật key/quyền hoặc mở Tiep_tuc.command.')
+    state.update(state='waiting_auth', credential_source=before[0], message=message+' Dung.command để dừng.')
     write_json(status_path, state)
     if job.get('progress'):
         # Replace the last page message so a paused API request does not look
@@ -276,7 +278,7 @@ def wait_for_auth_repair(job, directory, state, status_path, before, *, sleep=ti
         if credential_version(key_env) != before:
             return True
         sleep(5)
-    raise RuntimeError('Chờ sửa xác thực API quá 12 giờ; checkpoint vẫn được giữ.')
+    raise RuntimeError('Chờ xử lý lỗi API quá 12 giờ; checkpoint vẫn được giữ.')
 
 
 def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
@@ -379,8 +381,12 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                 response = read_json(attempt_path)
             except (OSError, ValueError):
                 pass
-        if response and response.get('state') == 'failed' and re.search(r'API HTTP (401|403)|Chưa có API key', str(response.get('message', ''))):
-            if not wait_for_auth_repair(job, directory, state, status_path, credential_before, sleep=sleep):
+        message = response.get('message', '') if response else ''
+        payment_required = is_payment_required(message)
+        if response and response.get('state') == 'failed' and (
+                payment_required or re.search(r'API HTTP (401|403)|Chưa có API key', str(message))):
+            if not wait_for_auth_repair(job, directory, state, status_path, credential_before,
+                                        sleep=sleep, payment_required=payment_required):
                 state.update(state='cancelled')
                 break
             continue
@@ -426,6 +432,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                 low_memory_batches = 0
             state.update(state='restarting')
             write_json(status_path, state)
+            recycle_started = time.monotonic()
+            recycle = {'cursor': next_cursor, 'seconds': 0}
+            state.setdefault('timings', {}).setdefault('ps_recycle', []).append(recycle)
             if process_alive(pid, app_path):
                 quit_empty(app_path)
                 deadline = time.monotonic() + 25
@@ -442,15 +451,22 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                         alive = process_alive(pid, app_path)
                 if alive:
                     if peak < state['memory_limit_kib'] and (min_free is None or min_free >= 25) and javascript_barrier(app_path):
+                        recycle['seconds'] = round(time.monotonic()-recycle_started, 3)
                         continue
                     raise RuntimeError('Photoshop chưa thoát; không khởi chạy bản thứ hai.')
+            recycle['seconds'] = time.monotonic()-recycle_started
             if cancel_path.exists():
                 state.update(state='cancelled')
                 break
             if not wait_for_memory():
                 state.update(state='cancelled')
                 break
-            pid = start_photoshop(app_path)
+            restart_started = time.monotonic()
+            try:
+                pid = start_photoshop(app_path)
+            finally:
+                recycle['seconds'] = round(recycle['seconds'] + time.monotonic()-restart_started, 3)
+                write_json(status_path, state)
             continue
         if cancel_path.exists():
             state.update(state='cancelled')

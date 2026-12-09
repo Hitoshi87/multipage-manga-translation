@@ -803,30 +803,32 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         save(path, state)
     meta = None
     raw = None
+    stage_seconds = {}
     try:
         started_draft=time.monotonic()
         cached=None
-        if run.get('translation_quality_version',0)>=4:
-            from .bilingual import cached_draft,save_draft
-            draft_signature=digest({'profile':profile,'system':run['compiled_system'],'payload':payload})
-            cached=cached_draft(path,run,group,draft_signature)
-        if cached:
-            raw,meta=cached['raw_response'],cached['metadata']
-        elif rereview_only:
-            raise ValueError('Không có bản nháp đã lưu khớp chữ ký payload')
-        else:
-            raw, meta = call_provider(call_profile, run['compiled_system'], payload)
-        draft_seconds=time.monotonic()-started_draft
+        try:
+            if run.get('translation_quality_version',0)>=4:
+                from .bilingual import cached_draft,save_draft
+                draft_signature=digest({'profile':profile,'system':run['compiled_system'],'payload':payload})
+                cached=cached_draft(path,run,group,draft_signature)
+            if cached:
+                raw,meta=cached['raw_response'],cached['metadata']
+            elif rereview_only:
+                raise ValueError('Không có bản nháp đã lưu khớp chữ ký payload')
+            else:
+                raw, meta = call_provider(call_profile, run['compiled_system'], payload)
+        finally:
+            stage_seconds['draft_seconds'] = 0 if rereview_only else time.monotonic()-started_draft
         notes = []
         rows = validate_response(raw,group['targets'],notes=notes)
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
-        meta['draft_seconds']=draft_seconds
+        meta.update(stage_seconds)
         if rereview_only:
             # Retain the first draft's cost in the original attempt.
             meta.pop('usage', None)
             meta.pop('latency_ms', None)
-            meta['draft_seconds'] = 0
             meta['rereview_only'] = True
         if cached:meta['draft_reused']=True
         elif run.get('translation_quality_version',0)>=4:
@@ -835,9 +837,12 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         if run.get('translation_quality_version',0)>=3 and profile.get('dialogue_review',False):
             from .continuity import review,combined_usage
             started_review=time.monotonic()
-            rows,review_meta=review(call_profile,run['compiled_system'],payload,rows,group['targets'],call_provider,cancel,
-                                   integrated=run.get('translation_quality_version',0)>=4,positions=positions)
-            meta['review_seconds']=time.monotonic()-started_review
+            try:
+                rows,review_meta=review(call_profile,run['compiled_system'],payload,rows,group['targets'],call_provider,cancel,
+                                       integrated=run.get('translation_quality_version',0)>=4,positions=positions)
+            finally:
+                stage_seconds['review_seconds'] = time.monotonic()-started_review
+            meta.update(stage_seconds)
             meta['review_scope']='meaning_naturalness_address' if run.get('translation_quality_version',0)>=4 else 'address'
             meta['dialogue_review']=review_meta
             required_usage=[] if rereview_only else [meta.get('usage') or {}]
@@ -969,7 +974,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         current_run = next(r for r in latest['runs'] if r['id'] == run_id)
         target = next(g for g in current_run['groups'] if g['id'] == group_id)
         if target['status']!='completed':
-            failure_meta = getattr(exc, 'metadata', None) or meta or {}
+            failure_meta = {**(getattr(exc, 'metadata', None) or meta or {}), **stage_seconds}
             if str(exc) == 'Invalid translation JSON' and isinstance(raw, str):
                 # Keep bounded evidence of a malformed provider response so a
                 # resumed run can be diagnosed without repeating paid requests.

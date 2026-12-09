@@ -16,6 +16,7 @@ from pathlib import Path
 from ..io import read_json
 from ..layout_plan import FontMeasure, page_size_cap, plan_layout, rect_shape
 from . import service
+from .providers import is_payment_required
 from .qa import PLACEHOLDER, qa_warnings
 from .textnorm import normalize_page
 
@@ -62,7 +63,7 @@ def _shape(region, gray):
     return shape or rect_shape(region['safe'])
 
 
-def assess(path, run_id=None, font_path=None, page_ids=None):
+def assess(path, run_id=None, font_path=None, page_ids=None, *, timings=None):
     """Estimate lettering size for every translated segment of the run.
 
     Returns {'items': [...], 'candidates': [...]}; each candidate has a character budget.
@@ -77,9 +78,14 @@ def assess(path, run_id=None, font_path=None, page_ids=None):
     for page in state['pages']:
         if page_ids is not None and page['page_id'] not in page_ids:
             continue
+        page_id = page['page_id']
+        started = time.monotonic()
+        # Include image loading even when a page has no shortening candidates.
         try:
             manifest, regions, gray = _regions_and_gray(page)
         except (OSError, ValueError):
+            if timings is not None:
+                timings[page_id] = timings.get(page_id, 0) + time.monotonic() - started
             continue
         scale = max(1, min(manifest.get('width', 1008) / 1008, manifest.get('height', 1440) / 1440))
         lo, hi = MIN_SIZE * scale, MAX_SIZE * scale
@@ -114,6 +120,8 @@ def assess(path, run_id=None, font_path=None, page_ids=None):
             ratio = .65 if size is None else min(.9, max(.55, (size / target) ** 2))
             budget = max(SHORT_TEXT, int(len(row['semantic_translation']) * ratio))
             candidates.append(dict(item, jp=segment.get('jp') or '', vi=row['semantic_translation'], budget=budget))
+        if timings is not None:
+            timings[page_id] = timings.get(page_id, 0) + time.monotonic() - started
     return {'items': items, 'candidates': candidates}
 
 
@@ -144,13 +152,14 @@ def acceptable(old, new, source, budget):
 
 def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, budget_seconds=None, now=time.monotonic, page_ids=None, max_pages_per_call=None):
     """Shorten cramped lines; returns a report. Safe to call again (idempotent)."""
-    report = {'rounds': 0, 'candidates': 0, 'shortened': [], 'rejected': [], 'errors': [], 'done': True}
+    report = {'rounds': 0, 'candidates': 0, 'shortened': [], 'rejected': [], 'errors': [], 'done': True,
+              'timings': {}}
     if max_pages_per_call is not None and (type(max_pages_per_call) is not int or max_pages_per_call<1):
         raise ValueError('Giới hạn trang rút gọn không hợp lệ')
     processed_pages=0
     deadline = now() + budget_seconds if budget_seconds else None
     for _ in range(rounds):
-        info = assess(path, run_id, font_path, page_ids)
+        info = assess(path, run_id, font_path, page_ids, timings=report['timings'])
         todo = info['candidates']
         if not todo:
             break
@@ -172,14 +181,23 @@ def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, bu
             if max_pages_per_call is not None and processed_pages>=max_pages_per_call:
                 report['done'] = False
                 break
-            processed_pages+=1;attempted.update(c['segment_id'] for c in group)
+            processed_pages += 1
             payload = {'items': [{'id': c['segment_id'], 'jp': c['jp'], 'vi': c['vi'], 'max_chars': c['budget']} for c in group]}
+            started = time.monotonic()
             try:
                 raw, _meta = service.call_provider(profile, SYSTEM, payload)
                 answers = _parse(raw)
             except Exception as exc:
                 report['errors'].append({'page_id': page_id, 'error': str(exc)[:160]})
+                if is_payment_required(exc):
+                    report.update(done=False, abort_reason=str(exc))
+                    break
+                attempted.update(c['segment_id'] for c in group)
                 continue
+            finally:
+                timings = report['timings']
+                timings[page_id] = timings.get(page_id, 0) + time.monotonic() - started
+            attempted.update(c['segment_id'] for c in group)
             for c in group:
                 new = answers.get(c['segment_id'])
                 if new and acceptable(c['vi'], new, c['jp'], c['budget']):
@@ -208,6 +226,6 @@ def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, bu
                     row['auto_shortened'] = {'from': len(old), 'to': len(accepted[row['id']]), 'at': service.now()}
                     report['shortened'].append({'segment_id': row['id'], 'from': len(old), 'to': len(accepted[row['id']])})
         service.save(path, state)
-        if not accepted:
+        if report.get('abort_reason') or not accepted:
             break
     return report

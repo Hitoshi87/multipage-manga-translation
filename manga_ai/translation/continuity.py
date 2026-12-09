@@ -5,7 +5,7 @@ import time
 
 from .dialogue import ADDRESS
 from .grouping import completed_before, reading_order
-from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError
+from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError, is_payment_required
 from .qa import validate_response
 
 REVIEW_INSTRUCTION = '''DIALOGUE CONSISTENCY REVIEW:
@@ -171,6 +171,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
             attempt_deadline = deadline - 20 if attempt == 0 else deadline
             raw, meta = call({**review_profile, '_review_deadline': attempt_deadline}, review_system, review_payload)
         except Exception as exc:
+            if is_payment_required(exc):
+                raise
             meta = getattr(exc, 'metadata', None) or {}
             error = exc
             retryable = isinstance(exc, (TimeoutError, ProviderTimeoutError, ProviderJSONError)) or (
