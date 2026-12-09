@@ -629,15 +629,20 @@ def _apply_no_dialogue(row, segment, has_images):
         if model_excluded(segment):
             _set_source_exclusion(segment, False, human_override=False)
         return
-    visual_text = (segment.get('visual_ocr') or {}).get('main_text') or ''
-    has_ocr_text = any(char.isalnum() for char in (segment.get('jp') or ''))
+    ocr_sources = (segment.get('jp'), segment.get('raw_ocr'),
+                   (segment.get('visual_ocr') or {}).get('main_text'))
+    has_ocr_text = any(text and text.strip() not in SENTINELS and any(char.isalnum() for char in text)
+                       for text in ocr_sources)
     if (has_images and not row.get('_no_dialogue_without_image')
-            and (not has_ocr_text or not visual_text.strip())
+            and not has_ocr_text
             and segment.get('source_status') not in ('verified', 'user_corrected')
             and not segment.get('auto_exclude_overridden')):
         _set_source_exclusion(segment, True, automatic_reason='no_dialogue_model')
-    elif 'needs_review' not in row['flags']:
-        row['flags'].append('needs_review')
+    else:
+        if model_excluded(segment):
+            _set_source_exclusion(segment, False, human_override=False)
+        if 'needs_review' not in row['flags']:
+            row['flags'].append('needs_review')
 
 
 def _confirmed_speaker(segment):
@@ -830,7 +835,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         if run.get('translation_quality_version',0)>=3 and profile.get('dialogue_review',False):
             from .continuity import review,combined_usage
             started_review=time.monotonic()
-            rows,review_meta=review(call_profile,run['compiled_system'],payload,rows,group['targets'],call_provider,cancel,integrated=run.get('translation_quality_version',0)>=4)
+            rows,review_meta=review(call_profile,run['compiled_system'],payload,rows,group['targets'],call_provider,cancel,
+                                   integrated=run.get('translation_quality_version',0)>=4,positions=positions)
             meta['review_seconds']=time.monotonic()-started_review
             meta['review_scope']='meaning_naturalness_address' if run.get('translation_quality_version',0)>=4 else 'address'
             meta['dialogue_review']=review_meta

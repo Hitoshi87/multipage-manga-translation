@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from manga_ai.io import write_json
+from manga_ai.io import read_json, write_json
 from manga_ai.translation import service
 
 
@@ -16,7 +16,7 @@ class NoDialogueWorkflowTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.project = self.root / 'project.json'
-        for ordinal, source in enumerate(('ン', '……'), 1):
+        for ordinal, source in enumerate(('チワッ', '……'), 1):
             page = self.root / str(ordinal)
             page.mkdir()
             Image.new('RGB', (100, 100), 'white').save(page / 'original.png')
@@ -38,6 +38,11 @@ class NoDialogueWorkflowTests(unittest.TestCase):
         ]}), {}
 
     def test_excludes_blank_and_streams_next_group_without_stale_context(self):
+        path = self.root / '1/manifest.json'
+        manifest = read_json(path)
+        manifest['regions'][0]['source'] = '。'
+        write_json(path, manifest)
+        service.index_page(self.project, path, '1.jpg', 1)
         run = self.prepare(streaming=True)
         first, second = run['groups']
 
@@ -78,7 +83,7 @@ class NoDialogueWorkflowTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 state = service.load(self.project)
                 source = state['pages'][0]['segments'][0]
-                source['visual_ocr'] = {'main_text': 'ン', 'furigana': []}
+                source['visual_ocr'] = {'main_text': 'チワッ', 'furigana': []}
                 service.save(self.project, state)
                 run = self.prepare(mode)
                 group = run['groups'][0]
@@ -92,6 +97,30 @@ class NoDialogueWorkflowTests(unittest.TestCase):
                 self.assertEqual(page['required_count'], 1)
                 self.assertEqual(page['review'][0]['priority'], 'high')
                 self.assertIn('no_dialogue', page['review'][0]['flags'])
+
+    def test_kana_without_visual_ocr_is_kept_for_human_review(self):
+        run = self.prepare()
+        with patch.object(service, 'call_provider', side_effect=lambda p, s, b: self.answer(b)):
+            result = service.run_group(self.project, run['id'], run['groups'][0]['id'])['data']['results'][0]
+        segment = service.load(self.project)['pages'][0]['segments'][0]
+        self.assertEqual(segment['jp'], 'チワッ')
+        self.assertNotIn('visual_ocr', segment)
+        self.assertNotIn('exclusion', segment)
+        self.assertEqual(segment['source_status'], 'unreviewed')
+        self.assertIn('needs_review', result['flags'])
+        page = service.export_mapping(self.project, run['id'], draft=True)['data']['pages'][0]
+        self.assertEqual(page['excluded_regions'], [])
+        self.assertEqual(page['mapping'], [])
+        self.assertEqual(page['required_count'], 1)
+
+    def test_unreadable_ocr_marker_allows_exclusion_but_raw_kana_blocks_it(self):
+        for raw, excluded in [('[OCR chưa đọc được]', True), ('チワ ッ', False)]:
+            with self.subTest(raw=raw):
+                segment = {'jp': '。', 'raw_ocr': raw, 'source_status': 'unreviewed'}
+                row = {'flags': ['no_dialogue']}
+                service._apply_no_dialogue(row, segment, has_images=True)
+                self.assertEqual(service.model_excluded(segment), excluded)
+                self.assertEqual('needs_review' in row['flags'], not excluded)
 
     def test_text_only_retry_cannot_auto_exclude_a_new_no_dialogue_proposal(self):
         run = self.prepare(dialogue_review=True)

@@ -4,6 +4,7 @@ The default reads saved project results. Use --live on each pipeline version for
 a controlled rerun of the same sample with the normal translation service.
 Compare live reports with matching sample source digests and models. Archived
 timings and token counts include whole groups that may span unsampled pages.
+Build tools/out/style_bank.json with tools/build_style_bank.py before --live.
 """
 
 import argparse
@@ -21,11 +22,22 @@ if __package__ in (None, ""):
 from manga_ai.io import read_json, write_json
 from manga_ai.runtime.resources import sha256_file
 from manga_ai.translation import service
+from manga_ai.translation.dialogue import strip_honorifics
+from manga_ai.translation.prompts import STYLE_EXAMPLES_LIMIT
+from manga_ai.translation.qa import qa_warnings
+from tools.build_style_bank import glossary_name_lines
 
 PROJECT_FILES = {
     31: "project_f0ff74fc1153db8a.json",
     32: "project_505f1c4cc14f311e.json",
     33: "project_ae7096fd75be6aaf.json",
+}
+CHEF_FORBIDDEN_TERMS = ("Ajisawa", "Ajizawa")
+QA_METRICS = {
+    "forbidden_terms": "glossary_leftover",
+    "honorific_left": "honorific_left",
+    "ai_appositive": "ai_appositive",
+    "choppy_commas": "choppy_commas",
 }
 
 
@@ -47,17 +59,41 @@ def load_gold(repo):
     return gold, manifests
 
 
-def translate_sample(state, pages):
+def live_profile(profile, names, style_bank):
+    aliases = f"{' / '.join(CHEF_FORBIDDEN_TERMS)} → Shinjuku"
+    glossary = profile["glossary"]
+    existing = set(glossary.splitlines())
+    names_to_add = [line for line in glossary_name_lines(names) if line not in existing]
+    glossary = "\n\n".join(filter(None, (
+        glossary, aliases if aliases not in existing else "", "\n".join(names_to_add),
+    )))
+    examples = profile.get("style_examples", "").strip()
+    for index in range(max(map(len, style_bank.values()), default=0)):
+        for pairs in style_bank.values():
+            if index < len(pairs):
+                pair = pairs[index]
+                line = f"{pair['old']} → {pair['new']}"
+                combined = "\n".join(filter(None, (examples, line)))
+                if line not in examples.splitlines() and len(combined) <= STYLE_EXAMPLES_LIMIT:
+                    examples = combined
+    return {
+        **profile, "glossary": glossary, "style_examples": examples,
+        "forbidden_terms": list(dict.fromkeys([*profile.get("forbidden_terms", []), *CHEF_FORBIDDEN_TERMS])),
+    }
+
+
+def translate_sample(state, pages, profile):
     with TemporaryDirectory(prefix="mmt-eval-") as directory:
         copy_path = Path(directory) / "project.json"
         service.save(copy_path, {**state, "pages": pages, "runs": []})
+        service.save_profile(copy_path, profile)
         run = service.prepare(copy_path)["data"]
         for group in run["groups"]:
             service.run_group(copy_path, run["id"], group["id"])
         return service.load(copy_path)
 
 
-def sampled_output(state, pages, vol):
+def sampled_output(state, pages, vol, forbidden_terms=()):
     run = state["runs"][-1]
     sampled = {
         segment["id"]: (page, segment)
@@ -89,16 +125,22 @@ def sampled_output(state, pages, vol):
     for segment_id, (page, segment) in sampled.items():
         key = (vol, Path(page["page_id"]).stem, segment["region_id"])
         row = results.get(segment_id)
-        valid = row is not None and service.same_source(row, segment)
+        excluded = service.model_excluded(segment)
+        valid = row is not None and service.same_source(row, segment, allow_model_exclusion=excluded)
         text = None
-        if segment.get("exclusion", {}).get("reason") == "no_dialogue_model":
+        if excluded:
             text = ""
         elif valid:
             text = row["semantic_translation"]
+        warnings = qa_warnings(segment.get("jp") or "", text, forbidden_terms=forbidden_terms) if text else []
+        if text and strip_honorifics(text)[1]:
+            warnings.append("honorific_left")
         rows[key] = {
             "vol": key[0], "page": key[1], "id": key[2],
             "vi": text, "flags": row.get("flags", []) if valid else [],
             "qa_warnings": row.get("qa_warnings", []) if valid else [],
+            "output_qa_warnings": sorted(set(warnings) & set(QA_METRICS.values())),
+            "auto_excluded": excluded,
         }
     return rows, groups
 
@@ -152,6 +194,9 @@ def score(gold, rows, groups):
         "dialogue_review_failed_bubbles": sum("dialogue_review_failed" in row["qa_warnings"] for row in rows.values()),
         "dialogue_review_failed_groups": sum(group["review_status"] == "failed" for group in groups),
         "dialogue_review_skipped_groups": sum(group["review_status"] == "skipped_input_limit" for group in groups),
+        "no_dialogue_auto_excluded": sum(row.get("auto_excluded", False) for row in rows.values()),
+        **{metric: sum(code in row.get("output_qa_warnings", []) for row in rows.values())
+           for metric, code in QA_METRICS.items()},
         "groups_with_sampled_targets": len(groups),
         "groups_also_covering_other_pages": sum(g["sampled_targets"] < g["total_targets"] for g in groups),
         "api_tokens_recorded": sum(value for value in tokens if value is not None) if any(value is not None for value in tokens) else None,
@@ -167,6 +212,9 @@ def score(gold, rows, groups):
 def evaluate(variant, chef_root, repo=ROOT, live=False):
     selection = {int(vol): pages for vol, pages in read_json(repo / "tools/eval_pages.json").items()}
     gold, manifests = load_gold(repo)
+    if live:
+        verified_names = read_json(repo / "tools/verified_names.json")["verified_names"]
+        style_bank = read_json(repo / "tools/out/style_bank.json")
     datasets = []
     for vol, names in selection.items():
         filename = PROJECT_FILES[vol]
@@ -189,15 +237,21 @@ def evaluate(variant, chef_root, repo=ROOT, live=False):
     picked_gold = {key: edit for key, edit in gold.items() if key[1] in selection.get(key[0], ())}
     all_rows, all_groups, projects = {}, [], []
     for vol, state, pages, filename in datasets:
-        output = translate_sample(state, pages) if live else state
+        output = state
+        if live:
+            configured = live_profile(state["profiles"][-1]["values"], verified_names, style_bank)
+            output = translate_sample(state, pages, configured)
         run = output["runs"][-1]
-        profile = next(record for record in state["profiles"] if record["revision"] == run["profile_revision"])
-        rows, groups = sampled_output(output, output["pages"] if live else pages, vol)
+        profile = next(record for record in output["profiles"] if record["revision"] == run["profile_revision"])
+        terms = dict.fromkeys([*CHEF_FORBIDDEN_TERMS, *profile["values"].get("forbidden_terms", [])])
+        rows, groups = sampled_output(output, output["pages"] if live else pages, vol, terms)
         all_rows.update(rows)
         all_groups.extend(groups)
         projects.append({
             "vol": vol, "project": filename, "run_id": run["id"], "model": profile["values"]["model"],
             "profile_revision": profile["revision"], "prompt_revision": run.get("compiled_system_revision"),
+            "forbidden_terms": list(terms),
+            "style_examples_chars": len(profile["values"].get("style_examples", "")),
             "sample_source_digest": service.digest([
                 {"page_id": page["page_id"], "image_digest": page["image_digest"],
                  "ordinal": page["ordinal"], "segments": page["segments"]} for page in pages
@@ -210,6 +264,30 @@ def evaluate(variant, chef_root, repo=ROOT, live=False):
         "summary": summary, "comparisons": comparisons, "groups": all_groups,
         "translations": list(all_rows.values()),
     }
+
+
+def render_markdown(report):
+    def cell(text):
+        if text is None:
+            return "Chưa có bản dịch"
+        if not text.strip():
+            return "*(trống)*"
+        return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
+
+    lines = [
+        f"# Benchmark {report['variant']} ({report['mode']})",
+        "",
+        "Cảnh báo định lượng đếm theo bóng trong đầu ra cuối. Độ giống văn bản là chỉ số tham khảo.",
+        "",
+        "| Chỉ số | Giá trị |",
+        "| --- | ---: |",
+    ]
+    lines.extend(f"| {key} | {value if value is not None else 'N/A'} |" for key, value in report["summary"].items())
+    lines.extend(["", "| Vol / Trang / ID | OLD | NEW | GOLD |", "| --- | --- | --- | --- |"])
+    for item in report["comparisons"]:
+        lines.append(f"| {item['vol']} / {item['page']} / {item['id']} | "
+                     f"{cell(item['old'])} | {cell(item['vi'])} | {cell(item['good'])} |")
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -228,6 +306,8 @@ def main():
     try:
         report = evaluate(args.variant, args.project_root, live=args.live)
         write_json(path, report)
+        markdown = path.with_suffix(".md")
+        markdown.write_text(render_markdown(report), encoding="utf-8")
     except (OSError, ValueError, KeyError, IndexError, StopIteration) as exc:
         parser.exit(1, f"Không chạy được benchmark: {exc}\n")
     print(f"{args.variant} ({report['mode']}) | {sum(map(len, report['pages'].values()))} trang")
@@ -235,6 +315,7 @@ def main():
     for metric, value in report["summary"].items():
         print(f"{metric:<47} {value if value is not None else 'N/A'}")
     print(path)
+    print(markdown)
 
 
 if __name__ == "__main__":

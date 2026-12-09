@@ -86,6 +86,14 @@ def checked_names(edits, catalog):
     return catalog["verified_names"]
 
 
+def glossary_name_lines(names):
+    for item in names:
+        source = item["jp"]
+        if item.get("furigana"):
+            source += f"（{item['furigana']}）"
+        yield f"{source} → {item['name']}"
+
+
 def append_glossary_names(path, series, names):
     library = read_json(path)
     if library.get("schema") != 1:
@@ -97,11 +105,7 @@ def append_glossary_names(path, series, names):
     previous = profile.get("glossary", "")
     existing = set(previous.splitlines())
     lines = []
-    for item in names:
-        source = item["jp"]
-        if item.get("furigana"):
-            source += f"（{item['furigana']}）"
-        line = f"{source} → {item['name']}"
+    for line in glossary_name_lines(names):
         if line not in existing:
             lines.append(line)
             existing.add(line)
