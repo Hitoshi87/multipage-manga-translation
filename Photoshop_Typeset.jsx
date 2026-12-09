@@ -8,7 +8,7 @@
 #include "scripts/repair.jsxinc"
 #include "scripts/redraw_tools.jsxinc"
 #include "scripts/batch_editor.jsxinc"
-/* Manga Typesetter — UI 1107-ui.6. File > Scripts > Browse. UTF-8. */
+/* Manga Typesetter — UI 1107-ui.7. File > Scripts > Browse. UTF-8. */
 (function () {
     var root = new File($.fileName).parent;
     var supervisedPath=$.global.MTA_SUPERVISED_JOB || null, supervisedResult=$.global.MTA_SUPERVISED_RESULT || null;
@@ -1450,6 +1450,8 @@
             var row3=right.add('group');
             var doneBtn=row3.add('button',undefined,'Đã ổn, mục tiếp theo');
             var skipLook=row3.add('button',undefined,'Bỏ qua các mục "nên xem"');
+            var importFeedbackBtn=row3.add('button',undefined,'Nhập sửa tay…');
+            importFeedbackBtn.helpTip='Đối soát danh sách bản sửa Photoshop / sidecar theo từng bóng, phân tách rõ Ghi nhận, Duyệt nghĩa và Duyệt lettering.';
             var msg=d.add('statictext',undefined,'',{multiline:true});msg.preferredSize=[760,40];
             var bottom=d.add('group');bottom.alignment='right';bottom.add('button',undefined,'Đóng',{name:'ok'});
             var shown=[];
@@ -1498,6 +1500,7 @@
             }
             doneBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var at=null;if(reviewDoc){try{reviewSave(reviewDoc);}catch(_){}}markDone([it]);refill();});};
             skipLook.onClick=function(){guard(function(){var rest=[],i;for(i=0;i<queue.items.length;i++)if(!queue.items[i].done&&queue.items[i].severity!=='fix')rest.push(queue.items[i]);if(!rest.length){msg.text='Không có mục "nên xem" nào.';return;}markDone(rest);refill();});};
+            importFeedbackBtn.onClick=function(){guard(function(){openFeedbackImporter({project:project,sidecarFolder:reviewFolder});});};
             refill();if(current())list.onChange();
             d.show();
             if(reviewDoc){try{reviewSave(reviewDoc);}catch(_){}}
@@ -1555,6 +1558,334 @@
             qa.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];var q=rpc({operation:'translation_review_group',project:targetProject,run_id:run.id,group_id:owners[row.id]}).data;alert('QA chỉ gợi ý, hãy đối chiếu nguồn:\n'+MJSON.stringify(q.issues));}catch(e){alert(e.message);}};
             list.selection=initialIndex;list.onChange();r.show();
             return {action:lastAction,error:lastError,runId:run.id,segmentId:list.selection?rows[list.selection.index].id:null};
+        }
+        function openFeedbackImporter(opts){
+            opts=opts||{};
+            var discovery=null,batchPath=opts.batchPath||null,sidecars=opts.sidecars||null;
+            if(batchPath){
+                discovery=rpc({operation:'feedback_discover',batch_path:batchPath});
+            }else if(sidecars&&sidecars.length){
+                discovery=rpc({operation:'feedback_discover',project:opts.project,sidecars:sidecars,series:opts.series||'',volume:opts.volume||''});
+            }else{
+                var picked=File.openDialog('Chọn tệp danh sách đối soát (.json) — nhấn Cancel để quét sidecar thư mục hiện tại','*.json');
+                if(picked){
+                    batchPath=picked.fsName;
+                    discovery=rpc({operation:'feedback_discover',batch_path:batchPath});
+                }else if(opts.project&&opts.sidecarFolder){
+                    var sf=opts.sidecarFolder instanceof Folder?opts.sidecarFolder:new Folder(opts.sidecarFolder);
+                    var foundSc=sf.exists?sf.getFiles('*.lettering.json'):[],scPaths=[],si;
+                    for(si=0;si<foundSc.length;si++)if(foundSc[si] instanceof File)scPaths.push(foundSc[si].fsName);
+                    if(!scPaths.length)throw Error('Không tìm thấy tệp .lettering.json nào để đối soát.');
+                    discovery=rpc({operation:'feedback_discover',project:opts.project,sidecars:scPaths,series:opts.series||'',volume:opts.volume||''});
+                }else return null;
+            }
+            var allItems=[],ci,cands=discovery.candidates||[],confs=discovery.conflicts||[];
+            for(ci=0;ci<cands.length;ci++)allItems.push(cands[ci]);
+            for(ci=0;ci<confs.length;ci++)allItems.push(confs[ci]);
+            if(!allItems.length)throw Error('Danh sách đối soát trống.');
+
+            var receiptDir=opts.receiptDir||(outputFolder?outputFolder.fsName+'/feedback_receipts':(root.fsName+'/work/feedback_receipts'));
+            var pendingReceipts=[],localState={},lockedTexts={jp:'',current:'',tech:''},techExpanded=false;
+            var d=new Window('dialog','Đối soát phản hồi Photoshop (P2) — '+MTA.uiVersion);d.orientation='column';d.alignChildren='fill';d.spacing=8;d.margins=12;
+            function applyTextStyle(ctrl,fgRgba,bgRgba,ptSize,bold){
+                try{
+                    if(!ctrl||!ctrl.graphics)return;
+                    var g=ctrl.graphics;
+                    if(fgRgba&&g.newPen)g.foregroundColor=g.newPen(g.PenType.SOLID_COLOR,fgRgba,1);
+                    if(bgRgba&&g.newBrush)g.backgroundColor=g.newBrush(g.BrushType.SOLID_COLOR,bgRgba);
+                    if(ptSize&&typeof ScriptUI!=='undefined'&&ScriptUI.newFont){
+                        var styleConst=bold&&ScriptUI.FontStyle?ScriptUI.FontStyle.BOLD:(ScriptUI.FontStyle?ScriptUI.FontStyle.REGULAR:'REGULAR');
+                        g.font=ScriptUI.newFont('dialog',styleConst,ptSize);
+                    }
+                }catch(_){}
+            }
+            function lockEditText(box,key){
+                box.onChanging=function(){if(box.text!==lockedTexts[key])box.text=lockedTexts[key];};
+            }
+            function summarizeDiff(beforeStr,afterStr){
+                var a=String(beforeStr||'').replace(/^\s+|\s+$/g,''),b=String(afterStr||'').replace(/^\s+|\s+$/g,'');
+                if(!a&&!b)return 'Khác biệt: (cả hai đều trống)';
+                if(a===b)return 'Khác biệt: Nội dung trùng khớp hoàn toàn (chỉ đối chiếu trạng thái duyệt).';
+                var ta=a?a.split(/\s+/):[],tb=b?b.split(/\s+/):[];
+                var pre=0;while(pre<ta.length&&pre<tb.length&&ta[pre]===tb[pre])pre++;
+                var suf=0;while(suf<(ta.length-pre)&&suf<(tb.length-pre)&&ta[ta.length-1-suf]===tb[tb.length-1-suf])suf++;
+                var rem=ta.slice(pre,ta.length-suf).join(' '),add=tb.slice(pre,tb.length-suf).join(' ');
+                return 'Thay đổi:  [− '+(rem||'(trống)')+']   →   [+ '+(add||'(trống)')+']';
+            }
+
+            var topBar=d.add('group');topBar.orientation='row';topBar.alignChildren='center';topBar.spacing=10;
+            topBar.add('statictext',undefined,'Lọc:');
+            var filterDrop=topBar.add('dropdownlist',undefined,['Tất cả ('+allItems.length+')','Candidate ('+cands.length+')','Conflict ('+confs.length+')']);
+            filterDrop.selection=0;filterDrop.preferredSize.width=170;
+            topBar.add('statictext',undefined,'Người duyệt:');
+            var reviewerBox=topBar.add('edittext',undefined,opts.reviewer||'editor');reviewerBox.characters=14;
+            applyTextStyle(reviewerBox,[0.96,0.96,0.96,1],[0.18,0.18,0.22,1],12,false);
+            var reconcileBtn=topBar.add('button',undefined,'Đối soát biên nhận (Reconcile)');
+            reconcileBtn.helpTip='Khớp lại các biên nhận đang pending với quyết định đã lưu trong project sau khi gặp lỗi hoặc crash.';
+
+            var progRow=d.add('group');progRow.orientation='row';progRow.alignChildren='center';progRow.spacing=10;
+            var progBar=progRow.add('progressbar',undefined,0,allItems.length);progBar.preferredSize=[260,12];
+            var headStats=progRow.add('statictext',undefined,'');headStats.preferredSize=[680,18];
+            applyTextStyle(headStats,[0.94,0.96,1.0,1],null,12,true);
+
+            var body=d.add('group');body.orientation='row';body.alignChildren='top';body.spacing=12;
+            var list=body.add('listbox',undefined,[],{multiselect:false});list.preferredSize=[275,560];
+            applyTextStyle(list,[0.95,0.95,0.95,1],null,12,false);
+
+            var right=body.add('group');right.orientation='column';right.alignChildren='fill';right.spacing=6;right.preferredSize=[680,560];
+            var metaLine=right.add('statictext',undefined,'',{multiline:true});metaLine.preferredSize=[670,22];
+            applyTextStyle(metaLine,[0.95,0.97,1.0,1],null,12,true);
+
+            var cropRow=right.add('group');cropRow.orientation='row';cropRow.alignChildren='top';cropRow.spacing=10;
+            var cropWrap=cropRow.add('panel',undefined,'Ảnh crop tiếng Nhật');cropWrap.orientation='column';cropWrap.alignChildren='center';cropWrap.preferredSize=[350,210];cropWrap.margins=6;
+            var cropPic=cropWrap.add('image',undefined);cropPic.preferredSize=[330,185];
+            var cropInfo=cropRow.add('group');cropInfo.orientation='column';cropInfo.alignChildren='fill';cropInfo.spacing=6;
+            var jpLabel=cropInfo.add('statictext',undefined,'Nguồn tiếng Nhật (chỉ đọc):');
+            applyTextStyle(jpLabel,[0.9,0.92,0.96,1],null,11,true);
+            var jpBox=cropInfo.add('edittext',undefined,'',{multiline:true,scrolling:true});jpBox.preferredSize=[315,126];
+            applyTextStyle(jpBox,[0.97,0.97,0.97,1],[0.13,0.14,0.17,1],13,false);
+            lockEditText(jpBox,'jp');
+            var reasonLine=cropInfo.add('statictext',undefined,'',{multiline:true});reasonLine.preferredSize=[315,38];
+            applyTextStyle(reasonLine,[0.86,0.94,1.0,1],null,11,false);
+            var openSourceBtn=cropInfo.add('button',undefined,'Mở vùng nguồn trong Photoshop');
+            openSourceBtn.helpTip='Mở đúng file PDF/PSD nguồn trong Photoshop và chọn đúng layer bóng thoại này.';
+
+            var curLabel=right.add('statictext',undefined,'Bản dịch hiện tại trong project (chỉ đọc):');
+            applyTextStyle(curLabel,[0.92,0.94,0.98,1],null,12,true);
+            var currentBox=right.add('edittext',undefined,'',{multiline:true,scrolling:true});currentBox.preferredSize=[670,74];
+            applyTextStyle(currentBox,[0.98,0.98,0.98,1],[0.13,0.14,0.17,1],14,false);
+            lockEditText(currentBox,'current');
+
+            var diffLine=right.add('statictext',undefined,'',{multiline:true});diffLine.preferredSize=[670,34];
+            applyTextStyle(diffLine,[1.0,0.88,0.45,1],null,12,true);
+
+            var afterLabel=right.add('statictext',undefined,'Bản dịch sau khi sửa Photoshop (có thể tinh chỉnh rồi chọn nút duyệt bên dưới):');
+            applyTextStyle(afterLabel,[0.92,0.94,0.98,1],null,12,true);
+            var afterBox=right.add('edittext',undefined,'',{multiline:true,scrolling:true});afterBox.preferredSize=[670,84];
+            applyTextStyle(afterBox,[1.0,1.0,1.0,1],[0.17,0.19,0.23,1],14,false);
+
+            var conflictBox=right.add('statictext',undefined,'',{multiline:true});conflictBox.preferredSize=[670,24];
+            applyTextStyle(conflictBox,[1.0,0.68,0.58,1],null,12,true);
+
+            var techHeader=right.add('group');techHeader.orientation='row';techHeader.alignChildren='center';
+            var techToggle=techHeader.add('button',undefined,'▸ Thông tin kỹ thuật (revision / hash)');
+            techToggle.preferredSize=[260,22];
+            var heldBadge=techHeader.add('statictext',undefined,'');heldBadge.preferredSize=[390,20];
+            applyTextStyle(heldBadge,[0.82,0.88,0.96,1],null,11,false);
+            var evidenceBox=right.add('edittext',undefined,'',{multiline:true,scrolling:true});evidenceBox.preferredSize=[670,64];
+            applyTextStyle(evidenceBox,[0.92,0.94,0.96,1],[0.12,0.13,0.15,1],11,false);
+            lockEditText(evidenceBox,'tech');
+            evidenceBox.visible=false;evidenceBox.maximumSize=[1000,0];
+
+            var actRow1=right.add('group');actRow1.orientation='row';actRow1.spacing=8;
+            var recordBtn=actRow1.add('button',undefined,'Chỉ ghi nhận');
+            recordBtn.helpTip='Lưu biên bản đối soát vào project; KHÔNG đổi bản dịch hay trạng thái human_approved.';
+            var approveSemBtn=actRow1.add('button',undefined,'Duyệt nghĩa');
+            approveSemBtn.helpTip='Cập nhật bản dịch nghĩa trong project, ghi lịch sử và đánh dấu human_approved (xóa lettering cũ nếu có).';
+            var approveLetBtn=actRow1.add('button',undefined,'Duyệt lettering');
+            approveLetBtn.helpTip='Chỉ duyệt câu hiển thị/rút gọn để chèn chữ; giữ nguyên bản dịch nghĩa và trạng thái duyệt nghĩa.';
+            var skipBtn=actRow1.add('button',undefined,'Bỏ qua');
+            skipBtn.helpTip='Chuyển sang câu tiếp theo mà không ghi gì vào project.';
+            var prevBtn=actRow1.add('button',undefined,'← Câu trước');
+            var nextBtn=actRow1.add('button',undefined,'Câu tiếp →');
+
+            var helpLegend=right.add('statictext',undefined,'• Chỉ ghi nhận: lưu biên bản, không đổi dịch   |   • Duyệt nghĩa: chốt bản dịch & human_approved   |   • Duyệt lettering: chỉ chốt chữ chèn, giữ nguyên nghĩa   |   • Bỏ qua: không ghi project',{multiline:true});
+            helpLegend.preferredSize=[670,28];
+            applyTextStyle(helpLegend,[0.82,0.86,0.92,1],null,11,false);
+
+            var statusLine=d.add('statictext',undefined,'Sẵn sàng đối soát. Chọn rõ nút hành động cho từng bóng.',{multiline:true});statusLine.preferredSize=[955,34];
+            applyTextStyle(statusLine,[0.74,0.98,0.78,1],null,12,true);
+            var bottom=d.add('group');bottom.alignment='right';bottom.add('button',undefined,'Đóng',{name:'ok'});
+
+            var shown=[];
+            function listIndex(arr,val){for(var li=0;li<arr.length;li++)if(arr[li]===val)return li;return -1;}
+            function isNonApprovable(it){
+                var cs=it.conflicts||[],k;
+                for(k=0;k<cs.length;k++)if(cs[k]==='ambiguous_metadata'||cs[k]==='layer_mismatch'||cs[k]==='deletion'||cs[k]==='missing_result')return true;
+                return !it.segment_id||!it.run_id||!it.source_revision;
+            }
+            function itemTag(it){
+                var st=localState[it.candidate_id];
+                var q=(it.queue==='conflict')?'[XUNG ĐỘT] ':'[ỨNG VIÊN] ';
+                var suffix=st?(' ['+st.label+']'):'';
+                if(it.held_out)suffix+=' [HELD-OUT]';
+                return q+'V'+(it.volume||'?')+' · '+it.page+' · '+it.region_id+suffix;
+            }
+            function currentItem(){return list.selection?shown[list.selection.index]:null;}
+            function targetProjectFor(it){return it.project||opts.project;}
+            function refreshHeader(){
+                var doneCount=0,skippedCount=0,savedCount=0,reconcileCount=pendingReceipts.length,k;
+                for(k in localState){
+                    if(!localState[k])continue;
+                    if(localState[k].done)doneCount++;
+                    if(localState[k].label==='BỎ QUA')skippedCount++;
+                    else if(localState[k].done)savedCount++;
+                }
+                var pct=allItems.length?Math.round(doneCount*100/allItems.length):0;
+                try{progBar.value=doneCount;}catch(_){}
+                headStats.text='Tiến độ: '+doneCount+'/'+allItems.length+' ('+pct+'%) · Đã ghi: '+savedCount+' · Bỏ qua: '+skippedCount+' · Pending reconcile: '+reconcileCount+' · Đang lọc: '+shown.length+' (Cand '+cands.length+' / Conf '+confs.length+')';
+            }
+            function rebuildList(keepId){
+                var mode=filterDrop.selection?filterDrop.selection.index:0,i,it,sel=0;
+                list.removeAll();shown=[];
+                for(i=0;i<allItems.length;i++){
+                    it=allItems[i];
+                    if(mode===1&&it.queue!=='candidate')continue;
+                    if(mode===2&&it.queue!=='conflict')continue;
+                    if(keepId&&it.candidate_id===keepId)sel=shown.length;
+                    shown.push(it);
+                    list.add('item',itemTag(it));
+                }
+                refreshHeader();
+                if(shown.length){list.selection=Math.min(sel,shown.length-1);list.onChange();}
+                else{metaLine.text='';lockedTexts.jp='';jpBox.text='';lockedTexts.current='';currentBox.text='';afterBox.text='';diffLine.text='';lockedTexts.tech='';evidenceBox.text='';conflictBox.text='';}
+            }
+            function loadCrop(it){
+                try{
+                    var proj=targetProjectFor(it);
+                    if(proj&&it.segment_id&&typeof ScriptUI!=='undefined'&&ScriptUI.newImage){
+                        var info=rpc({operation:'translation_ocr_crop',project:proj,segment_id:it.segment_id}).data;
+                        if(info&&info.crop&&(new File(info.crop)).exists){
+                            var img=ScriptUI.newImage(new File(info.crop));
+                            cropPic.image=img;
+                            if(img&&img.size&&img.size[0]>0&&img.size[1]>0){
+                                var iw=Number(img.size[0]),ih=Number(img.size[1]),maxW=330,maxH=185;
+                                var sc=Math.min(maxW/iw,maxH/ih,1.5);
+                                var nw=Math.max(24,Math.round(iw*sc)),nh=Math.max(24,Math.round(ih*sc));
+                                cropPic.preferredSize=[nw,nh];
+                                try{cropPic.size=[nw,nh];}catch(_){}
+                                try{d.layout.layout(true);}catch(_){}
+                            }
+                            return;
+                        }
+                    }
+                }catch(_){}
+            }
+            function setTechExpanded(expanded){
+                techExpanded=!!expanded;
+                techToggle.text=(techExpanded?'▾ ':'▸ ')+'Thông tin kỹ thuật (revision / hash)';
+                evidenceBox.visible=techExpanded;
+                evidenceBox.maximumSize=techExpanded?[1000,120]:[1000,0];
+                evidenceBox.preferredSize=techExpanded?[670,64]:[670,0];
+                try{d.layout.layout(true);}catch(_){}
+            }
+            function renderItem(it){
+                if(!it)return;
+                metaLine.text='Vol '+(it.volume||'?')+'  ·  Trang '+it.page+'  ·  Vùng '+it.region_id+'  ·  Segment: '+(it.segment_id||'thiếu')+'  ·  Nguồn: '+(it.origin_id||it.origin_kind||'');
+                lockedTexts.jp='JP: '+(it.jp||'(chưa có)')+(it.raw_ocr?('\nOCR gốc: '+it.raw_ocr):'');
+                jpBox.text=lockedTexts.jp;
+                reasonLine.text=it.reason?('Lý do sửa: '+it.reason):'Lý do sửa: (không ghi lý do)';
+                var curInfo='['+(it.project_status||'chưa rõ')+'] '+(it.project_semantic||'(trống)');
+                if(it.project_lettering)curInfo+='\nLettering ['+(it.project_lettering_status||'')+']: '+it.project_lettering;
+                lockedTexts.current=curInfo;
+                currentBox.text=curInfo;
+                afterBox.text=it.after!==undefined&&it.after!==null?String(it.after):'';
+                diffLine.text=summarizeDiff(it.project_semantic||it.old||'',afterBox.text);
+                heldBadge.text='Bucket: '+(it.status_bucket||'')+'  |  Held-out: '+(it.held_out?'CÓ (không vào corpus)':'không');
+                lockedTexts.tech='Run: '+(it.run_id||'thiếu')+' | Source rev: '+(it.source_revision||'thiếu')+' | Profile rev: '+(it.profile_revision!==undefined?it.profile_revision:'?')+
+                    '\nEvidence hash: '+(it.evidence_hash||'')+' | Candidate: '+(it.candidate_id||'')+
+                    (it.font?('\nFont/Size: '+it.font+' ('+(it.old_size||'?')+' → '+(it.new_size||'?')+')'):'')+
+                    (it.manifest?('\nManifest: '+it.manifest):'');
+                evidenceBox.text=lockedTexts.tech;
+                var cs=it.conflicts||[];
+                if(cs.length){
+                    conflictBox.text='⚠ Xung đột: '+cs.join(', ')+(it.ambiguity_reasons&&it.ambiguity_reasons.length?' ('+it.ambiguity_reasons.join(', ')+')':'');
+                    applyTextStyle(conflictBox,[1.0,0.62,0.52,1],null,12,true);
+                }else{
+                    conflictBox.text='✓ Không có xung đột chặn — sẵn sàng chọn hành động duyệt.';
+                    applyTextStyle(conflictBox,[0.64,0.95,0.72,1],null,12,true);
+                }
+                var blocked=isNonApprovable(it);
+                approveSemBtn.enabled=!blocked;
+                approveLetBtn.enabled=!blocked;
+                recordBtn.enabled=!!(it.segment_id&&it.run_id&&targetProjectFor(it));
+                openSourceBtn.enabled=!!(it.output_pdf||it.source_pdf);
+                loadCrop(it);
+            }
+            afterBox.onChanging=function(){var it=currentItem();if(it)diffLine.text=summarizeDiff(it.project_semantic||it.old||'',afterBox.text);};
+            techToggle.onClick=function(){setTechExpanded(!techExpanded);};
+            function safeGuard(fn){try{fn();}catch(e){statusLine.text='Lỗi / cần đối soát: '+String(e.message||e);}}
+            function stepBy(delta){
+                if(!shown.length||!list.selection)return;
+                var nextIdx=list.selection.index+delta;
+                if(nextIdx>=0&&nextIdx<shown.length){list.selection=nextIdx;list.onChange();}
+            }
+            function commitIntent(intent){
+                var it=currentItem();if(!it)return;
+                var proj=targetProjectFor(it);
+                if(!proj)throw Error('Thiếu đường dẫn project cho ứng viên này.');
+                var rev=reviewerBox.text.replace(/^\s+|\s+$/g,'');
+                if(!rev)throw Error('Hãy nhập tên người duyệt trước khi ghi quyết định.');
+                var edited=afterBox.text;
+                if((intent==='approve_semantic'||intent==='approve_lettering')&&!edited.replace(/^\s+|\s+$/g,''))throw Error('Không thể duyệt câu rỗng hoặc thao tác xóa.');
+                var receiptFile=receiptDir+'/'+it.candidate_id+'_'+intent+'.json';
+                var payload={
+                    operation:'feedback_apply_decision',
+                    project:proj,
+                    receipt_path:receiptFile,
+                    decision:{
+                        candidate_id:it.candidate_id,
+                        run_id:it.run_id,
+                        segment_id:it.segment_id,
+                        region_id:it.region_id,
+                        volume:it.volume,
+                        intent:intent,
+                        reviewer:rev,
+                        evidence_hash:it.evidence_hash,
+                        text:edited,
+                        expected_source_revision:it.source_revision,
+                        expected_profile_revision:it.profile_revision,
+                        expected_manifest:it.manifest,
+                        expected_semantic:it.project_semantic,
+                        expected_status:it.project_status,
+                        expected_lettering:it.project_lettering||'',
+                        expected_lettering_status:it.project_lettering_status||'',
+                        conflicts:it.conflicts||[]
+                    }
+                };
+                if(listIndex(pendingReceipts,receiptFile)<0)pendingReceipts.push(receiptFile);
+                try{
+                    var res=rpc(payload);
+                    if(intent==='approve_semantic'){it.project_semantic=edited;it.project_status='human_approved';it.project_lettering=null;it.project_lettering_status=null;}
+                    else if(intent==='approve_lettering'){it.project_lettering=edited;it.project_lettering_status='human_approved';}
+                    localState[it.candidate_id]={done:true,label:intent==='approve_semantic'?'DUYỆT NGHĨA':(intent==='approve_lettering'?'DUYỆT LETTERING':'ĐÃ GHI NHẬN'),decision_id:res.decision_id};
+                    var rmIdx=listIndex(pendingReceipts,receiptFile);if(rmIdx>=0)pendingReceipts.splice(rmIdx,1);
+                    list.selection.text=itemTag(it);
+                    renderItem(it);
+                    refreshHeader();
+                    statusLine.text='Đã ghi thành công ('+intent+(res.idempotent?' · idempotent, không trùng history':'')+', decision='+res.decision_id+(res.held_out?' · HELD-OUT, corpus_eligible=false':'')+').';
+                }catch(applyErr){
+                    localState[it.candidate_id]={done:false,label:'CẦN RECONCILE'};
+                    list.selection.text=itemTag(it);
+                    refreshHeader();
+                    statusLine.text='Cần reconcile / ghi thất bại: '+String(applyErr.message||applyErr)+' — Biên nhận: '+receiptFile+'. Bấm "Đối soát biên nhận (Reconcile)" hoặc thử lại.';
+                }
+            }
+            list.onChange=function(){renderItem(currentItem());};
+            filterDrop.onChange=function(){var cur=currentItem();rebuildList(cur?cur.candidate_id:null);};
+            prevBtn.onClick=function(){stepBy(-1);};
+            nextBtn.onClick=function(){stepBy(1);};
+            skipBtn.onClick=function(){var it=currentItem();if(!it)return;localState[it.candidate_id]={done:true,label:'BỎ QUA'};list.selection.text=itemTag(it);refreshHeader();statusLine.text='Đã bỏ qua '+it.region_id+' (không thay đổi project).';stepBy(1);};
+            recordBtn.onClick=function(){safeGuard(function(){commitIntent('record_only');});};
+            approveSemBtn.onClick=function(){safeGuard(function(){commitIntent('approve_semantic');});};
+            approveLetBtn.onClick=function(){safeGuard(function(){commitIntent('approve_lettering');});};
+            openSourceBtn.onClick=function(){safeGuard(function(){var it=currentItem();if(!it)return;var srcFile=it.output_pdf||it.source_pdf;if(!srcFile)throw Error('Không có đường dẫn file PDF/PSD nguồn.');reviewFocus({file:srcFile,region:it.region_id});statusLine.text='Đã mở '+srcFile+' và chọn vùng '+it.region_id+'.';});};
+            reconcileBtn.onClick=function(){safeGuard(function(){
+                var it=currentItem();var proj=(it&&targetProjectFor(it))||opts.project;
+                if(!proj)throw Error('Chưa xác định được project để đối soát biên nhận.');
+                var recList=pendingReceipts.slice(0);
+                var rf=new Folder(receiptDir);
+                if(rf.exists){var files=rf.getFiles('*.json'),ri;for(ri=0;ri<files.length;ri++)if(files[ri] instanceof File&&listIndex(recList,files[ri].fsName)<0)recList.push(files[ri].fsName);}
+                if(!recList.length){statusLine.text='Không có biên nhận nào cần đối soát.';return;}
+                var out=rpc({operation:'feedback_reconcile',project:proj,receipts:recList});
+                pendingReceipts=[];
+                for(var sp=0;sp<(out.still_pending||[]).length;sp++)pendingReceipts.push(out.still_pending[sp].receipt);
+                refreshHeader();
+                statusLine.text='Đối soát biên nhận xong: đã khớp='+(out.reconciled||[]).length+', còn pending='+(out.still_pending||[]).length+', lệch='+(out.mismatched||[]).length+'.';
+            });};
+            rebuildList(null);
+            d.show();
+            return {localState:localState,pendingReceipts:pendingReceipts};
         }
         function currentLines() { var parsed = translations(); return parsed.pages[MTA.translationKey(parsed,selectedDoc().name,page.selection.index)] || []; }
         page.onChange = function () { state = null; };
@@ -1648,7 +1979,7 @@
             var action=dlg.add('group');
             var saveProfile=action.add('button',undefined,'Lưu profile');var previewPrompt=action.add('button',undefined,'Xem prompt');var previewGroup=action.add('button',undefined,'Xem nhóm');var sampleProfile=action.add('button',undefined,'Mẫu Mayonaka');
             var indexPages=action.add('button',undefined,'Scan / index trang');var newRun=action.add('button',undefined,'Tạo lượt mới');var runTranslation=action.add('button',undefined,'Dịch / tiếp tục');
-            var editOcr=action.add('button',undefined,'Sửa OCR');var reviewTranslation=action.add('button',undefined,'Duyệt câu');var applyPage=action.add('button',undefined,'Dùng trang đang mở');
+            var editOcr=action.add('button',undefined,'Sửa OCR');var reviewTranslation=action.add('button',undefined,'Duyệt câu');var importFeedback=action.add('button',undefined,'Nhập sửa tay…');var applyPage=action.add('button',undefined,'Dùng trang đang mở');
             var draftReview=dlg.add('button',undefined,'Xem bản dịch nháp trang đang mở (chưa duyệt)');
             var oneClick=dlg.add('button',undefined,'Chạy volume: scan → OCR → dịch → PSD nháp');
             oneClick.helpTip='Xử lý các trang đã mở hoặc thư mục ảnh; tự lưu checkpoint, không tự xác nhận OCR hay bản dịch. Chữ chưa clean được giữ dạng layer ẩn; chữ không vừa có layer dự phòng và cảnh báo.';
@@ -1741,6 +2072,7 @@
                 list.selection=0;list.onChange();d.show();
             }catch(e){alert(e.message);}};
             reviewTranslation.onClick=function(){try{openTranslationReview(project);}catch(e){alert(e.message);}};
+            importFeedback.onClick=function(){try{openFeedbackImporter({project:project,sidecarFolder:outputFolder});}catch(e){alert(e.message);}};
             draftReview.onClick=function(){try{
                 var run=latestRun(loadProject()),doc=selectedDoc(),pages=rpc({operation:'translation_draft_mapping',project:project,run_id:run.id}).data.pages,found=null;
                 for(var q=0;q<pages.length;q++)if(pages[q].page_id===decodeURI(doc.name))found=pages[q];
@@ -2109,6 +2441,8 @@
         var easyAfter=easyTab.add('group');
         var easyReport=easyAfter.add('button',undefined,'Mở báo cáo gần nhất');easyReport.enabled=false;
         var easyReview=easyAfter.add('button',undefined,'3. Rà soát nhanh trong Photoshop');
+        var easyFeedbackImport=easyAfter.add('button',undefined,'Nhập sửa tay (P2)…');
+        easyFeedbackImport.helpTip='Mở hộp thoại đối soát danh sách bản sửa Photoshop (.json) hoặc sidecar (.lettering.json) để duyệt nghĩa, duyệt lettering hoặc chỉ ghi nhận.';
         var easyPdfRow=easyTab.add('group');easyPdfRow.add('statictext',undefined,'Kiểu PDF:');
         var easyPdfKind=easyPdfRow.add('dropdownlist',undefined,['Giữ layer (nặng, sửa lại được)','Phẳng (nhẹ, chỉ xem hoặc in)']);easyPdfKind.selection=0;
         easyPdfKind.helpTip='PDF giữ layer nhúng cả PSD nên nặng (một trang lớn có thể hơn 40 MB). PDF phẳng chỉ khoảng vài MB nhưng không sửa lại được.';
@@ -2433,6 +2767,13 @@
             var key=MTA.sourceProjectKey(easyFolder.fsName,easyFiles()),folder=easyOutFolder(key);
             openReview((new File(folder.fsName+'/project_'+key+'.json')).fsName,folder);
         }catch(e){alert('Không mở được rà soát: '+(e.message||e));}};
+        easyFeedbackImport.onClick=function(){try{
+            var opts={};
+            if(easyFolder){
+                try{var key=MTA.sourceProjectKey(easyFolder.fsName,easyFiles()),folder=easyOutFolder(key);opts.project=(new File(folder.fsName+'/project_'+key+'.json')).fsName;opts.sidecarFolder=folder;}catch(_){}
+            }
+            openFeedbackImporter(opts);
+        }catch(e){alert('Không mở được đối soát sửa tay: '+(e.message||e));}};
         easyStart.onClick=function(){easyRun('preflight');};
         easyTry.onClick=function(){easyRun('sample');};
         easyDirect.onClick=function(){easyRun('direct');};

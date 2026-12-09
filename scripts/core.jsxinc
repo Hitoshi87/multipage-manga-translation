@@ -1,7 +1,7 @@
 /* Photoshop-only operations; shared by the UI and real Photoshop smoke tests. */
 var MTA = (function () {
     var serial = 0;
-    var uiVersion = '1107-ui.6';
+    var uiVersion = '1107-ui.7';
     function inputPolicy(engineId, mode) {
         var legacy = engineId === 'baseline', clean = !mode.alreadyClean;
         return {legacyTools:legacy && clean, fullPage:legacy && clean,
