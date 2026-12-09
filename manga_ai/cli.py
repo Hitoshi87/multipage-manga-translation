@@ -9,11 +9,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 import uuid
 from pathlib import Path
 
 from .io import import_text, parse_translations, read_json, write_json, import_translation_folder
+from . import perf_trace
 
 
 def doctor():
@@ -47,6 +49,44 @@ def doctor():
 
 
 def dispatch(request):
+    trace_override = request.get('perf_trace') if isinstance(request, dict) else None
+    with perf_trace.use_trace_path(trace_override):
+        if not perf_trace.is_enabled():
+            return _dispatch_locked(request)
+        t_wall = time.perf_counter()
+        ctx_fields = {
+            'operation': request.get('operation'),
+            'request_id': request.get('request_id'),
+            'run_id': request.get('run_id'),
+            'page_id': request.get('page_id'),
+            'group_id': request.get('group_id'),
+        }
+        lock_wait_ms = [0.0]
+        ok = True
+        error_type = None
+        with perf_trace.trace_context(**ctx_fields):
+            try:
+                return _dispatch_locked(request, lock_wait_ms=lock_wait_ms)
+            except Exception as exc:
+                ok = False
+                error_type = type(exc).__name__
+                raise
+            finally:
+                wall_ms = (time.perf_counter() - t_wall) * 1000.0
+                elapsed_ms = max(0.0, wall_ms - lock_wait_ms[0])
+                perf_trace.record_event(
+                    'backend_processing',
+                    elapsed_ms=elapsed_ms,
+                    wall_ms=wall_ms,
+                    wait_ms=lock_wait_ms[0],
+                    ok=ok,
+                    error_type=error_type,
+                    cache_stats=perf_trace.collect_cache_stats(),
+                    **perf_trace.sample_memory(include_system=False),
+                )
+
+
+def _dispatch_locked(request, lock_wait_ms=None):
     # An orphaned worker can outlive a crashed Photoshop process. Serialize
     # all project requests until it finishes, including reads of its state.
     scope = request.get('worker_scope')
@@ -55,17 +95,23 @@ def dispatch(request):
         # Resolve the project before appending the suffix so aliases and a
         # symlink to the same project do not create separate worker locks.
         canonical_scope = Path(scope).expanduser().resolve()
+        t0 = time.perf_counter() if lock_wait_ms is not None else 0.0
         with project_lock(str(canonical_scope) + '.workers', request.get('cancel')):
-            return _dispatch_with_project_lock(request)
-    return _dispatch_with_project_lock(request)
+            if lock_wait_ms is not None:
+                lock_wait_ms[0] += (time.perf_counter() - t0) * 1000.0
+            return _dispatch_with_project_lock(request, lock_wait_ms=lock_wait_ms)
+    return _dispatch_with_project_lock(request, lock_wait_ms=lock_wait_ms)
 
 
-def _dispatch_with_project_lock(request):
+def _dispatch_with_project_lock(request, lock_wait_ms=None):
     project = request.get('project')
     operation = request.get('operation', '')
     if project and (str(operation).startswith('translation_') or operation == 'scan_and_ocr_batch'):
         from .project_lock import project_lock
+        t0 = time.perf_counter() if lock_wait_ms is not None else 0.0
         with project_lock(project, request.get('cancel')):
+            if lock_wait_ms is not None:
+                lock_wait_ms[0] += (time.perf_counter() - t0) * 1000.0
             return _dispatch(request)
     return _dispatch(request)
 

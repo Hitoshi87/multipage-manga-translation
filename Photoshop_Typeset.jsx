@@ -753,16 +753,22 @@
             s.cleanResult=result;
             s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[];
             var typesetStarted = s.timings ? (new Date()).getTime() : 0;
+            var perfOn = MTA.perf && MTA.perf.enabled();
+            if (perfOn) MTA.perf.setContext({ page_id: s.doc ? decodeURI(s.doc.name) : null });
             try {
                 app.activeDocument = s.doc;
+                var dupTok = perfOn ? MTA.perf.begin('photoshop_duplicate') : null;
                 copy = s.doc.duplicate(s.doc.name.replace(/\.[^.]+$/, '') + (onlyClean ? ' — CLEAN' : ' — Typeset'));
+                if (dupTok) MTA.perf.end(dupTok, { ok: true });
                 if (result.applied.length || (result.full_page && result.mask_pixels > 0)) {
                     // Prefer one layer per bubble; the single page overlay is the fallback.
+                    var ovTok = perfOn ? MTA.perf.begin('overlay_creation') : null;
                     var cleanLayers = 0;
                     if (result.layer_split === 'regions' && result.region_layers && result.region_layers.length)
                         cleanLayers = MTA.addRegionOverlays(copy, result.region_layers, {aiIds: result.art_inpaint_ids || []});
                     s.cleanLayerCount = cleanLayers;
                     if (!cleanLayers) MTA.addOverlay(copy, result.overlay, (result.experimental || (result.art_inpaint_ids && result.art_inpaint_ids.length)) ? 'CLEAN AI PHỤC HỒI NỀN — CẦN KIỂM TRA' : undefined);
+                    if (ovTok) MTA.perf.end(ovTok, { ok: true, count: cleanLayers || 1 });
                 }
                 var hiddenCleanLayers=[];
                 if (!onlyClean) {
@@ -770,6 +776,7 @@
                     // Pass 1 (no layers kept): fit every bubble with a generous cap, then
                     // limit oversized ones to 1.25x the page median for consistent lettering.
                     if (config.autoSize && config.sizePolicy==='adaptive') {
+                        var dryTok = perfOn ? MTA.perf.begin('layout_dry_run') : null;
                         var dryConfig = {}, sizes = [];
                         for (var dk in config) dryConfig[dk] = config[dk];
                         dryConfig.dryRun = true; dryConfig.maxCap = config.max * 4;
@@ -787,7 +794,9 @@
                             if (info && info.id === pregion.id) sizes.push(info.size);
                         }
                         config.maxCap = MTA.pageSizeCap(sizes, 1.3, config.min);
+                        if (dryTok) MTA.perf.end(dryTok, { ok: true, count: sizes.length });
                     }
+                    var textTok = perfOn ? MTA.perf.begin('text_layer_creation') : null;
                     for (var j = 0; j < s.mapping.length; j++) {
                         if (!tick('Dàn chữ ' + s.mapping[j].id, 65 + 25 * j / Math.max(1, s.mapping.length))) throw Error('Đã hủy');
                         if (!s.mapping[j].translation.replace(/\s/g, '')) continue;
@@ -846,6 +855,7 @@
                             unplaced.textItem.contents = s.reviewLines[index]; unplaced.visible = false;
                         }
                     }
+                    if (textTok) MTA.perf.end(textTok, { ok: true, count: layoutInfos.length });
                 }
                 var wantColor = colorModeIndex();      // 0 keep the source mode, 1 RGB, 2 CMYK
                 if (wantColor === 2 && copy.mode !== DocumentMode.CMYK) {
@@ -860,17 +870,27 @@
                 if (!tick('Chuẩn bị lưu…', 95)) throw Error('Đã hủy trước khi lưu');
                 MTA.hideUncleanedText(copy, hiddenCleanLayers);
                 s.savedFiles = {};
+                var saveTok = perfOn ? MTA.perf.begin('pdf_save_copy') : null;
                 var saved = save ? MTA.saveCopy(copy, outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
+                if (saveTok) MTA.perf.end(saveTok, { ok: true });
                 if(saved && !onlyClean){
+                    var scTok = perfOn ? MTA.perf.begin('sidecar') : null;
+                    var scBytes = 0;
                     var lettering={schema:1,options:config,regions:{}};
                     for(var si=0;si<layoutInfos.length;si++){var info=layoutInfos[si];lettering.regions['$'+info.id]={styleId:info.styleId,text:info.sourceText,layout:info.selection,sizeException:info.sizeException||null,renderedText:info.content};}
-                    for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format]))MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),MJSON.stringify(lettering));
+                    var scBody = null;
+                    for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format])){if(scBody===null)scBody=MJSON.stringify(lettering);MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),scBody);scBytes+=scBody.length;}
+                    if (scTok) MTA.perf.end(scTok, { ok: true, bytes: scBytes });
                 }
-                if (!keepOpen) { copy.close(SaveOptions.DONOTSAVECHANGES); copy = null; }
+                if (!keepOpen) {
+                    var closeTok = perfOn ? MTA.perf.begin('photoshop_close') : null;
+                    copy.close(SaveOptions.DONOTSAVECHANGES); copy = null;
+                    if (closeTok) MTA.perf.end(closeTok, { ok: true });
+                }
                 tick((s.manualText.length ? 'Vùng cần clean/duyệt: '+s.manualText.length+'. ' : '') + (saved ? 'Đã lưu: ' + saved.fsName : 'Đã tạo bản sao CLEAN') + MTA.cleanResultSummary(result), 100);
                 return saved ? saved.fsName : '';
             } catch (e) { if (copy) copy.close(SaveOptions.DONOTSAVECHANGES); throw e; }
-            finally { if(s.timings)addVolumeTiming(s.timings,'photoshop_typeset_save',volumeSeconds(typesetStarted)); }
+            finally { if(s.timings)addVolumeTiming(s.timings,'photoshop_typeset_save',volumeSeconds(typesetStarted)); if (perfOn) MTA.perf.flush(); }
         }
         // Shared volume pipeline: scan -> OCR -> translate -> clean -> typeset for a list of pages.
         // cfg: project, profile, title, note(text), label, [engine], [folder], [indices], [output].
@@ -998,7 +1018,10 @@
                             if(nativePage.layout!==desiredLayout)layoutWarnings[page]=nativePage.layout;
                             return;
                         }
-                        doc=srcFolder?app.open(sources[ix]):sources[ix];own=!!srcFolder;var existing=null,data=loadProject();
+                        var openScanTok = (srcFolder && MTA.perf && MTA.perf.enabled()) ? MTA.perf.begin('photoshop_open', { page_id: page, stage_name: 'scan' }) : null;
+                        doc=srcFolder?app.open(sources[ix]):sources[ix];own=!!srcFolder;
+                        if (openScanTok) MTA.perf.end(openScanTok, { ok: true });
+                        var existing=null,data=loadProject();
                         for(var pi=0;pi<data.pages.length;pi++)if(data.pages[pi].page_id===decodeURI(doc.name))existing=data.pages[pi];
                         if(existing){if(existing.ordinal!==ix+1)throw Error('Thứ tự trang đã đổi; hãy tạo project mới hoặc index lại.');var tmp=MTA.mkdir(root.fsName+'/work/pages/'+MTA.unique());var snap=MTA.snapshot(doc,tmp);rpc({operation:'translation_verify_page',manifest:existing.manifest,snapshot:snap.fsName});try{snap.remove();tmp.remove();}catch(_){}
                             var oldManifest=MJSON.parse(MTA.read(new File(existing.manifest))),wantedLayout=magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv');
@@ -1133,14 +1156,19 @@
                 for(var bx=0;bx<order.length;bx++){
                     var bi=order[bx];if(!tick(cfg.label+'Xoá chữ gốc và chèn chữ trang '+(bx+1)+'/'+order.length,65+30*bx/order.length))throw Error('Đã hủy');var d=null,owned=false;
                     for(var oldLog=log.length-1;oldLog>=0;oldLog--)if(log[oldLog].page===decodeURI(sources[bi].name))log.splice(oldLog,1);
-                    try{d=srcFolder?app.open(sources[bi]):sources[bi];owned=!!srcFolder;var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
+                    try{
+                        var openExpTok = (srcFolder && MTA.perf && MTA.perf.enabled()) ? MTA.perf.begin('photoshop_open', { run_id: run ? run.id : null, page_id: decodeURI(sources[bi].name), stage_name: 'export' }) : null;
+                        d=srcFolder?app.open(sources[bi]):sources[bi];owned=!!srcFolder;
+                        if (openExpTok) MTA.perf.end(openExpTok, { ok: true });
+                        if (MTA.perf && MTA.perf.enabled()) MTA.perf.setContext({ run_id: run ? run.id : null, page_id: decodeURI(d.name) });
+                        var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
                         if(!found)throw Error('Thiếu mapping trang');var mf=new File(found.manifest),saved=MJSON.parse(MTA.read(mf));MTA.validateManifest(saved,d.width.as('px'),d.height.as('px'));
                         if(found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
                         var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],allowOmitted:true,offline:false,engine:chosen,draft:true,chapterOutput:!!cfg.streamLimit,draftReview:found.review,timings:pageTiming(found.page_id)};
                         build(s,false,true,false);var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
                         log.push({page:found.page_id,manifest:found.manifest,status:'draft',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
                     }catch(be){if(be.workerUnresponsive)throw be;log.push({page:decodeURI(sources[bi].name),status:'failed',error:String(be.message||be)});}
-                    finally{if(owned&&d)d.close(SaveOptions.DONOTSAVECHANGES);if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
+                    finally{if(owned&&d){var closeExpTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{stage_name:'export_source'}):null;d.close(SaveOptions.DONOTSAVECHANGES);if(closeExpTok)MTA.perf.end(closeExpTok,{ok:true});}if(MTA.perf&&MTA.perf.enabled())MTA.perf.flush();if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     logFile=writeVolumeCheckpoint(current);
                     if(cfg.pressureFile && cfg.streamLimit && bi+1<sources.length && (new File(cfg.pressureFile)).exists){
                         return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,engine:chosen,

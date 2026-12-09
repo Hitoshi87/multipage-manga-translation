@@ -162,6 +162,123 @@ var MTA = (function () {
     }
     function shell(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
     function vbLiteral(s) { return '"' + String(s).replace(/"/g, '""') + '"'; }
+    var perfState = { enabled: false, file: null, ctx: {}, buffer: [], monoUs: 0, seq: 0, autoChecked: false };
+    function perfSanitizeId(v) {
+        if (v === undefined || v === null) return null;
+        var s = String(v).replace(/^\s+|\s+$/g, '');
+        if (!s) return null;
+        return s.replace(/[^A-Za-z0-9._:@\/\-]/g, '_').substr(0, 128);
+    }
+    function perfMonoMs() {
+        if (typeof $ !== 'undefined' && $) {
+            // Read $.hiresTimer ONCE: in ExtendScript even typeof $.hiresTimer resets the counter!
+            var raw = $.hiresTimer;
+            if (typeof raw === 'number' && isFinite(raw)) {
+                if (raw > 0) perfState.monoUs += raw;
+                return Math.round(perfState.monoUs) / 1000;
+            }
+        }
+        return (new Date()).getTime();
+    }
+    function perfAutoDetect() {
+        if (perfState.autoChecked) return;
+        perfState.autoChecked = true;
+        try {
+            if (typeof $ !== 'undefined' && $ && typeof $.getenv === 'function') {
+                var env = $.getenv('MMT_PERF_TRACE');
+                if (env && !/^(0|false|off|no)$/i.test(String(env))) {
+                    perfState.enabled = true;
+                    perfState.file = /^(1|true|on|yes)$/i.test(String(env)) ? null : String(env);
+                }
+            }
+        } catch (_) {}
+    }
+    function perfEnabled() { perfAutoDetect(); return perfState.enabled === true; }
+    function perfConfigure(opts) {
+        opts = opts || {};
+        perfState.autoChecked = true;
+        perfState.enabled = opts.enabled === true;
+        if (opts.file !== undefined) perfState.file = opts.file ? String(opts.file) : null;
+        if (opts.reset === true) perfState.buffer = [];
+        if (opts.run_id !== undefined) perfState.ctx.run_id = perfSanitizeId(opts.run_id);
+        if (opts.page_id !== undefined) perfState.ctx.page_id = perfSanitizeId(opts.page_id);
+        if (opts.group_id !== undefined) perfState.ctx.group_id = perfSanitizeId(opts.group_id);
+        return perfState.enabled;
+    }
+    function perfSetContext(ctx) {
+        if (!ctx) return;
+        if (ctx.run_id !== undefined) perfState.ctx.run_id = perfSanitizeId(ctx.run_id);
+        if (ctx.page_id !== undefined) perfState.ctx.page_id = perfSanitizeId(ctx.page_id);
+        if (ctx.group_id !== undefined) perfState.ctx.group_id = perfSanitizeId(ctx.group_id);
+    }
+    function perfFlush() {
+        if (!perfState.buffer.length || !perfState.file) return 0;
+        var out = perfState.buffer.join('\n') + '\n';
+        var count = perfState.buffer.length;
+        perfState.buffer = [];
+        try {
+            var f = new File(perfState.file);
+            if (f.parent && !f.parent.exists) mkdir(f.parent);
+            f.encoding = 'UTF-8';
+            if (f.open('a')) {
+                try { f.write(out); } finally { f.close(); }
+            }
+        } catch (_) {}
+        return count;
+    }
+    function perfRecord(stage, meta) {
+        if (!perfEnabled()) return null;
+        meta = meta || {};
+        var rec = {
+            ts_mono_ms: Math.round(perfMonoMs() * 1000) / 1000,
+            process: 'photoshop',
+            event: perfSanitizeId(meta.event || 'span') || 'span',
+            stage: perfSanitizeId(stage) || 'unknown'
+        };
+        var ids = ['run_id', 'page_id', 'group_id', 'request_id', 'operation', 'format', 'error_code', 'stage_name'];
+        for (var i = 0; i < ids.length; i++) {
+            var k = ids[i], v = meta[k] !== undefined ? meta[k] : perfState.ctx[k];
+            if (v !== undefined && v !== null) {
+                var clean = perfSanitizeId(v);
+                if (clean) rec[k] = clean;
+            }
+        }
+        var nums = ['elapsed_ms', 'wall_ms', 'wait_ms', 'overlap_ms', 'bytes', 'request_bytes', 'response_bytes', 'count', 'poll_count'];
+        for (var j = 0; j < nums.length; j++) {
+            var nk = nums[j], nv = meta[nk];
+            if (typeof nv === 'number' && isFinite(nv)) rec[nk] = Math.round(nv * 1000) / 1000;
+        }
+        if (meta.ok !== undefined) rec.ok = !!meta.ok;
+        if (meta.retry !== undefined) rec.retry = !!meta.retry;
+        perfState.buffer.push(MJSON.stringify(rec));
+        if (perfState.buffer.length >= 32) perfFlush();
+        return rec;
+    }
+    function perfBegin(stage, meta) {
+        if (!perfEnabled()) return null;
+        return { stage: stage, t0: perfMonoMs(), meta: meta || {} };
+    }
+    function perfEnd(tok, extra) {
+        if (!tok) return null;
+        var dt = Math.max(0, perfMonoMs() - tok.t0);
+        var m = {}, k;
+        for (k in tok.meta) m[k] = tok.meta[k];
+        if (extra) for (k in extra) m[k] = extra[k];
+        if (m.elapsed_ms === undefined) m.elapsed_ms = dt;
+        if (m.wall_ms === undefined) m.wall_ms = dt;
+        return perfRecord(tok.stage, m);
+    }
+    var perf = {
+        enabled: perfEnabled,
+        configure: perfConfigure,
+        setContext: perfSetContext,
+        monoMs: perfMonoMs,
+        begin: perfBegin,
+        end: perfEnd,
+        record: perfRecord,
+        flush: perfFlush,
+        buffered: function () { return perfState.buffer.slice(0); }
+    };
     function request(root, payload, tick) {
         var windows = /^windows/i.test($.os);
         var python = new File(root.fsName + (windows ? '/.venv/Scripts/python.exe' : '/.venv/bin/python'));
@@ -171,8 +288,24 @@ var MTA = (function () {
         var output = new File(dir.fsName + '/response.json');
         var cancel = new File(dir.fsName + '/cancel');
         var heartbeatPath = dir.fsName + '/heartbeat';
+        var tracing = perfEnabled();
+        var rpcTok = null, reqId = null, pollCount = 0, pollWaitMs = 0, reqBytes = 0, resBytes = 0;
+        if (tracing) {
+            reqId = 'req_' + unique() + '_' + (++perfState.seq);
+            payload.request_id = reqId;
+            if (perfState.file) payload.perf_trace = perfState.file;
+            rpcTok = perfBegin('rpc_request', {
+                request_id: reqId,
+                operation: payload.operation,
+                run_id: payload.run_id,
+                page_id: payload.page_id,
+                group_id: payload.group_id
+            });
+        }
         payload.cancel = cancel.fsName;
-        write(input, MJSON.stringify(payload));
+        var reqBody = MJSON.stringify(payload);
+        if (tracing) reqBytes = reqBody.length;
+        write(input, reqBody);
         var accel = payload.accel || 'auto';
         if (windows) {
             // WScript.Shell.Run launches the worker directly without cmd.exe
@@ -194,6 +327,7 @@ var MTA = (function () {
             app.system('/bin/sh -c ' + shell(command));
         }
         var start = (new Date()).getTime(), lastSignal = start, prevCheck = start, lastNoticeMinute = 0, sawHeartbeat = false;
+        var waitStarted = tracing ? perfMonoMs() : 0;
         while (!output.exists) {
             var now = (new Date()).getTime(), beat = new File(heartbeatPath);
             if (now - prevCheck > 5000 && lastSignal < now) lastSignal = Math.min(now, lastSignal + (now - prevCheck));
@@ -210,18 +344,30 @@ var MTA = (function () {
                 note = 'Python còn gửi tín hiệu, đã chờ ' + minute + ' phút; có thể hủy nếu cần.';
                 lastNoticeMinute = minute;
             }
-            if (tick && tick(note) === false) { write(cancel, 'cancel'); throw Error('Đã hủy; backend sẽ dừng tại điểm an toàn.'); }
+            if (tick && tick(note) === false) {
+                write(cancel, 'cancel');
+                if (rpcTok) perfEnd(rpcTok, { ok: false, error_code: 'cancelled', wait_ms: Math.max(0, perfMonoMs() - waitStarted), poll_count: pollCount, request_bytes: reqBytes });
+                throw Error('Đã hủy; backend sẽ dừng tại điểm an toàn.');
+            }
             if (now - lastSignal > 180000) {
                 if (output.exists) break;
                 write(cancel, 'timeout');
+                if (rpcTok) perfEnd(rpcTok, { ok: false, error_code: 'timeout', wait_ms: Math.max(0, perfMonoMs() - waitStarted), poll_count: pollCount, request_bytes: reqBytes });
                 var lost = Error('Python không có tín hiệu trong 180 giây (' + String(payload.operation || 'không rõ bước') + '). Đã yêu cầu dừng; kiểm tra worker đã kết thúc trước khi chạy lại. Xem ' + dir.fsName + '/worker.log và request.json. Các trang đã xuất vẫn được giữ.');
                 lost.workerUnresponsive = true;
                 throw lost;
             }
+            if (tracing) pollCount++;
             $.sleep(120);
         }
-        var response = MJSON.parse(text(output));
-        if (!response.ok) throw Error(response.error + '\nLog: ' + dir.fsName + '/worker.log');
+        if (tracing) pollWaitMs = Math.max(0, perfMonoMs() - waitStarted);
+        var rawResp = text(output);
+        if (tracing) resBytes = rawResp.length;
+        var response = MJSON.parse(rawResp);
+        if (!response.ok) {
+            if (rpcTok) perfEnd(rpcTok, { ok: false, error_code: 'backend_error', wait_ms: pollWaitMs, poll_count: pollCount, request_bytes: reqBytes, response_bytes: resBytes });
+            throw Error(response.error + '\nLog: ' + dir.fsName + '/worker.log');
+        }
         try {
             if (input.remove) input.remove();
             if (output.remove) output.remove();
@@ -232,20 +378,26 @@ var MTA = (function () {
             var vbsFile = new File(dir.fsName + '/launch.vbs'); if (vbsFile.exists && vbsFile.remove) vbsFile.remove();
             if (dir.remove) dir.remove();
         } catch (_) {}
+        if (rpcTok) perfEnd(rpcTok, { ok: true, wait_ms: pollWaitMs, poll_count: pollCount, request_bytes: reqBytes, response_bytes: resBytes });
         return response.result;
     }
     function snapshot(doc, folder) {
-        var copy = null;
+        var copy = null, tok = perfBegin('snapshot'), file = null, ok = false;
         try {
             app.activeDocument = doc;
             copy = doc.duplicate('MTA snapshot', true);
             if (copy.mode !== DocumentMode.RGB) copy.changeMode(ChangeMode.RGB);
             copy.bitsPerChannel = BitsPerChannelType.EIGHT;
-            var file = new File(folder.fsName + '/input.png');
+            file = new File(folder.fsName + '/input.png');
             var pngOptions=new PNGSaveOptions();pngOptions.compression=3;pngOptions.interlaced=false;
             copy.saveAs(file, pngOptions, true, Extension.LOWERCASE);
+            ok = true;
             return file;
-        } finally { if (copy) copy.close(SaveOptions.DONOTSAVECHANGES); app.activeDocument = doc; }
+        } finally {
+            if (copy) copy.close(SaveOptions.DONOTSAVECHANGES);
+            app.activeDocument = doc;
+            if (tok) perfEnd(tok, { ok: ok, bytes: (file && file.exists) ? Number(file.length) : 0 });
+        }
     }
     function bounds(layer) {
         var b = layer.bounds;
@@ -1284,33 +1436,53 @@ var MTA = (function () {
     function saveAsWithTempFallback(doc, target, opts) {
         var dialogs=app.displayDialogs;
         app.displayDialogs=DialogModes.NO;
+        var extMatch = target && target.name ? target.name.match(/\.[^.]+$/) : null;
+        var fmt = extMatch ? extMatch[0].toLowerCase().replace(/^\./, '') : 'unknown';
         try {
             if (opts && (opts.layers === true || opts.preserveEditing === true)) {
                 try { if (typeof PurgeTarget !== 'undefined') app.purge(PurgeTarget.HISTORYCACHES); } catch (_) {}
                 try { $.gc(); } catch (_) {}
             }
+            var hasPerf = typeof perfBegin === 'function' && typeof perfEnd === 'function';
+            var firstTok = hasPerf ? perfBegin('pdf_save_first', { format: fmt, retry: false }) : null;
             try {
                 doc.saveAs(target, opts, true, Extension.LOWERCASE);
+                if (firstTok) perfEnd(firstTok, { ok: true, bytes: (target && target.exists) ? Number(target.length) : 0 });
             } catch (saveErr) {
+                var errCode = String(saveErr && saveErr.number !== undefined ? saveErr.number : 'save_error');
+                if (firstTok) perfEnd(firstTok, { ok: false, error_code: errCode });
                 try { if (target.exists) target.remove(); } catch (_) {}
                 try { if (typeof PurgeTarget !== 'undefined') app.purge(PurgeTarget.HISTORYCACHES); } catch (_) {}
                 try { $.gc(); } catch (_) {}
-                var ext = target.name.match(/\.[^.]+$/);
+                var ext = extMatch;
                 var tmp = new File(Folder.temp.fsName + '/mta_export_' + unique() + (ext ? ext[0] : ''));
+                var retryTok = hasPerf ? perfBegin('pdf_save_retry', { format: fmt, retry: true }) : null;
+                var retryOk = false, retryErrCode = null;
                 try {
                     try {
                         doc.saveAs(tmp, opts, true, Extension.LOWERCASE);
                     } catch (tmpErr) {
                         // An editable export must retain text and layer effects.
                         // Never silently turn it into a flattened PDF to hide a save failure.
-                        if (opts && (opts.layers === true || opts.preserveEditing === true)) throw tmpErr;
+                        if (opts && (opts.layers === true || opts.preserveEditing === true)) {
+                            retryErrCode = String(tmpErr && tmpErr.number !== undefined ? tmpErr.number : 'retry_error');
+                            throw tmpErr;
+                        }
                         if (ext && ext[0].toLowerCase() === '.pdf' && clearTextStrokeFX(doc, doc)) {
                             try { if (tmp.exists) tmp.remove(); } catch (_) {}
                             doc.saveAs(tmp, opts, true, Extension.LOWERCASE);
-                        } else throw tmpErr;
+                        } else {
+                            retryErrCode = String(tmpErr && tmpErr.number !== undefined ? tmpErr.number : 'retry_error');
+                            throw tmpErr;
+                        }
                     }
-                    if (!tmp.exists || !tmp.copy(target.fsName)) throw saveErr;
+                    if (!tmp.exists || !tmp.copy(target.fsName)) {
+                        retryErrCode = 'copy_failed';
+                        throw saveErr;
+                    }
+                    retryOk = true;
                 } finally {
+                    if (retryTok) perfEnd(retryTok, { ok: retryOk, bytes: (target && target.exists) ? Number(target.length) : 0, error_code: retryErrCode });
                     try { if (tmp.exists) tmp.remove(); } catch (_) {}
                 }
             }
@@ -1372,6 +1544,6 @@ var MTA = (function () {
         }
         return savePsd ? psd : pdf;
     }
-    return {letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
+    return {perf: perf, letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
             snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();

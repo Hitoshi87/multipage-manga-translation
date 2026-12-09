@@ -20,6 +20,7 @@ from pathlib import Path
 from .daemon_client import claim_job
 from .hardware import is_low_memory_machine, performance_thread_count, windows_memory
 from .io import read_json, write_json
+from . import perf_trace
 from .worker_heartbeat import heartbeat
 
 SCAN_CACHES = (
@@ -126,6 +127,15 @@ def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool
                 cleared.append(name)
     if cleared:
         gc.collect()
+        if perf_trace.is_enabled():
+            perf_trace.record_event(
+                'daemon_model_eviction',
+                stage_name=keep_stage or 'all',
+                evicted=cleared,
+                count=len(cleared),
+                ok=True,
+                **perf_trace.sample_memory(include_system=False),
+            )
     return {'released': cleared, 'keep_stage': keep_stage}
 
 
@@ -240,6 +250,15 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
     with (tempfile.TemporaryDirectory(prefix='.jpeg-ahead-', dir=volume_scan.PAGES_ROOT) as scratch,
           ThreadPoolExecutor(max_workers=1, thread_name_prefix='manga-scan-ahead') as pool):
         future = None
+        bg_timing = {'started': None, 'ended': None}
+        fg_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
+
+        def _run_bg_stage():
+            bg_timing['started'] = time.perf_counter()
+            try:
+                return volume_scan.stage(entries, plan['settings'], Path(scratch), cancelled)
+            finally:
+                bg_timing['ended'] = time.perf_counter()
 
         def start():
             nonlocal future
@@ -247,19 +266,36 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
                 # The API is the only foreground work during prefetch.
                 # Release clean/inpaint models before the private scan.
                 release_models(keep_stage='scan')
-                future = pool.submit(volume_scan.stage, entries, plan['settings'], Path(scratch), cancelled)
+                future = pool.submit(_run_bg_stage)
 
         try:
             report = translate(start)
+            fg_ended = time.perf_counter() if perf_trace.is_enabled() else 0.0
             if future is None:
                 return report
             if not report['done'] or report['aborted'] or cancelled():
                 stop.set()
                 return report
             try:
+                join_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
                 staged = future.result()
+                join_wait_ms = (time.perf_counter() - join_started) * 1000.0 if perf_trace.is_enabled() else 0.0
                 volume_scan.publish(project, staged, cancelled)
                 report['scan_ahead'] = volume_scan.public_replies(staged)
+                if perf_trace.is_enabled() and bg_timing['started'] is not None:
+                    bg_end = bg_timing['ended'] or time.perf_counter()
+                    ov_start = max(fg_started, bg_timing['started'])
+                    ov_end = min(fg_ended, bg_end)
+                    overlap_ms = max(0.0, (ov_end - ov_start) * 1000.0)
+                    perf_trace.record_event(
+                        'scan_ahead_overlap',
+                        wall_ms=(time.perf_counter() - fg_started) * 1000.0,
+                        elapsed_ms=(bg_end - bg_timing['started']) * 1000.0,
+                        wait_ms=join_wait_ms,
+                        overlap_ms=overlap_ms,
+                        count=len(staged),
+                        ok=True,
+                    )
             except Cancelled:
                 pass
             except (OSError, ValueError, RuntimeError) as exc:
