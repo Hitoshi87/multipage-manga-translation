@@ -1316,6 +1316,18 @@ var MTA = (function () {
             }
         } finally { app.displayDialogs=dialogs; }
     }
+    function hideUncleanedText(doc, layers) {
+        if (!layers.length) return;
+        // Photoshop can reveal a hidden layer when the layout review label
+        // renames it. Hide a separate group after all edits, just before save.
+        var review = doc.layerSets.add();
+        review.name = 'CẦN CLEAN THỦ CÔNG — CHỮ ẨN';
+        for (var i = layers.length - 1; i >= 0; i--) {
+            layers[i].move(review, ElementPlacement.INSIDE);
+            layers[i].visible = false;
+        }
+        review.visible = false;
+    }
     function saveCopy(doc, folder, base, exports, kind, savedFiles) {
         mkdir(folder);
         exports = exports || {};
@@ -1361,5 +1373,5 @@ var MTA = (function () {
         return savePsd ? psd : pdf;
     }
     return {letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
-            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
+            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();

@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from .engine import check_cancel,clean_overlay,read_image,save_image
+from .flat_ink import detect_heads, flat_ink_mask
 from .io import checked_mapping,read_json,validate_manifest
 from .text_recovery import outline_interior
 from .tone_screentone import restore_gradient, restore_screentone
@@ -58,8 +59,46 @@ def render(manifest_path,mapping,cancel=None,preview=False):
     overlay,result=clean_overlay(original,manifest,mapping,root,cancel)
     skipped=set(result['skipped']);regions={r['id']:r for r in manifest['regions']}
     selected = [m['id'] for m in mapping if m['clean'] and m['id'] in skipped
+                and regions[m['id']].get('detector') == 'ai_balloon'
+                and len(regions[m['id']].get('outline') or []) >= 3
                 and regions[m['id']].get('clean_method') != 'review_only'
                 and regions[m['id']].get('ocr_status') != 'unconfirmed']
+    flat_ids = []
+    heads = None
+    for rid in selected:
+        check_cancel(cancel)
+        region = regions[rid]
+        if (region.get('clean_method') != 'japanese_bubble_components'
+                or not set(region.get('warnings', ())).issubset({
+                    'Nền/chi tiết chưa đủ tin cậy', 'OCR có độ tin cậy thấp',
+                    'AI chưa đủ tin cậy: cần duyệt vùng', 'Mask chưa phủ hết chữ đã nhận diện'})):
+            continue
+        x, y, w, h = region['box']
+        mask_file = root/'masks'/f'{rid}.png'
+        if not mask_file.is_file():
+            continue
+        seed = cv2.imread(str(mask_file), cv2.IMREAD_GRAYSCALE)
+        if seed is None or seed.shape != (h, w):
+            continue
+        if heads is None:
+            heads = detect_heads(original)
+            if heads is None:
+                break
+        proof = flat_ink_mask(original, region, seed, heads)
+        if proof is None:
+            continue
+        active, paper = proof
+        if any(active[max(0, oy-y):min(h, oy+oh-y), max(0, ox-x):min(w, ox+ow-x)].any()
+               for other in regions.values() if other['id'] != rid
+               for ox, oy, ow, oh in [other['box']]
+               if ox < x+w and ox+ow > x and oy < y+h and oy+oh > y):
+            continue
+        patch = overlay[y:y+h, x:x+w]
+        patch[active, :3] = paper
+        patch[active, 3] = 255
+        flat_ids.append(rid)
+    restored_ids = set(flat_ids)
+    selected = [rid for rid in selected if rid not in restored_ids]
     risk=[];tone_ids=[];art_mask=np.zeros(original.shape[:2],np.uint8)
     if selected:
         check_cancel(cancel)
@@ -95,8 +134,8 @@ def render(manifest_path,mapping,cancel=None,preview=False):
         reconstructed=lama_clean(original,art_mask,cancel);active=(art_mask>0)&(overlay[:,:,3]==0)
         overlay[active,:3]=reconstructed[active];overlay[active,3]=255
     path=root/('trial_art_draft_overlay.png' if preview else 'art_draft_overlay.png');save_image(path,overlay)
-    restored_ids = set(tone_ids + risk)
-    return {'overlay':str(path),'applied':result['applied']+tone_ids+risk,'skipped':[x for x in result['skipped'] if x not in restored_ids],
+    restored_ids.update(tone_ids + risk)
+    return {'overlay':str(path),'applied':result['applied']+flat_ids+tone_ids+risk,'skipped':[x for x in result['skipped'] if x not in restored_ids],
             'blocked':{k:v for k,v in result['blocked'].items() if k not in restored_ids},
             'skip_reason_codes':{k:v for k,v in result.get('skip_reason_codes',{}).items() if k not in restored_ids},
             'art_inpaint_ids':risk,'tone_restore_ids':tone_ids,'review_required':True,'manifest':str(manifest_path)}

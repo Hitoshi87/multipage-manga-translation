@@ -764,6 +764,7 @@
                     s.cleanLayerCount = cleanLayers;
                     if (!cleanLayers) MTA.addOverlay(copy, result.overlay, (result.experimental || (result.art_inpaint_ids && result.art_inpaint_ids.length)) ? 'CLEAN AI PHỤC HỒI NỀN — CẦN KIỂM TRA' : undefined);
                 }
+                var hiddenCleanLayers=[];
                 if (!onlyClean) {
                     var group = copy.layerSets.add(); group.name = s.draft ? 'TYPESET — NHÁP CHƯA DUYỆT' : 'TYPESET — Tiếng Việt';
                     // Pass 1 (no layers kept): fit every bubble with a generous cap, then
@@ -815,9 +816,12 @@
                         if(s.draft && s.draftReview){for(var dri=0;dri<s.draftReview.length;dri++)if(s.draftReview[dri].region_id===region.id){var dr=s.draftReview[dri];if(dr.flags.length || dr.source_status!=='verified')textLayer.name='[NHÁP CẦN DUYỆT] '+textLayer.name;break;}}
                         var wasCleaned=false;
                         for(var cleanedIndex=0;cleanedIndex<result.applied.length;cleanedIndex++) if(result.applied[cleanedIndex]===region.id) wasCleaned=true;
+                        var clippedInk=result.ink_clipped_ids||[];
+                        for(var clippedIndex=0;clippedIndex<clippedInk.length;clippedIndex++) if(clippedInk[clippedIndex]===region.id) wasCleaned=false;
                         if (!wasCleaned && !alreadyClean.value) {
-                            textLayer.name = (result.experimental ? '[KIỂM TRA CLEAN AI — CHỮ HIỆN] ' : (s.visibleFallback ? '[CẦN CLEAN — CHỮ HIỆN] ' : '[CẦN CLEAN — CHỮ ẨN] ')) + textLayer.name;
-                            if (!s.visibleFallback && !result.experimental) textLayer.visible = false;
+                            textLayer.name = '[CẦN CLEAN — CHỮ ẨN] ' + textLayer.name;
+                            textLayer.visible = false;
+                            hiddenCleanLayers.push(textLayer);
                             s.manualText.push(region.id);
                         }
                         if(layoutFailed)textLayer.visible=false;
@@ -854,6 +858,7 @@
                 s.outputColorMode=String(copy.mode);s.outputColorProfile=null;
                 try { s.outputColorProfile=copy.colorProfileName; } catch (_) {}
                 if (!tick('Chuẩn bị lưu…', 95)) throw Error('Đã hủy trước khi lưu');
+                MTA.hideUncleanedText(copy, hiddenCleanLayers);
                 s.savedFiles = {};
                 var saved = save ? MTA.saveCopy(copy, outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
                 if(saved && !onlyClean){
@@ -1831,7 +1836,7 @@
                         rows[r].psd = s.savedFiles.psd || null; rows[r].pdf = s.savedFiles.pdf || null; rows[r].review_action = action;
                         rows[r].unmapped_translation_indexes = s.omittedTranslations;
                         rows[r].manual_text_ids = s.manualText; rows[r].clean_skipped = s.cleanResult.skipped;
-                        rows[r].visible_over_uncleaned = (s.visibleFallback || s.experimentalClean) ? s.manualText : [];
+                        rows[r].visible_over_uncleaned = [];
                         rows[r].layout_fallback = s.layoutFallback;
                         rows[r].clean_error = s.cleanError || null;
                         rows[r].experimental_clean = s.experimentalClean || null; rows[r].clean_quality = s.cleanResult.quality || null;

@@ -170,7 +170,10 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id):
         overlay=np.asarray(image.convert('RGBA')).copy()
     if overlay.shape[:2] != gray.shape:
         return {}
-    shapes={}; clipped={}
+    shapes={}; clipped={}; ink_clipped=[]
+    rgb = None
+    heads = None
+    restored = False
     for region in eligible:
         x,y,w,h=region['box'];rid=region['id']
         # Do not remove another region's pixels in overlapping detector boxes.
@@ -193,11 +196,38 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id):
             if y0<=yy<y1:
                 allowed[yy-y0,max(0,left-x0):min(x1-x0,right-x0)]=1
         target=overlay[y0:y1,x0:x1]
-        outside=(target[:,:,3]>0)&(allowed==0)
+        painted = target[:,:,3] > 0
+        outside = painted & (allowed == 0)
+        dark = gray[y0:y1,x0:x1] < 210
+        residual = outside | ((allowed > 0) & ~painted)
+        if (region.get('clean_method') == 'japanese_bubble_components'
+                and np.count_nonzero(residual & dark) >= 8):
+            # Lettering rows can shrink around the safe text box and clip a
+            # valid ink mask. Recheck the original pixels before retaining
+            # those glyphs, independently of the narrower lettering rows.
+            from .flat_ink import detect_heads, flat_ink_mask
+            if rgb is None:
+                with Image.open(root/'original.png') as image:
+                    rgb = np.asarray(image.convert('RGB'))
+                heads = detect_heads(rgb)
+            proof = flat_ink_mask(rgb, region, target[:,:,3], heads) if heads is not None else None
+            if proof is not None:
+                glyphs, paper = proof
+                outside &= ~glyphs
+                missing = glyphs & ~painted
+                if np.any(missing & dark):
+                    target[missing, :3] = paper
+                    target[missing, 3] = 255
+                    restored = True
         if outside.any():
+            if np.count_nonzero(outside & dark) >= 8:
+                ink_clipped.append(rid)
             clipped[rid]=int(outside.sum());target[outside]=0
-    if clipped:
+    if clipped or restored:
         Image.fromarray(overlay,'RGBA').save(overlay_path)
+    if clipped:
         result['geometry_clipped']=clipped
         result['review_ids']=list(dict.fromkeys(result.get('review_ids',[])+list(clipped)))
+    if ink_clipped:
+        result['ink_clipped_ids'] = ink_clipped
     return shapes
