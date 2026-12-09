@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import unittest
@@ -5,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from manga_ai.io import write_json
-from manga_ai.translation import service
+from manga_ai.translation import providers, service
 from manga_ai.translation.continuity import dialogue_memory, review
 
 
@@ -36,8 +37,8 @@ class ContinuityTests(unittest.TestCase):
         def provider(profile, system, payload):
             self.assertIn('A nói với B', system)
             if 'draft_translations' in payload:
-                self.assertEqual(profile['retries'], 0)
-                self.assertLessEqual(profile['timeout'], 90)
+                self.assertEqual(profile['retries'], 1)
+                self.assertEqual(profile['timeout'], 120)
                 raw, _ = self.answer(payload, 'Tôi chào cậu.')
                 return raw, {'usage': {'prompt_tokens': 20, 'completion_tokens': 4, 'total_tokens': 24}}
             raw, _ = self.answer(payload, flags=['ambiguous_reference'])
@@ -52,6 +53,56 @@ class ContinuityTests(unittest.TestCase):
         self.assertIn('address_terms_changed', row['qa_warnings'])
         self.assertIn('needs_review', row['flags'])
         self.assertEqual(data['attempts'][-1]['usage'], {'prompt_tokens': 30, 'completion_tokens': 9, 'total_tokens': 39})
+
+    def test_timeout_retries_once_without_images_or_ledger_and_with_half_the_memory(self):
+        target = {'id': 'a', 'jp': 'こんにちは'}
+        draft = [{'id': 'a', 'vi': 'Chào.', 'flags': []}]
+        image = {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,YQ=='}}
+        profile = {**service.load(self.project)['profiles'][-1]['values'], '_vision_images': [image]}
+        payload = {'segments': [target], 'image_context': [{'id': 'a'}], 'causal_ledger': {'terms': ['x']},
+                   'dialogue_memory': [{'id': str(i)} for i in range(4)]}
+        calls = []
+
+        def respond(request, timeout):
+            content = json.loads(request.data)['messages'][-1]['content']
+            calls.append(content)
+            if len(calls) == 1:
+                self.assertEqual(timeout, 120)
+                raise TimeoutError('mock timeout')
+            raw, _ = self.answer(payload, 'Xin chào.')
+            return io.BytesIO(json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': raw}}],
+                                          'usage': {'prompt_tokens': 12, 'completion_tokens': 4}}).encode())
+
+        with patch.object(providers, 'find_key', return_value=('mock-key', 'test')), \
+                patch.object(providers, 'urlopen', side_effect=respond):
+            rows, meta = review(profile, 'system', payload, draft, [target], service.call_provider)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], image)
+        self.assertIn('image_context', json.loads(calls[0][0]['text']))
+        fallback = json.loads(calls[1])
+        self.assertNotIn('image_context', fallback)
+        self.assertNotIn('causal_ledger', fallback)
+        self.assertEqual(fallback['dialogue_memory'], [{'id': '2'}, {'id': '3'}])
+        self.assertEqual(fallback['draft_translations'], draft)
+        self.assertEqual(rows[0]['vi'], 'Xin chào.')
+        self.assertEqual(meta['status'], 'completed')
+        self.assertIn('hết thời gian', meta['retry_error'])
+        self.assertFalse(meta['usage_complete'])
+
+    def test_invalid_json_then_timeout_keeps_draft_and_records_both_errors(self):
+        target = {'id': 'a', 'jp': 'こんにちは'}
+        rows = [{'id': 'a', 'vi': 'Chào.', 'flags': []}]
+        usage = {'prompt_tokens': 10, 'completion_tokens': 2}
+        payload = {'segments': [target]}
+        with patch.object(service, 'call_provider', side_effect=[('{', {'usage': usage}), TimeoutError('timed out')]) as call:
+            revised, meta = review({}, 'system', payload, rows, [target], call)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(meta['status'], 'failed')
+        self.assertEqual(meta['retry_error'], 'Invalid translation JSON')
+        self.assertEqual(meta['error'], 'timed out')
+        self.assertEqual(meta['usage'], usage)
+        self.assertEqual(revised[0]['vi'], 'Chào.')
+        self.assertIn('dialogue_review_failed', revised[0]['_qa_warnings'])
 
     def test_failed_review_keeps_the_draft_and_resume_does_not_pay_again(self):
         run = service.prepare(self.project)['data']

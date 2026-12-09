@@ -574,7 +574,15 @@ def resume_or_prepare(path):
     return prepare(path)
 
 
-def run_group(path, run_id, group_id, cancel=None):
+REREVIEW_STATUSES = frozenset({'failed', 'skipped_input_limit'})
+
+
+def dialogue_review_status(group):
+    attempts = group.get('attempts', [])
+    return attempts[-1].get('dialogue_review', {}).get('status') if attempts else None
+
+
+def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
     from .grouping import completed_before, payload_for_group, prior_readings, reading_order
     from .ledger import causal_ledger
     from .prompts import LEDGER_OUTPUT, VISION_LABELS
@@ -584,11 +592,27 @@ def run_group(path, run_id, group_id, cancel=None):
     if not run: raise ValueError('Không tìm thấy run')
     group = next((g for g in run['groups'] if g['id']==group_id),None)
     if not group: raise ValueError('Không tìm thấy nhóm')
-    if group['status']=='completed': return envelope('translation','completed',group,job_id=run_id)
+    previous_group = None
+    repaired_rows = {}
+    if rereview_only:
+        if group['status'] != 'completed' or dialogue_review_status(group) not in REREVIEW_STATUSES:
+            raise ValueError('Nhóm không có lượt rà lỗi hoặc bị bỏ qua')
+        if any(row.get('status') == 'human_approved' or row.get('lettering_status') == 'human_approved'
+               or any(edit.get('reason') not in ('slip_retry', 'quote_retry') for edit in row.get('history', []))
+               for row in group['results']):
+            raise ValueError('Nhóm đã có bản dịch được chỉnh sửa hoặc duyệt')
+        repaired_rows = {row['id']: row for row in group['results'] if row.get('history')}
+        previous_group = group
+        group = {**group, 'status': 'pending'}
+    elif group['status']=='completed':
+        return envelope('translation','completed',group,job_id=run_id)
     if not run.get('compiled_system'):
         raise ValueError('Lượt cũ chưa lưu prompt; tạo lượt dịch mới để giữ đúng provenance')
     profile_record = effective_profile(state, run)
     profile = profile_record['values']
+    if rereview_only and (run.get('translation_quality_version', 0) < 4 or
+                          not profile.get('dialogue_review') or profile_record['revision'] != run['profile_revision']):
+        raise ValueError('Lượt dịch hoặc profile không hỗ trợ rà lại từ bản nháp đã lưu')
     current, positions = reading_order(state)
     if any(not same_source(t,current.get(t['id'])) for t in group['targets'] + group['context']):
         raise ValueError('Nguồn đã thay đổi; tạo run mới')
@@ -666,6 +690,8 @@ def run_group(path, run_id, group_id, cancel=None):
             cached=cached_draft(path,run,group,draft_signature)
         if cached:
             raw,meta=cached['raw_response'],cached['metadata']
+        elif rereview_only:
+            raise ValueError('Không có bản nháp đã lưu khớp chữ ký payload')
         else:
             raw, meta = call_provider(call_profile, run['compiled_system'], payload)
         draft_seconds=time.monotonic()-started_draft
@@ -674,6 +700,12 @@ def run_group(path, run_id, group_id, cancel=None):
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
         meta['draft_seconds']=draft_seconds
+        if rereview_only:
+            # Retain the first draft's cost in the original attempt.
+            meta.pop('usage', None)
+            meta.pop('latency_ms', None)
+            meta['draft_seconds'] = 0
+            meta['rereview_only'] = True
         if cached:meta['draft_reused']=True
         elif run.get('translation_quality_version',0)>=4:
             try:save_draft(path,run,group,draft_signature,raw,meta)
@@ -685,9 +717,10 @@ def run_group(path, run_id, group_id, cancel=None):
             meta['review_seconds']=time.monotonic()-started_review
             meta['review_scope']='meaning_naturalness_address' if run.get('translation_quality_version',0)>=4 else 'address'
             meta['dialogue_review']=review_meta
-            required_usage=[meta.get('usage') or {}]
+            required_usage=[] if rereview_only else [meta.get('usage') or {}]
             if review_meta['status']!='skipped_input_limit':required_usage.append(review_meta.get('usage') or {})
-            meta['usage_complete']=all(type(usage.get(key)) is int for usage in required_usage for key in ('prompt_tokens','completion_tokens'))
+            meta['usage_complete']=review_meta.get('usage_complete', True) and all(
+                type(usage.get(key)) is int for usage in required_usage for key in ('prompt_tokens','completion_tokens'))
             meta['usage']=combined_usage(meta.get('usage'),review_meta.get('usage'))
         if payload.get('dialogue_memory'):
             meta['dialogue_memory_ids']=[t['id'] for t in payload['dialogue_memory']]
@@ -744,7 +777,11 @@ def run_group(path, run_id, group_id, cancel=None):
             raise ValueError('Nguồn hoặc profile đã thay đổi trong khi dịch')
         run=next(r for r in latest['runs'] if r['id']==run_id)
         group=next(g for g in run['groups'] if g['id']==group_id)
-        if group['status']=='completed': return envelope('translation','completed',group,job_id=run_id)
+        if rereview_only:
+            if group != previous_group:
+                raise ValueError('Nhóm đã thay đổi trong khi rà lại')
+        elif group['status']=='completed':
+            return envelope('translation','completed',group,job_id=run_id)
         if run['profile_revision'] != revision or run['compiled_system_revision'] != prompt_revision:
             raise ValueError('Nguồn hoặc profile đã thay đổi trong khi dịch')
         if run.get('translation_quality_version',0)>=3:
@@ -759,6 +796,16 @@ def run_group(path, run_id, group_id, cancel=None):
             current_readings = prior_readings(latest, run, group)
             if any(reading not in current_readings for reading in payload['prior_readings']):
                 raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
+        attempt = {'at': now(), 'status': 'completed', **meta, 'model_requested': profile['model'],
+                   'provider': profile['base_url'], 'profile_revision': revision,
+                   'prompt_revision': prompt_revision, 'output_valid': True}
+        usage=meta.get('usage') or {}
+        if meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
+            attempt['estimated_cost']=(usage['prompt_tokens']*profile['input_price_per_million']+usage['completion_tokens']*profile['output_price_per_million'])/1000000
+        group['attempts'].append(attempt)
+        if rereview_only and review_meta['status'] != 'completed':
+            save(path, latest)
+            return envelope('translation', 'review_required', group, job_id=run_id)
         group['results']=[{'id':r['id'],'semantic_translation':r['vi'],'draft_translation':draft_text[r['id']],'flags':r['flags'],
                            **({'provider_translation':r['_provider_translation'],'text_adjustments':r['_text_adjustments']} if '_provider_translation' in r else {}),
                            **({'source_evidence':{**r['source_evidence'],'status':'proposed','origin':'vision_model','source_id':r['id']}} if mode!='off' and 'source_evidence' in r else {}),
@@ -769,16 +816,23 @@ def run_group(path, run_id, group_id, cancel=None):
                            'source_revision':t['source_revision'],
                            **({'source_status':t['source_status']} if 'source_status' in t else {}),
                            **({'segment_version':t['segment_version']} if 'segment_version' in t else {})} for t,r in zip(group['targets'],rows)]
+        if repaired_rows:
+            review_meta['retained_repair_ids'] = list(repaired_rows)
+            review_meta['changed_ids'] = [sid for sid in review_meta['changed_ids'] if sid not in repaired_rows]
+            for index, result in enumerate(group['results']):
+                repaired = repaired_rows.get(result['id'])
+                if repaired:
+                    warnings = [warning for warning in repaired.get('qa_warnings', [])
+                                if warning not in ('dialogue_review_failed', 'dialogue_review_skipped')]
+                    group['results'][index] = {**repaired, 'qa_warnings': warnings}
+                    rows[index] = {'id': repaired['id'], 'vi': repaired['semantic_translation'], 'flags': repaired['flags']}
         final_terms = ledger_terms({'terms': [{'jp': note['jp'], 'vi': note['vi']} for note in notes]},
                                    group['targets'], rows)
         if final_terms:
             group['causal_ledger'] = {'terms': final_terms}
-        group['status']='completed';group['attempts'].append({'at':now(),'status':'completed',**meta,
-                                  'model_requested':profile['model'],'provider':profile['base_url'],
-                                  'profile_revision':revision,'prompt_revision':prompt_revision,'output_valid':True})
-        usage=meta.get('usage') or {}
-        if meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
-            group['attempts'][-1]['estimated_cost']=(usage['prompt_tokens']*profile['input_price_per_million']+usage['completion_tokens']*profile['output_price_per_million'])/1000000
+        elif rereview_only:
+            group.pop('causal_ledger', None)
+        group['status']='completed'
         save(path,latest)
         if run.get('translation_quality_version',0)>=4:
             try:

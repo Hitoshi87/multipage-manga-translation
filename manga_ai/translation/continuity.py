@@ -1,9 +1,11 @@
 """Bounded past dialogue and an optional second translation consistency pass."""
 import json
 from pathlib import Path
+import time
 
 from .dialogue import ADDRESS
 from .grouping import completed_before, reading_order
+from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError
 from .qa import validate_response
 
 REVIEW_INSTRUCTION = '''DIALOGUE CONSISTENCY REVIEW:
@@ -82,6 +84,16 @@ def _warn(rows, code):
             row['_qa_warnings'].append(code)
 
 
+def _compact_review(profile, payload):
+    compact_profile = {key: value for key, value in profile.items() if key != '_vision_images'}
+    compact_payload = {key: value for key, value in payload.items()
+                       if key not in {'image_context', 'causal_ledger', 'dialogue_memory'}}
+    memory = payload.get('dialogue_memory', [])
+    if len(memory) >= 2:
+        compact_payload['dialogue_memory'] = memory[-(len(memory) // 2):]
+    return compact_profile, compact_payload
+
+
 INTEGRATED_REVIEW = '''INTEGRATED JAPANESE–VIETNAMESE EDIT:
 This pass replaces the address-only review; do not add another API round.
 First establish what each Japanese target means independently of its Vietnamese draft.
@@ -97,7 +109,7 @@ Return the existing translations JSON, with all target IDs in order and no comme
 
 
 def review(profile, system, payload, rows, targets, call, cancel=None, integrated=False):
-    """One bounded review call. A failure retains the draft and exposes a review warning."""
+    """Retry timeout or invalid JSON once with less context; keep the draft on failure."""
     check = lambda: cancel and Path(cancel).exists()
     if check():
         raise ValueError('Đã hủy')
@@ -105,6 +117,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     if integrated:
         review_system += '\n\n' + INTEGRATED_REVIEW
     review_payload = {**payload, 'draft_translations': [{'id': r['id'], 'vi': r['vi'], 'flags': r['flags']} for r in rows]}
+    review_profile = {**profile, 'timeout': min(max(int(profile.get('timeout', 90)), 120), 180),
+                      'retries': 1}
     limit = int(profile.get('max_input_chars', 24000))
     def fits():
         return len(review_system) + len(json.dumps(review_payload, ensure_ascii=False)) <= limit
@@ -116,19 +130,53 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     if not fits():
         review_payload.pop('causal_ledger', None)
     if not fits():
+        review_profile, review_payload = _compact_review(review_profile, review_payload)
+    if not fits():
         _warn(rows, 'dialogue_review_skipped')
         return rows, {'status': 'skipped_input_limit', 'changed_ids': []}
-    meta = {}
-    try:
-        raw, meta = call({**profile, 'timeout': min(int(profile.get('timeout', 90)), 90), 'retries': 0}, review_system, review_payload)
+    deadline = time.monotonic() + API_DEADLINE_SECONDS
+    first_error = None
+    usage = {}
+    usage_complete = True
+    for attempt in range(review_profile['retries'] + 1):
+        meta = {}
+        error = None
+        retryable = False
+        try:
+            # Reserve part of the transport budget for the smaller request.
+            attempt_deadline = deadline - 20 if attempt == 0 else deadline
+            raw, meta = call({**review_profile, '_review_deadline': attempt_deadline}, review_system, review_payload)
+        except Exception as exc:
+            meta = getattr(exc, 'metadata', None) or {}
+            error = exc
+            retryable = isinstance(exc, (TimeoutError, ProviderTimeoutError, ProviderJSONError)) or (
+                isinstance(exc, ProviderResponseError) and meta.get('finish_reason') == 'length')
+        else:
+            try:
+                revised = validate_response(raw, targets)
+            except (ValueError, TypeError) as exc:
+                error = exc
+                retryable = True
         if check():
-            raise ValueError('Đã hủy')
-        revised = validate_response(raw, targets)
-    except Exception as exc:
-        if check():
-            raise ValueError('Đã hủy') from exc
-        _warn(rows, 'dialogue_review_failed')
-        return rows, {**(getattr(exc, 'metadata', None) or meta or {}), 'status': 'failed', 'error': str(exc)[:300], 'changed_ids': []}
+            raise ValueError('Đã hủy') from error
+        meta = dict(meta or {})
+        reported = meta.get('usage') or {}
+        usage = combined_usage(usage, reported)
+        usage_complete = usage_complete and all(type(reported.get(key)) is int
+                                                for key in ('prompt_tokens', 'completion_tokens'))
+        if first_error:
+            meta['retry_error'] = first_error
+            if usage:
+                meta['usage'] = usage
+            meta['usage_complete'] = usage_complete
+        if error is None:
+            break
+        reason = str(error) or type(error).__name__
+        if not retryable or attempt == review_profile['retries']:
+            _warn(rows, 'dialogue_review_failed')
+            return rows, {**meta, 'status': 'failed', 'error': reason[:300], 'changed_ids': []}
+        first_error = reason[:300]
+        review_profile, review_payload = _compact_review(review_profile, review_payload)
     changed = []
     for old, new in zip(rows, revised):
         new['flags'] = list(dict.fromkeys(old['flags'] + new['flags']))
