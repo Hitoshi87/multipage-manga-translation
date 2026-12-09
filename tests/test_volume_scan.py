@@ -167,14 +167,44 @@ class VolumeScanTests(unittest.TestCase):
         self.assertTrue(second['done'])
         self.assertEqual(calls,['001.jpg','001.jpg','002.jpg'])
 
-    def test_gray_and_rotated_jpegs_keep_photoshop_conversion(self):
+    def test_mixed_gray_and_rgb_jpeg_batch_preserves_photoshop_checkpoint(self):
+        gray, rgb = self.entries[:2]
+        Image.new('L', (80, 100), 100).save(gray['input'])
+        self.assertFalse(volume_scan.can_scan(gray['input']))
+        self.assertTrue(volume_scan.can_scan(rgb['input']))
+
+        with patch.object(volume_scan, 'analyse', side_effect=self.fake_analyse) as analyse:
+            result = self.dispatch('scan_and_ocr_batch', pages=[gray, rgb], settings=self.settings)
+        self.assertEqual([p['status'] for p in result['pages']], ['fallback', 'ready'])
+        analyse.assert_called_once()
+        pages = service.load(self.project)['pages']
+        self.assertEqual([p['page_id'] for p in pages], [rgb['page_id']])
+        self.assertEqual(pages[0]['source_jpeg']['path'], str(Path(rgb['input']).resolve()))
+
+        # Simulate the earlier Photoshop snapshot workflow for the gray page.
+        legacy = self.root / 'photoshop'
+        legacy.mkdir()
+        snapshot = legacy / 'snapshot.png'
+        Image.new('RGB', (80, 100), (119, 119, 119)).save(snapshot)
+        saved = self.fake_analyse(snapshot, legacy, cancel=None, skip_tesseract=True,
+                                  **self.settings)
+        service.index_page(self.project, saved['manifest'], gray['page_id'], gray['ordinal'])
+        segment = service.load(self.project)['pages'][0]['segments'][0]
+        service.edit_source(self.project, segment['id'], '編集者の修正', verified=True)
+        checkpoint = self.project.read_bytes()
+        with patch.object(volume_scan, 'analyse') as analyse:
+            result = self.dispatch('scan_and_ocr_batch', pages=[gray, rgb], settings=self.settings)
+        self.assertEqual([p['status'] for p in result['pages']], ['fallback', 'ready'])
+        analyse.assert_not_called()
+        self.assertEqual(self.project.read_bytes(), checkpoint)
+
+    def test_rotated_rgb_jpeg_keeps_photoshop_conversion(self):
         exif = Image.Exif()
         exif[274] = 6
         Image.new('RGB',(80,100),'white').save(self.entries[0]['input'], exif=exif)
-        Image.new('L',(80,100),100).save(self.entries[1]['input'])
         with patch.object(volume_scan,'analyse') as analyse:
-            result = self.dispatch('scan_and_ocr_batch', pages=self.entries[:2], settings=self.settings)
-        self.assertEqual([page['status'] for page in result['pages']],['fallback','fallback'])
+            result = self.dispatch('scan_and_ocr_batch', pages=self.entries[:1], settings=self.settings)
+        self.assertEqual([page['status'] for page in result['pages']],['fallback'])
         analyse.assert_not_called()
 
 
