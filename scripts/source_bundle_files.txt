@@ -172,6 +172,7 @@ scripts/dialogue_policy.jsxinc
 scripts/download_models.py
 scripts/json.jsxinc
 scripts/lettering_styles.jsxinc
+scripts/prepare_rc_editor_demo.py
 scripts/redraw_tools.jsxinc
 scripts/repair.jsxinc
 scripts/setup_ai.py
@@ -273,6 +274,7 @@ tests/test_photoshop_translation_import.js
 tests/test_preflight.py
 tests/test_post_overnight_integration.py
 tests/test_project_lock.py
+tests/test_rc_editor.py
 tests/test_reference_alignment.py
 tests/test_region_layers.js
 tests/test_regional_ocr.py
@@ -336,4 +338,5 @@ tests/test_worker_daemon.py
 tests/test_worker_heartbeat.py
 tests/test_xlsx_import.py
 tools/eval_pages.json
+tools/rc_editor.py
 tools/rereview_failed.py

@@ -15,7 +15,7 @@ FACT_TYPES = frozenset({
     'character', 'alias', 'title', 'role', 'term', 'glossary',
     'relationship', 'address', 'event', 'scene', 'chapter_summary',
 })
-APPROVAL_STATES = frozenset({'proposed', 'approved', 'revoked'})
+APPROVAL_TRANSITIONS = {'approved': 'proposed', 'rejected': 'proposed', 'revoked': 'approved'}
 SCHEMA_VERSION = 2
 
 
@@ -237,15 +237,34 @@ class SeriesMemory:
 
         return self._change('propose', fields, apply=apply, **change)
 
+    def revise_proposal(self, fact_id, value, known_from, valid_from, valid_until, **change):
+        """Edit an existing proposal without changing evidence or approval status."""
+        _text(value)
+        if valid_until is not None and valid_until <= valid_from:
+            raise ValueError('Invalid effective interval')
+        fields = (value, known_from.key(), valid_from.key(), valid_until.key() if valid_until else None)
+
+        def apply(revision):
+            result = self.db.execute(
+                """UPDATE facts SET value=?,known_from=?,valid_from=?,valid_until=?,revision=?
+                   WHERE id=? AND status='proposed'
+                   AND evidence_id IN (SELECT id FROM evidence WHERE active=1 AND position<=?)""",
+                (*fields, revision, fact_id, fields[1]),
+            )
+            if result.rowcount != 1:
+                raise MemoryConflict('Proposal cannot be edited at this evidence revision')
+
+        return self._change('revise_proposal', (fact_id, *fields), apply=apply, **change)
+
     def decide(self, fact_id, status, **change):
-        if status not in APPROVAL_STATES - {'proposed'}:
-            raise ValueError('An editor must explicitly approve or revoke a fact')
+        if status not in APPROVAL_TRANSITIONS:
+            raise ValueError('An editor must explicitly approve, reject or revoke a fact')
 
         def apply(revision):
             result = self.db.execute(
                 """UPDATE facts SET status=?,revision=? WHERE id=? AND status=?
                    AND evidence_id IN (SELECT id FROM evidence WHERE active=1)""",
-                (status, revision, fact_id, 'proposed' if status == 'approved' else 'approved'),
+                (status, revision, fact_id, APPROVAL_TRANSITIONS[status]),
             )
             if result.rowcount != 1:
                 raise MemoryConflict('Fact decision no longer applies')
