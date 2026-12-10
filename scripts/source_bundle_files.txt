@@ -36,6 +36,7 @@ docs/runtime/hardware.md
 docs/runtime/installation.md
 docs/runtime/integrated_review.md
 docs/runtime/lettering_styles.md
+docs/runtime/upgrade-status.md
 docs/validation/1107_flat_field.md
 docs/validation/1109_worker_liveness.md
 docs/validation/photoshop-smoke.example.json

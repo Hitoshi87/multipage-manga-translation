@@ -213,6 +213,8 @@ Kết quả đã thử trên mẫu truyện thật và Photoshop CMYK; chưa có
 
 ## 11. Phát triển, kiểm thử, đóng gói
 
+[Bàn giao nâng cấp và các lỗi còn mở](docs/runtime/upgrade-status.md)
+
 ```sh
 python -m unittest discover -s tests -q
 node tests/test_windows_launcher.js
