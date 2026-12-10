@@ -226,8 +226,19 @@ def scan_and_ocr_batch(project, entries, settings, cancel=None):
     return {'pages':volume_scan.public_replies([known[entry['page_id']] for entry in entries])}
 
 
+def _scan_ahead_memory_blocked(pressure, *, check_memory_pressure: bool = True) -> str | None:
+    if pressure and Path(pressure).exists():
+        return 'pressure_file'
+    if check_memory_pressure:
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB:
+            return 'daemon_rss'
+        if system_memory_tight(15):
+            return 'system_memory'
+    return None
+
+
 def with_scan_ahead(project, plan, window_end, cancel, translate):
-    """Overlap one private scan with the last API group, then join before releasing the lock."""
+    """Overlap one private bounded scan with the last API group, then join before releasing the lock."""
     from concurrent.futures import ThreadPoolExecutor
     from . import volume_scan
     from .engine import Cancelled
@@ -237,9 +248,46 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
     if type(window_end) is not int or any(not window_end < e['ordinal'] <= window_end+4 for e in entries):
         raise ValueError('Chỉ được chuẩn bị tối đa bốn trang ngay sau cửa sổ dịch hiện tại')
     pressure = plan.get('pressure')
+    check_memory = plan.get('check_memory_pressure', True) is not False
+    blocked_reason = _scan_ahead_memory_blocked(pressure, check_memory_pressure=check_memory)
+    if blocked_reason is not None:
+        if perf_trace.is_enabled():
+            perf_trace.record_event('scan_ahead_skipped', stage_name=blocked_reason, count=0, ok=True)
+        return translate(None)
+
+    has_snapshot = any(entry.get('input_kind') == 'snapshot' for entry in entries)
+    default_max_items = volume_scan.DEFAULT_SCAN_AHEAD_MAX_ITEMS if has_snapshot else 4
+    max_items = plan.get('max_items', default_max_items)
+    if type(max_items) is not int or not 1 <= max_items <= 4:
+        raise ValueError('Giới hạn hàng đợi scan-ahead không hợp lệ')
+    byte_budget = plan.get('max_decoded_bytes', volume_scan.DEFAULT_SCAN_AHEAD_BYTE_BUDGET)
+    if type(byte_budget) is not int or byte_budget < 1:
+        raise ValueError('Ngân sách byte giải mã scan-ahead không hợp lệ')
+
     known = {p['page_id'] for p in service.load(project)['pages']}
-    entries = [entry for entry in entries if entry['page_id'] not in known and volume_scan.can_scan(entry['input'])]
+    admitted = []
+    queued_bytes = 0
+    budget_skipped = 0
+    for entry in entries:
+        if len(admitted) >= max_items:
+            break
+        if entry['page_id'] in known:
+            continue
+        if not volume_scan.can_scan_entry(entry):
+            continue
+        probe_path = entry['snapshot'] if entry.get('input_kind') == 'snapshot' else entry['input']
+        info = volume_scan.estimate_decoded_bytes(probe_path, channels=4)
+        if info is None:
+            continue
+        if queued_bytes + info['decoded_bytes'] > byte_budget:
+            budget_skipped += 1
+            break
+        admitted.append(entry)
+        queued_bytes += info['decoded_bytes']
+    entries = admitted
     if not entries:
+        if perf_trace.is_enabled() and budget_skipped:
+            perf_trace.record_event('scan_ahead_skipped', stage_name='byte_budget', count=budget_skipped, ok=True)
         return translate(None)
     stop = threading.Event()
 
@@ -263,6 +311,8 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
         def start():
             nonlocal future
             if future is None and not cancelled():
+                if _scan_ahead_memory_blocked(pressure, check_memory_pressure=check_memory) is not None:
+                    return
                 # The API is the only foreground work during prefetch.
                 # Release clean/inpaint models before the private scan.
                 release_models(keep_stage='scan')
@@ -293,6 +343,7 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
                         elapsed_ms=(bg_end - bg_timing['started']) * 1000.0,
                         wait_ms=join_wait_ms,
                         overlap_ms=overlap_ms,
+                        bytes=queued_bytes,
                         count=len(staged),
                         ok=True,
                     )

@@ -942,6 +942,77 @@
                 detector:aiDetector.value?'ai':'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'),
                 detail:['standard','multiscale','koharu'][detailChoice.selection.index],engine:selectedEngine(),ui_version:MTA.uiVersion};
         }
+        function cleanupAheadScratch(folder){
+            if(!folder || !folder.exists)return;
+            try{
+                var items=folder.getFiles();
+                for(var i=0;i<items.length;i++){
+                    if(items[i] instanceof Folder)cleanupAheadScratch(items[i]);
+                    else try{items[i].remove();}catch(_){}
+                }
+                folder.remove();
+            }catch(_){}
+        }
+        function buildScanAheadPlan(sources,nextIndices,cfg,loadProjectFn){
+            var aheadJpegs=jpegInputs(sources,nextIndices);
+            if(!aheadJpegs.length)return {plan:null,scratch:null};
+            var useSnapshot=!!(cfg.snapshotScanAhead || (typeof MTA!=='undefined' && MTA.snapshotScanAheadEnabled));
+            if(!useSnapshot)return {plan:{pages:aheadJpegs,settings:jpegScanSettings(),pressure:cfg.pressureFile||null},scratch:null};
+            var known={},data=null,i;
+            try{data=loadProjectFn();}catch(_){}
+            if(data && data.pages)for(i=0;i<data.pages.length;i++)known['$'+data.pages[i].page_id]=true;
+            var pending=[],paths=[];
+            for(i=0;i<aheadJpegs.length;i++){
+                if(!known['$'+aheadJpegs[i].page_id]){pending.push(aheadJpegs[i]);paths.push(aheadJpegs[i].input);}
+            }
+            if(!pending.length)return {plan:null,scratch:null};
+            var inspected=null;
+            try{inspected=rpc({operation:'inspect_input_memory',paths:paths,requested_channels:3}).items;}catch(_){inspected=null;}
+            if(!inspected || inspected.length!==pending.length)
+                return {plan:{pages:pending,settings:jpegScanSettings(),pressure:cfg.pressureFile||null},scratch:null};
+            var maxItems=(typeof cfg.snapshotScanAheadMaxItems==='number' && cfg.snapshotScanAheadMaxItems>=1 && cfg.snapshotScanAheadMaxItems<=4)?Math.floor(cfg.snapshotScanAheadMaxItems):1;
+            var byteBudget=(typeof cfg.snapshotScanAheadByteBudget==='number' && cfg.snapshotScanAheadByteBudget>0)?Math.floor(cfg.snapshotScanAheadByteBudget):(128*1024*1024);
+            var planned=[],queuedBytes=0,scratch=null;
+            for(i=0;i<pending.length && planned.length<maxItems;i++){
+                if(cfg.pressureFile && (new File(cfg.pressureFile)).exists)break;
+                var entry=pending[i],meta=inspected[i];
+                if(!meta || meta.unknown || meta.heavy)continue;
+                var estBytes=(Number(meta.width)||0)*(Number(meta.height)||0)*4;
+                if(!estBytes || queuedBytes+estBytes>byteBudget)break;
+                if(meta.direct_jpeg===true){
+                    planned.push(entry);queuedBytes+=estBytes;continue;
+                }
+                var snapDoc=null;
+                try{
+                    if(!scratch)scratch=MTA.mkdir(root.fsName+'/work/pages/.snap_ahead_'+MTA.unique());
+                    var sub=MTA.mkdir(scratch.fsName+'/'+entry.ordinal);
+                    var openTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_open',{page_id:entry.page_id,stage_name:'scan_ahead_snapshot'}):null;
+                    snapDoc=app.open(sources[entry.ordinal-1]);
+                    if(openTok)MTA.perf.end(openTok,{ok:true});
+                    var w=Math.round(snapDoc.width.as('px')),h=Math.round(snapDoc.height.as('px'));
+                    var modeName=String(snapDoc.mode||'');
+                    var profileName='';
+                    try{profileName=String(snapDoc.colorProfileName||'');}catch(_){}
+                    var snapFile=MTA.snapshot(snapDoc,sub);
+                    planned.push({
+                        input:entry.input,page_id:entry.page_id,ordinal:entry.ordinal,
+                        input_kind:'snapshot',snapshot:snapFile.fsName,size:[w,h],
+                        orientation:meta.orientation||1,color_mode:modeName,color_profile:profileName
+                    });
+                    queuedBytes+=estBytes;
+                }catch(_){
+                    // Skip failed snapshot cleanly; foreground sequential scan handles this page.
+                }finally{
+                    if(snapDoc){
+                        var closeTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{page_id:entry.page_id,stage_name:'scan_ahead_snapshot'}):null;
+                        try{snapDoc.close(SaveOptions.DONOTSAVECHANGES);}catch(_){}
+                        if(closeTok)MTA.perf.end(closeTok,{ok:true});
+                    }
+                }
+            }
+            if(!planned.length){cleanupAheadScratch(scratch);return {plan:null,scratch:null};}
+            return {plan:{pages:planned,settings:jpegScanSettings(),pressure:cfg.pressureFile||null,max_items:maxItems,max_decoded_bytes:byteBudget},scratch:scratch};
+        }
         function runVolume(cfg){
             var project=cfg.project;cfg.label=cfg.label||'';
             var oldWorkerScope=activeWorkerScope;activeWorkerScope=project;
@@ -1093,22 +1164,28 @@
                 // park groups that keep failing; the bridge watches worker liveness between slices.
                 // Cast extraction is not injected automatically: its first-page
                 // lookahead can disclose future information to earlier groups.
-                var run=null,report=null;
-                do{
-                    if(!tick(cfg.label+'Dịch tự động'+(report?': '+report.completed+'/'+report.total+' nhóm':'…'),30))throw Error('Đã hủy');
-                    var autoRequest={operation:'translation_autopilot',project:project,budget_seconds:140};
-                    if(cfg.streamLimit){autoRequest.max_page_ordinal=cfg.streamLimit;autoRequest.max_groups=1;autoRequest.max_slice_attempts=1;}
-                    if(cfg.ordered){
-                        autoRequest.ordered=true;
-                        if(!scanYield && cfg.nextScanIndices && !(cfg.pressureFile && (new File(cfg.pressureFile)).exists)){
-                            var aheadJpegs=jpegInputs(sources,cfg.nextScanIndices);
-                            if(aheadJpegs.length)autoRequest.scan_ahead={pages:aheadJpegs,settings:jpegScanSettings(),pressure:cfg.pressureFile||null};
+                var run=null,report=null,aheadPrepared={plan:null,scratch:null};
+                if(cfg.ordered && !scanYield && cfg.nextScanIndices && !(cfg.pressureFile && (new File(cfg.pressureFile)).exists)){
+                    aheadPrepared=buildScanAheadPlan(sources,cfg.nextScanIndices,cfg,loadProject);
+                }
+                try{
+                    do{
+                        if(!tick(cfg.label+'Dịch tự động'+(report?': '+report.completed+'/'+report.total+' nhóm':'…'),30))throw Error('Đã hủy');
+                        var autoRequest={operation:'translation_autopilot',project:project,budget_seconds:140};
+                        if(cfg.streamLimit){autoRequest.max_page_ordinal=cfg.streamLimit;autoRequest.max_groups=1;autoRequest.max_slice_attempts=1;}
+                        if(cfg.ordered){
+                            autoRequest.ordered=true;
+                            if(aheadPrepared.plan && !(cfg.pressureFile && (new File(cfg.pressureFile)).exists)){
+                                autoRequest.scan_ahead=aheadPrepared.plan;
+                            }
                         }
-                    }
-                    if(run)autoRequest.run_id=run.id; else autoRequest.retry_parked=true;
-                    report=rpc(autoRequest);run={id:report.run_id};
-                    if(report.auto_excluded)autoExcluded=report.auto_excluded.count;
-                }while(!report.done && !report.aborted);
+                        if(run)autoRequest.run_id=run.id; else autoRequest.retry_parked=true;
+                        report=rpc(autoRequest);run={id:report.run_id};
+                        if(report.auto_excluded)autoExcluded=report.auto_excluded.count;
+                    }while(!report.done && !report.aborted);
+                }finally{
+                    cleanupAheadScratch(aheadPrepared.scratch);
+                }
                 for(var pk=0;pk<report.parked.length;pk++)addFailure({group_id:report.parked[pk].group_id,error:report.parked[pk].error});
                 if(report.aborted)return abortVolume(report.abort_reason);
                 // Clear stale systemic failures after the provider has recovered.
@@ -1164,6 +1241,7 @@
                         var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
                         if(!found)throw Error('Thiếu mapping trang');var mf=new File(found.manifest),saved=MJSON.parse(MTA.read(mf));MTA.validateManifest(saved,d.width.as('px'),d.height.as('px'));
                         if(found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
+                        if(found.source_snapshot)rpc({operation:'translation_verify_snapshot',project:project,page_id:found.page_id,input:sources[bi].fsName});
                         var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],allowOmitted:true,offline:false,engine:chosen,draft:true,chapterOutput:!!cfg.streamLimit,draftReview:found.review,timings:pageTiming(found.page_id)};
                         build(s,false,true,false);var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
                         log.push({page:found.page_id,manifest:found.manifest,status:'draft',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});

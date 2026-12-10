@@ -257,6 +257,10 @@ def _dispatch(request):
             from .volume_scan import verify_jpeg
             verify_jpeg(request['project'], request['page_id'], request['input'])
             return {'verified':True}
+        if action == 'verify_snapshot':
+            from .volume_scan import verify_snapshot
+            verify_snapshot(request['project'], request['page_id'], request['input'])
+            return {'verified':True}
         if action == 'prepare':
             return service.prepare(request['project'])
         if action == 'resume_or_prepare':

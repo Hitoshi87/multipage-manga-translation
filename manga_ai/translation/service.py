@@ -1337,6 +1337,7 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
         excluded=[s['region_id'] for s in page['segments'] if s.get('source_status') == 'excluded']
         pages.append({'page_id':page['page_id'],'manifest':page['manifest'],'mapping':mapping,
                       **({'source_jpeg':True} if page.get('source_jpeg') else {}),
+                      **({'source_snapshot':True} if page.get('source_snapshot') else {}),
                       'excluded_regions':excluded,'required_count':len(page['segments'])-len(excluded),
                       **({'review':review+held} if draft else {})})
     return envelope('mapping','review_required' if draft else 'completed',{'pages':pages,'draft':draft},job_id=run_id)
