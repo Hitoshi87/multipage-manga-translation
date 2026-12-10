@@ -456,6 +456,7 @@ var MTA = (function () {
         // Text stays optically centred: shrink the size before moving it far.
         for(b=-3;b<=3;b++)shifts.push(b*stepY);
         shifts.sort(function(p,q){return Math.abs(p)-Math.abs(q);});
+        var wrapPrep=o._wrapPrep||prepareWrapContext(paragraphs,o.sourceParagraphs);
         // One text layer has one centre axis. Lines are wrapped to each row's free
         // width, then the axis is the point nearest the shape centre that keeps
         // every line inside its own row (notched/offset bubbles may need it moved).
@@ -469,7 +470,7 @@ var MTA = (function () {
                 if(!sp||sp[1]-sp[0]-4<=0)return null;
                 spans.push(sp);widths.push(sp[1]-sp[0]-4);sum+=widths[row];
             }
-            var wrapped=wrapScored(paragraphs,widths,function(t){return t?unitWidth(t)*size:0;});
+            var wrapped=wrapScored(paragraphs,widths,function(t){return t?unitWidth(t)*size:0;},o.sourceParagraphs,wrapPrep);
             if(!wrapped)return null;
             var lines=wrapped.lines;
             var used=0,lo=-Infinity,hi=Infinity;
@@ -514,11 +515,11 @@ var MTA = (function () {
             var trySize=fit.size*factors[fi];
             if(trySize<o.min)break;
             var alt=feasible(trySize);
-            if(alt){var score=alt.quality+1.2*(1-factors[fi]);if(score<bestScore){best=alt;bestScore=score;}}
+            if(alt){var drop=Math.max(0,1-factors[fi]),score=alt.quality+1.2*drop+6*drop*drop;if(score<bestScore){best=alt;bestScore=score;}}
         }
         // A balloon that is still mostly empty may exceed the page cap a little.
         if(!o._boosted && o.sparseBoost>1 && best.fill<(o.sparseFill||0)){
-            var o2={},k;for(k in o)o2[k]=o[k];o2.max=o.max*o.sparseBoost;o2._boosted=true;
+            var o2={},k;for(k in o)o2[k]=o[k];o2.max=o.max*o.sparseBoost;o2._boosted=true;o2._wrapPrep=wrapPrep;
             var bigger=planLayout(shape,paragraphs,unitWidth,refRatio,o2);
             if(bigger && bigger.size>best.size && bigger.fill>best.fill)best=bigger;
         }
@@ -529,6 +530,7 @@ var MTA = (function () {
     // planner, plus a size-loss penalty so shrinking is not a free improvement.
     function layoutCandidates(shape,paragraphs,unitWidth,refRatio,o){
         var cfg={},k,i;for(k in o)cfg[k]=o[k];cfg.autoLayout=false;
+        cfg._wrapPrep=o._wrapPrep||prepareWrapContext(paragraphs,o.sourceParagraphs);
         var base=planLayout(shape,paragraphs,unitWidth,refRatio,cfg);
         if(!base)return [];
         var result=[base],seen={},offsets=[1,-1,2,-2,3,-3],largest=base.size;
@@ -538,7 +540,7 @@ var MTA = (function () {
             var plan=planLayout(shape,paragraphs,unitWidth,refRatio,cfg);
             if(plan&&!seen['$'+plan.lines.join('\n')]){seen['$'+plan.lines.join('\n')]=true;result.push(plan);largest=Math.max(largest,plan.size);}
         }
-        for(i=0;i<result.length;i++){result[i].selectionScore=result[i].quality+1.2*Math.max(0,1-result[i].size/largest);result[i].candidateOrder=i;}
+        for(i=0;i<result.length;i++){var sDrop=Math.max(0,1-result[i].size/largest);result[i].selectionScore=result[i].quality+1.2*sDrop+6*sDrop*sDrop;result[i].candidateOrder=i;}
         result.sort(function(a,b){return a.selectionScore-b.selectionScore||a.candidateOrder-b.candidateOrder;});
         return result;
     }
@@ -633,6 +635,7 @@ var MTA = (function () {
             options=styled.options;translation=styled.text;
         }
         // Case affects only the rendered text layer, never the saved translation.
+        var preUpperText = normalizeText(translation, 'keep');
         translation = normalizeText(translation, options.uppercase === true ? 'upper' : (options.caseMode || 'sentence'));
         var shape = region.shape && !region.safe_limit ? region.shape : null;
         var box = shape ? shape.box : region.safe, layer = doc.artLayers.add();
@@ -686,13 +689,14 @@ var MTA = (function () {
             }return metrics.words[key];}
             function unitWidth(str){var ws=str.split(' '),sum=0;for(var k=0;k<ws.length;k++)sum+=wordW(ws[k]);return sum+spaceW*(ws.length-1);}
             var layoutShape=shape||rectShape(box), paragraphs=translation.replace(/\r\n/g,'\n').replace(/\r/g,'\n').split('\n');
+            var sourceParagraphs=preUpperText.replace(/\r\n/g,'\n').replace(/\r/g,'\n').split('\n');
             var cap=options.maxCap!==undefined?options.maxCap:options.max, best=null;
             var candidates=null,candidateIndex=0,rounds=0,nativeAttempts=0,autoLayout=options.autoLayout===true&&!options.lineCount;
             // Planning is pure arithmetic on cached widths; Photoshop only
             // verifies the result, and the size shrinks if real metrics disagree.
             for(var tries=0;tries<(autoLayout?98:14);tries++){
                 if(!candidates){
-                    var planOptions={min:options.min,max:cap,leading:lead.ratio,accRatio:accRatio,capRatio:capRatio,sparseFill:.18,sparseBoost:options.sparseBoost||1.12,lineCount:options.lineCount};
+                    var planOptions={min:options.min,max:cap,leading:lead.ratio,accRatio:accRatio,capRatio:capRatio,sparseFill:.18,sparseBoost:options.sparseBoost||1.12,lineCount:options.lineCount,sourceParagraphs:sourceParagraphs};
                     var single=autoLayout?null:planLayout(layoutShape,paragraphs,unitWidth,refRatio,planOptions);
                     candidates=autoLayout?layoutCandidates(layoutShape,paragraphs,unitWidth,refRatio,planOptions):(single?[single]:[]);candidateIndex=0;
                 }
@@ -876,8 +880,10 @@ var MTA = (function () {
         t.height=UnitValue(Math.max(box[3],before[3]-before[1]+size*2),'px');
         t.contents=content;
         var after=bounds(layer);
-        if(Math.abs((after[3]-after[1])-(before[3]-before[1]))>1 ||
-           Math.abs((after[2]-after[0])-(before[2]-before[0]))>1)
+        // Allow sub-pixel IEEE-754 unit-conversion dust (e.g. 1.00000000000023 px at 300 DPI)
+        // around the 1-px rasterization tolerance while still rejecting real line reflow.
+        if(Math.abs((after[3]-after[1])-(before[3]-before[1]))>1.01 ||
+           Math.abs((after[2]-after[0])-(before[2]-before[0]))>1.01)
             throw Error('Khung thoại làm đổi dòng hoặc ẩn chữ; cần duyệt lại.');
         layer.translate(UnitValue((before[0]+before[2]-after[0]-after[2])/2,'px'),UnitValue(before[1]-after[1],'px'));
     }
@@ -1205,45 +1211,227 @@ var MTA = (function () {
         }
         return true;
     }
-    // Line breaking with a readability cost. wrapScored returns {cost,lines};
-    // wrapToWidths keeps the old lines-only API. Soft penalties only: a break
-    // inside a quotation, after an opening quote or a bare ellipsis, after a
-    // Vietnamese function word, and a very short word left alone on a line.
+    // Three-tier line breaking (P4-A): hard width fit + semantic cost + visual raggedness.
+    // Exact ES3 mirror of manga_ai/layout_plan.py.
+    // Attribution (MIT License): Portions of the general Vietnamese compound vocabulary
+    // and linguistic break categories are adapted from surinatheworld/lilybeta
+    // (app/core/vi_words.py, commit 3f75b9b), Copyright (c) 2026 surinatheworld.
+    var SEMANTIC_WEIGHTS={clause:0.15,func:0.50,compound:0.60,name:0.60,numUnit:0.60,particle:0.65,qualityScale:0.80};
     var HYPHEN_SPLIT=/^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[\u2013\u2014-])([A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[^\s\u2013\u2014-]*)$|^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,})([\u2013\u2014-]{2,}[.!?\u2026\u201d\u2019)]*)$/;
-    var VI_COMPOUNDS=(function(){
-        var list=[
-            'cảm ơn','xin lỗi','tất nhiên','tuyệt vời','bình tĩnh','cẩn thận','nguy hiểm','quan trọng',
-            'thật sự','thực sự','chắc chắn','hiển nhiên','đương nhiên','bất ngờ','ngạc nhiên','hoảng hốt',
-            'lo lắng','vui vẻ','hạnh phúc','buồn bã','tức giận','thất vọng','hy vọng','tin tưởng',
-            'quyết định','chuẩn bị','giải thích','hiểu lầm','nhầm lẫn','thay đổi','tiếp tục','bắt đầu',
-            'kết thúc','hoàn thành','thành công','thất bại','cố gắng','nỗ lực','khó khăn','dễ dàng',
-            'đơn giản','phức tạp','đặc biệt','bình thường','kỳ lạ','lạ lùng','bí mật','sự thật',
-            'dối trá','vô nghĩa','vô ích','có ích','đáng sợ','kinh khủng','tồi tệ','tuyệt đối',
-            'hoàn toàn','vừa nãy','hồi nãy','bây giờ','lúc này','lúc đó','sau này','trước đây',
-            'hôm nay','hôm qua','ngày mai','mọi người','ai đó','gì đó','đâu đó','thế nào',
-            'tại sao','vì sao','như vậy','thế này','thế kia','không thể','có thể','phải không',
-            'đúng không','biết đâu','lẽ nào','chẳng lẽ','dù sao','thực ra','thật ra','vốn dĩ',
-            'gia đình','bạn bè','đồng đội','kẻ thù','thầy giáo','cô giáo','học sinh','bác sĩ',
-            'cảnh sát','đầu bếp','nhà hàng','bệnh viện','trường học','công ty','thế giới','tương lai',
-            'quá khứ','hiện tại','ký ức','giấc mơ','sức mạnh','khả năng','cơ hội','lý do',
-            'nguyên nhân','kết quả','mục tiêu','nhiệm vụ','kế hoạch','tình hình','tình trạng','cảm giác',
-            'tâm trạng','tính cách','thái độ','hành động','lời nói','câu chuyện','vấn đề','chuyện này',
-            'chuyện đó','việc này','việc đó','người này','người đó','nơi này','nơi đó','hương vị',
-            'món ăn','nguyên liệu','thực khách','khách hàng','chủ quán','quản lý','nhân viên','đồng nghiệp'
-        ], map={}, k;
-        for(k=0;k<list.length;k++)map[list[k]]=true;
-        return map;
-    })();
-    function wrapScored(paragraphs,widths,measure) {
-        var words=[],glues=[],opened=[],i,j;
-        for(i=0;i<paragraphs.length;i++){
-            var rawWords=paragraphs[i].replace(/^\s+|\s+$/g,'').split(/\s+/),ws=[],gs=[];
-            for(j=0;j<rawWords.length;j++){
-                var m=HYPHEN_SPLIT.exec(rawWords[j]);
-                if(m){ws.push(m[1]||m[3]);gs.push(true);ws.push(m[2]||m[4]);gs.push(false);}
-                else{ws.push(rawWords[j]);gs.push(false);}
+    function makeWordSet(arr){var m={},k;for(k=0;k<arr.length;k++)m[arr[k]]=true;return m;}
+    var VI_FUNCTION_WORDS=makeWordSet([
+        'và','của','với','cho','từ','để','về','là','một','các','những','tự',
+        'ở','tại','trong','trên','dưới','như','bằng','rằng','nếu','vì','bị',
+        'sẽ','đã','đang','rất','hãy','đừng','chớ','không','chẳng','chả','mỗi','mọi','cái','mà'
+    ]);
+    var VI_FINAL_PARTICLES=makeWordSet([
+        'ạ','à','ừ','nhé','nha','nhỉ','hả','hở','hử','chứ','đấy','đây','đó',
+        'vậy','thế','đi','nào','thôi','cơ','kìa','luôn','chưa','không','nữa','quá','lên','mà','nè'
+    ]);
+    var VI_TITLE_WORDS=makeWordSet([
+        'ông','bà','anh','chị','em','cô','chú','bác','cậu','bé','thầy','ngài','lão',
+        'sĩ','đốc','trưởng','phó','sư','vua'
+    ]);
+    var VI_UNIT_WORDS=makeWordSet([
+        'yên','đồng','đô','triệu','tỷ','tỉ','nghìn','ngàn','vạn','trăm',
+        'tháng','năm','ngày','tuần','giờ','phút','giây','lần','tuổi',
+        'người','vị','món','phần','cái','chiếc','con','chén','bát','ly','đĩa',
+        'tầng','phòng','bước','mét','km','cm','mm','kg','g','ml','lít','%'
+    ]);
+    var VI_ORDINAL_HEADS=makeWordSet(['thế','kỷ','tầng','chương','tập','phần','số','phòng','bàn','hạng','loại']);
+    var VI_NUM_WORDS=makeWordSet([
+        'một','hai','ba','bốn','năm','sáu','bảy','tám','chín','mười',
+        'vài','mấy','nửa','cả','chục','trăm','nghìn','ngàn','vạn','triệu','tỷ'
+    ]);
+    var VI_COMPOUNDS=makeWordSet([
+        'cảm ơn','cám ơn','xin lỗi','xin chào','tạm biệt','nhất định','trân trọng','kiểm soát',
+        'khoảnh khắc','nhỏ bé','to lớn','tất nhiên','dĩ nhiên','tuyệt vời','bình tĩnh','cẩn thận',
+        'nguy hiểm','quan trọng','nghiêm túc','thoải mái','an toàn','thật sự','thực sự','chắc chắn',
+        'hiển nhiên','đương nhiên','hình như','có lẽ','bất ngờ','ngạc nhiên','hoảng hốt','hoảng sợ',
+        'lo lắng','bối rối','xấu hổ','ngại ngùng','ngượng ngùng','vui vẻ','hạnh phúc','buồn bã',
+        'cô đơn','tức giận','giận dỗi','thất vọng','hy vọng','hi vọng','tin tưởng','tin cậy',
+        'tôn trọng','ngưỡng mộ','quyết định','lựa chọn','chuẩn bị','giải thích','hiểu lầm','hiểu biết',
+        'nhầm lẫn','nhận ra','phát hiện','thay đổi','tiếp tục','bắt đầu','kết thúc','dừng lại',
+        'trở lại','quay lại','trở về','quay về','đi về','về nhà','ra ngoài','vào trong','hoàn thành',
+        'thành công','thất bại','chiến thắng','chiến đấu','bảo vệ','giúp đỡ','cố gắng','nỗ lực',
+        'chăm chỉ','khó khăn','khó chịu','dễ chịu','dễ dàng','dễ thương','đáng yêu','xinh đẹp',
+        'đơn giản','phức tạp','đặc biệt','bình thường','kỳ lạ','kì lạ','lạ lùng','bí mật','sự thật',
+        'dối trá','nói dối','lừa dối','vô nghĩa','vô ích','có ích','đáng sợ','đáng ghét','đáng tiếc',
+        'kinh khủng','tồi tệ','tuyệt đối','hoàn hảo','hoàn toàn','vừa nãy','hồi nãy','lúc nãy',
+        'bây giờ','từ giờ','lúc này','lúc đó','khi nào','bao giờ','lúc nào','sau này','trước đây',
+        'hôm nay','hôm qua','ngày mai','tối nay','sáng nay','chiều nay','đêm nay','năm nay',
+        'tuần sau','lần sau','lần này','lần đầu','ngày xưa','sáng sớm','buổi sáng','buổi trưa',
+        'buổi chiều','buổi tối','ban đêm','nửa đêm','mọi người','mọi thứ','mọi chuyện','tất cả',
+        'người ta','chúng ta','chúng tôi','chúng mình','bọn mình','bọn tôi','tụi mình','tụi tớ',
+        'các cậu','các bạn','cậu ấy','cô ấy','anh ấy','chị ấy','em ấy','ông ấy','bà ấy','bạn ấy',
+        'hắn ta','cô ta','anh ta','ai đó','gì đó','đâu đó','cái gì','chuyện gì','việc gì',
+        'điều gì','thứ gì','cái đó','cái này','chỗ này','chỗ đó','ở đây','ở đó','đằng kia',
+        'đằng ấy','đằng sau','phía trước','phía sau','phía trên','phía dưới','bên cạnh','bên trong',
+        'bên ngoài','xung quanh','khắp nơi','thế nào','tại sao','vì sao','bởi vì','tại vì','cho nên',
+        'vì vậy','nhưng mà','thế nhưng','tuy nhiên','nếu như','giá như','mặc dù','dù sao','dù vậy',
+        'thế thì','vậy thì','thì ra','hóa ra','hoá ra','rốt cuộc','cuối cùng','đầu tiên','như vậy',
+        'như thế','thế này','thế kia','như này','như kia','không thể','có thể','không sao','không phải',
+        'phải không','đúng không','đúng vậy','đúng rồi','cũng được','được rồi','thôi nào','đi thôi',
+        'biết đâu','lẽ nào','chẳng lẽ','thực ra','thật ra','thật tình','nói thật','nói chung',
+        'ví dụ','chẳng hạn','vốn dĩ','bao nhiêu','mấy giờ','một chút','một lát','một lúc','một lần',
+        'một mình','một ngày','chút xíu','quá đáng','rất nhiều','đôi khi','thỉnh thoảng','luôn luôn',
+        'mãi mãi','ít khi','có khi','sau khi','trước khi','trong khi','trong lúc','cho đến','cho tới',
+        'mãi đến','đến nỗi','đến mức','hơn nữa','ngoài ra','thêm nữa','còn nữa','vẫn còn','vẫn chưa',
+        'đã từng','sắp sửa','vừa mới','mới đây','gần đây','sớm muộn','mau chóng','nhanh chóng',
+        'lập tức','đột nhiên','bỗng nhiên','tự nhiên','cố ý','vô tình','tình cờ','ngẫu nhiên',
+        'may mắn','xui xẻo','không may','gia đình','bố mẹ','cha mẹ','ba mẹ','ông bà','vợ chồng',
+        'anh trai','chị gái','em gái','em trai','bạn bè','bạn thân','bạn gái','bạn trai','người yêu',
+        'người lạ','cô gái','chàng trai','con gái','con trai','cô bé','cậu bé','trẻ con','phụ nữ',
+        'đàn ông','con người','thiếu nữ','tiểu thư','công chúa','hoàng tử','đức vua','nữ hoàng',
+        'đồng đội','đồng minh','kẻ thù','thầy giáo','cô giáo','giáo viên','học sinh','sinh viên',
+        'bác sĩ','cảnh sát','đầu bếp','nhà hàng','khách sạn','cửa hàng','siêu thị','công viên',
+        'bệnh viện','trường học','lớp học','công ty','thành phố','đất nước','thế giới','vũ trụ',
+        'bầu trời','mặt trời','mặt trăng','ngôi sao','thời tiết','thời gian','thời điểm','thời kỳ',
+        'tương lai','quá khứ','hiện tại','ký ức','kỷ niệm','giấc mơ','ước mơ','giấc ngủ','sức mạnh',
+        'sức khỏe','sức khoẻ','khả năng','cơ hội','lý do','lí do','nguyên nhân','kết quả','mục tiêu',
+        'nhiệm vụ','kế hoạch','tình hình','tình trạng','cảm giác','cảm thấy','cảm xúc','tình cảm',
+        'tình yêu','trái tim','tâm trạng','tâm tư','tính cách','thái độ','hành động','lời nói',
+        'lời hứa','hứa hẹn','câu chuyện','nói chuyện','trò chuyện','lắng nghe','trả lời','câu hỏi',
+        'suy nghĩ','ý nghĩ','ý kiến','ý tưởng','vấn đề','chuyện này','chuyện đó','việc này','việc đó',
+        'người này','người đó','nơi này','nơi đó','làm việc','công việc','sai lầm','lỗi lầm',
+        'trách nhiệm','cơ thể','khuôn mặt','đôi mắt','mái tóc','bàn tay','đôi tay','giọng nói',
+        'nụ cười','mỉm cười','nước mắt','khóc lóc','buồn ngủ','mệt mỏi','đói bụng','chăm sóc',
+        'nghỉ ngơi','thư giãn','điện thoại','tin nhắn','máy tính','trò chơi','âm nhạc','bài hát',
+        'chính xác','nhanh lên','từ từ','chậm lại','im lặng','yên lặng','bâng khuâng','khoan đã','chờ chút',
+        'chờ đã','đợi đã','đợi chút','trời ơi','chết tiệt','khốn kiếp','chính mình','bản thân',
+        'thân thiết','quen thuộc','làm quen','quen biết','toàn bộ','toàn thân','thật lòng','thành thật',
+        'chân thành','từ trước','ngồi xuống','đứng dậy','đứng lên','nằm xuống','trưởng thành',
+        'lớn lên','chịu đựng','tha thứ','xin phép','làm phiền','phiền phức','rắc rối','yên tâm',
+        'an tâm','cảm động','xúc động','tự do','nhân vật','công bằng','sư phụ','đệ tử','rõ ràng',
+        'cả hai','phân biệt','quan hệ','sẵn sàng','giải quyết','cùng nhau','sống chung',
+        'phục vụ','giám đốc','tai nạn','giao thông','địa phương','hội nghị','xử lý','thế kỷ',
+        'chính phủ','nghị sĩ','quốc hội','chủ tịch','rác thải','công nghiệp','nông nghiệp','lâm nghiệp',
+        'phương pháp','vũ lực','bạo lực','khả nghi','nghi ngờ','nhất thời','tạm thời','đặc sản',
+        'bắt cóc','hợp tác','cạnh tranh','đầu tư','tài sản','bất động','động sản','cá nhân','công cộng',
+        'thực tế','chi tiết','điều kiện','tiêu chuẩn','chất lượng','số lượng','tự hào','tự tin',
+        'độc lập','công lý','pháp luật','quyền lực','nghĩa vụ','quyền lợi','lợi ích','ăn vạ',
+        'đồ dùng','dời lịch','tổ chức','hệ thống','môi trường','xã hội','kinh tế','chính trị',
+        'văn hóa','lịch sử','khoa học','kỹ thuật','nghệ thuật','thể thao','giáo dục','y tế','quân đội',
+        'tòa án','nhà nước','địa điểm','khu vực','phản ứng','ảnh hưởng','phát triển','xây dựng',
+        'bảo đảm','đảm bảo','duy trì','cải thiện','nâng cao','tăng cường','giảm thiểu','hoạt động',
+        'quản lý','nhân viên','đồng nghiệp','khách hàng','bữa sáng','bữa trưa','bữa tối','nấu ăn',
+        'món ăn','đồ ăn','thức ăn','ăn uống','uống nước'
+    ]);
+    var VI_TONE_BASE={
+        'á':['a',true],'à':['a',false],'ả':['a',true],'ã':['a',true],'ạ':['a',true],
+        'ắ':['ă',true],'ằ':['ă',false],'ẳ':['ă',true],'ẵ':['ă',true],'ặ':['ă',true],
+        'ấ':['â',true],'ầ':['â',false],'ẩ':['â',true],'ẫ':['â',true],'ậ':['â',true],
+        'é':['e',true],'è':['e',false],'ẻ':['e',true],'ẽ':['e',true],'ẹ':['e',true],
+        'ế':['ê',true],'ề':['ê',false],'ể':['ê',true],'ễ':['ê',true],'ệ':['ê',true],
+        'í':['i',true],'ì':['i',false],'ỉ':['i',true],'ĩ':['i',true],'ị':['i',true],
+        'ó':['o',true],'ò':['o',false],'ỏ':['o',true],'õ':['o',true],'ọ':['o',true],
+        'ố':['ô',true],'ồ':['ô',false],'ổ':['ô',true],'ỗ':['ô',true],'ộ':['ô',true],
+        'ớ':['ơ',true],'ờ':['ơ',false],'ở':['ơ',true],'ỡ':['ơ',true],'ợ':['ơ',true],
+        'ú':['u',true],'ù':['u',false],'ủ':['u',true],'ũ':['u',true],'ụ':['u',true],
+        'ứ':['ư',true],'ừ':['ư',false],'ử':['ư',true],'ữ':['ư',true],'ự':['ư',true],
+        'ý':['y',true],'ỳ':['y',false],'ỷ':['y',true],'ỹ':['y',true],'ỵ':['y',true]
+    };
+    var VI_NFD_COMPOSE={
+        'a\u0300':'à','a\u0301':'á','a\u0303':'ã','a\u0309':'ả','a\u0323':'ạ','a\u0306':'ă','a\u0302':'â',
+        'ă\u0300':'ằ','ă\u0301':'ắ','ă\u0303':'ẵ','ă\u0309':'ẳ','ă\u0323':'ặ',
+        'â\u0300':'ầ','â\u0301':'ấ','â\u0303':'ẫ','â\u0309':'ẩ','â\u0323':'ậ',
+        'e\u0300':'è','e\u0301':'é','e\u0303':'ẽ','e\u0309':'ẻ','e\u0323':'ẹ','e\u0302':'ê',
+        'ê\u0300':'ề','ê\u0301':'ế','ê\u0303':'ễ','ê\u0309':'ể','ê\u0323':'ệ',
+        'i\u0300':'ì','i\u0301':'í','i\u0303':'ĩ','i\u0309':'ỉ','i\u0323':'ị',
+        'o\u0300':'ò','o\u0301':'ó','o\u0303':'õ','o\u0309':'ỏ','o\u0323':'ọ','o\u0302':'ô','o\u031b':'ơ',
+        'ô\u0300':'ồ','ô\u0301':'ố','ô\u0303':'ỗ','ô\u0309':'ổ','ô\u0323':'ộ',
+        'ơ\u0300':'ờ','ơ\u0301':'ớ','ơ\u0303':'ỡ','ơ\u0309':'ở','ơ\u0323':'ợ',
+        'u\u0300':'ù','u\u0301':'ú','u\u0303':'ũ','u\u0309':'ủ','u\u0323':'ụ','u\u031b':'ư',
+        'ư\u0300':'ừ','ư\u0301':'ứ','ư\u0303':'ữ','ư\u0309':'ử','ư\u0323':'ự',
+        'y\u0300':'ỳ','y\u0301':'ý','y\u0303':'ỹ','y\u0309':'ỷ','y\u0323':'ỵ'
+    };
+    var VI_COMB_RE=/^[\u0300\u0301\u0302\u0303\u0306\u0309\u031b\u0323]$/;
+    var VI_PUNCT_LEAD=/^[.,!?;:\u2026"'\u201c\u201d\u2018\u2019()\[\]\u00ab\u00bb\u2014\u2013-]+/;
+    var VI_PUNCT_TRAIL=/[.,!?;:\u2026"'\u201c\u201d\u2018\u2019()\[\]\u00ab\u00bb\u2014\u2013-]+$/;
+    var VI_ONSET_RE=/^(ngh|ng|gh|gi|kh|nh|ph|th|tr|ch|qu|[bcd\u0111ghklmnpqrstvx])?/;
+    var VI_VOWEL_RE=/[a\u0103\u00e2e\u00eaio\u00f4\u01a1u\u01b0y]/;
+    var VI_ALPHA_RE=/^[a-z\u00e0-\u024f\u1e00-\u1eff]+$/;
+    var VI_NUM_TOKEN_RE=/^[$€£¥₫]?\d+(?:[.,]\d+)?%?$/;
+    var VI_PLAIN_NUM_RE=/^\d+(?:[.,]\d+)?%?$/;
+    var VI_UPPER_CHAR=/[A-Z\u00c0-\u00d6\u00d8-\u00de\u0102\u0110\u0128\u0168\u01a0\u01af\u1ea0-\u1ef8]/;
+    var VI_LOWER_CHAR=/[a-z\u00e0-\u00f6\u00f8-\u00ff\u0103\u0111\u0129\u0169\u01a1\u01b0\u1ea1-\u1ef9]/;
+    function toViNfcLower(text){
+        var s=String(text||'').toLowerCase(),out=[],i,ch,merged;
+        for(i=0;i<s.length;i++){
+            ch=s.charAt(i);
+            if(out.length && VI_COMB_RE.test(ch)){
+                merged=VI_NFD_COMPOSE[out[out.length-1]+ch];
+                if(merged){out[out.length-1]=merged;continue;}
             }
-            words.push(ws);glues.push(gs);
+            out.push(ch);
+        }
+        return out.join('');
+    }
+    function viBare(w){return toViNfcLower(w).replace(VI_PUNCT_LEAD,'').replace(VI_PUNCT_TRAIL,'');}
+    function viHasTrailingPunct(w){return w.replace(/["'\u201d\u2019)]+$/,'')!==w.replace(VI_PUNCT_TRAIL,'');}
+    function viHasLeadingPunct(w){return w.replace(/^["'\u201c\u2018(]+/,'')!==w.replace(VI_PUNCT_LEAD,'');}
+    function viEndsClause(w){var t=w.replace(/["'\u201d\u2019)]+$/,'');return t.length>0 && /[.,!?;:\u2026]$/.test(t);}
+    function viIsTitleCase(w){
+        var s=String(w||'').replace(VI_PUNCT_LEAD,'').replace(VI_PUNCT_TRAIL,'');
+        if(s.length<2)return false;
+        return VI_UPPER_CHAR.test(s.charAt(0)) && VI_LOWER_CHAR.test(s.substr(1));
+    }
+    function stripViTones(syl){
+        var out='',trac=false,i,ch,entry;
+        for(i=0;i<syl.length;i++){
+            ch=syl.charAt(i);entry=VI_TONE_BASE[ch];
+            if(entry){out+=entry[0];if(entry[1])trac=true;}
+            else out+=ch;
+        }
+        return {plain:out,trac:trac};
+    }
+    function isViReduplication(a,b){
+        if(a.length<2||b.length<2||!VI_ALPHA_RE.test(a)||!VI_ALPHA_RE.test(b))return false;
+        if(a===b)return true;
+        if(VI_FUNCTION_WORDS[a]||VI_FUNCTION_WORDS[b]||VI_FINAL_PARTICLES[a]||VI_FINAL_PARTICLES[b]||
+           VI_NUM_WORDS[a]||VI_NUM_WORDS[b]||VI_UNIT_WORDS[a]||VI_UNIT_WORDS[b]||
+           VI_TITLE_WORDS[a]||VI_TITLE_WORDS[b])return false;
+        var sa=stripViTones(a),sb=stripViTones(b);
+        if(sa.trac!==sb.trac)return false;
+        if(!VI_VOWEL_RE.test(sa.plain)||!VI_VOWEL_RE.test(sb.plain))return false;
+        var ha=(VI_ONSET_RE.exec(sa.plain)||[''])[0],hb=(VI_ONSET_RE.exec(sb.plain)||[''])[0];
+        var ra=sa.plain.substr(ha.length),rb=sb.plain.substr(hb.length);
+        return ra.length>=2 && ra===rb && ha!==hb;
+    }
+    function viIsJoined(l,r){
+        if(viHasTrailingPunct(l)||viHasLeadingPunct(r))return false;
+        var a=viBare(l),b=viBare(r);
+        return !!VI_COMPOUNDS[a+' '+b] || isViReduplication(a,b);
+    }
+    function viIsNumUnit(l,r){
+        if(viHasTrailingPunct(l)||viHasLeadingPunct(r))return false;
+        var a=viBare(l),b=viBare(r);
+        if((VI_NUM_TOKEN_RE.test(a)||VI_NUM_WORDS[a]) && VI_UNIT_WORDS[b])return true;
+        if(VI_ORDINAL_HEADS[a] && VI_PLAIN_NUM_RE.test(b))return true;
+        return false;
+    }
+    function viIsProperPair(lSrc,rSrc,isFirstTok){
+        if(viHasTrailingPunct(lSrc)||viHasLeadingPunct(rSrc))return false;
+        if(!viIsTitleCase(rSrc))return false;
+        if(!isFirstTok && viIsTitleCase(lSrc))return true;
+        if(VI_TITLE_WORDS[viBare(lSrc)])return true;
+        return false;
+    }
+    function tokenizeParagraph(p){
+        var trimmed=String(p||'').replace(/^\s+|\s+$/g,'');
+        var rawWords=trimmed?trimmed.split(/\s+/):[''],ws=[],gs=[],j,m;
+        for(j=0;j<rawWords.length;j++){
+            m=HYPHEN_SPLIT.exec(rawWords[j]);
+            if(m){ws.push(m[1]||m[3]);gs.push(true);ws.push(m[2]||m[4]);gs.push(false);}
+            else{ws.push(rawWords[j]);gs.push(false);}
+        }
+        return {ws:ws,gs:gs};
+    }
+    function prepareWrapContext(paragraphs,sourceParagraphs){
+        var words=[],glues=[],opened=[],i,j,tok;
+        for(i=0;i<paragraphs.length;i++){
+            tok=tokenizeParagraph(paragraphs[i]);
+            words.push(tok.ws);glues.push(tok.gs);
             var depth=0,row=[0];
             for(j=0;j<words[i].length;j++){
                 depth+=(words[i][j].match(/[\u201c\u2018(]/g)||[]).length-(words[i][j].match(/[\u201d\u2019)]/g)||[]).length;
@@ -1251,37 +1439,90 @@ var MTA = (function () {
             }
             opened.push(row);
         }
+        var srcWords=null;
+        if(sourceParagraphs && sourceParagraphs.length===paragraphs.length){
+            var candSrc=[],okSrc=true;
+            for(i=0;i<sourceParagraphs.length;i++){
+                var stok=tokenizeParagraph(sourceParagraphs[i]);
+                if(stok.ws.length!==words[i].length){okSrc=false;break;}
+                candSrc.push(stok.ws);
+            }
+            if(okSrc)srcWords=candSrc;
+        }
+        var wClause=SEMANTIC_WEIGHTS.clause,wFunc=SEMANTIC_WEIGHTS.func,wComp=SEMANTIC_WEIGHTS.compound,
+            wName=SEMANTIC_WEIGHTS.name,wNum=SEMANTIC_WEIGHTS.numUnit,wPart=SEMANTIC_WEIGHTS.particle;
+        var clause=[],baseSem=[],funcStart=[],funcAfter=[],singlePen=[];
+        for(i=0;i<words.length;i++){
+            var pw=words[i],pg=glues[i],po=opened[i],ps=srcWords?srcWords[i]:null,n=pw.length;
+            var pClause=[],pBase=[],pFStart=[],pFAfter=[],pSingle=[];
+            for(j=0;j<n;j++){
+                var rawWord=pw[j],last=toViNfcLower(rawWord).replace(/[.,!?;:\u2026]+$/g,'');
+                pSingle.push(n>1?(last.replace(/[\u201c\u201d\u2018\u2019"()]/g,'').length<=3?0.5:0.08):0);
+                if(j+1<n){
+                    var right=pw[j+1],srcL=ps?ps[j]:rawWord,srcR=ps?ps[j+1]:right;
+                    var isCl=viEndsClause(rawWord),bSem=pg[j]?0.55:0,fS=0,fA=0;
+                    if(!isCl){
+                        if(viIsJoined(rawWord,right))bSem+=wComp;
+                        if(viIsProperPair(srcL,srcR,j===0))bSem+=wName;
+                        if(viIsNumUnit(rawWord,right))bSem+=wNum;
+                        if(VI_FUNCTION_WORDS[viBare(rawWord)] && !viHasTrailingPunct(rawWord) && !viHasLeadingPunct(right)){
+                            fS=wFunc;
+                            fA=(j>0 && viIsJoined(pw[j-1],rawWord))?0:wFunc;
+                        }
+                    }
+                    if(/[\u201c\u2018(]$/.test(rawWord))bSem+=2;
+                    if(/^(\u2026|\.\.\.)$/.test(rawWord))bSem+=1;
+                    if(po[j+1]>0)bSem+=0.4;
+                    if(j+1===n-1 && n>=3 && !viHasTrailingPunct(rawWord) && VI_FINAL_PARTICLES[viBare(right)]){
+                        // Avoid double-counting with the next row's single-word orphan penalty
+                        // (+0.50 for <=3 chars, +0.08 for >3 chars) so every stranded final
+                        // particle carries a uniform total semantic penalty of wPart.
+                        var nextOrphan=viBare(right).length<=3?0.5:0.08;
+                        bSem+=Math.max(0,wPart-nextOrphan);
+                    }
+                    pClause.push(isCl);pBase.push(bSem);pFStart.push(fS);pFAfter.push(fA);
+                }else{
+                    pClause.push(false);pBase.push(0);pFStart.push(0);pFAfter.push(0);
+                }
+            }
+            clause.push(pClause);baseSem.push(pBase);funcStart.push(pFStart);funcAfter.push(pFAfter);singlePen.push(pSingle);
+        }
+        return {words:words,glues:glues,clause:clause,baseSem:baseSem,funcStart:funcStart,funcAfter:funcAfter,singlePen:singlePen,wClause:wClause,qScale:SEMANTIC_WEIGHTS.qualityScale};
+    }
+    function wrapScored(paragraphs,widths,measure,sourceParagraphs,prep) {
+        var ctx=prep||prepareWrapContext(paragraphs,sourceParagraphs);
+        var words=ctx.words,glues=ctx.glues,clause=ctx.clause,baseSem=ctx.baseSem,
+            funcStart=ctx.funcStart,funcAfter=ctx.funcAfter,singlePen=ctx.singlePen,
+            wClause=ctx.wClause,qScale=ctx.qScale;
         var memo={};
         function solve(row,paragraph,start){
-            if(row===widths.length)return paragraph===words.length?{cost:0,lines:[]}:null;
+            if(row===widths.length)return paragraph===words.length?{dp:0,q:0,lines:[]}:null;
             if(paragraph>=words.length || widths[row]<=0)return null;
             var key=row+':'+paragraph+':'+start;
             if(memo[key]!==undefined)return memo[key];
-            var best=null,content='';
-            for(var end=start;end<words[paragraph].length;end++){
-                var sep=(end===start||glues[paragraph][end-1])?'':' ';
-                content+=sep+words[paragraph][end];
-                var width=measure(content);if(width>widths[row])break;
-                var next=end+1===words[paragraph].length;
+            var best=null,content='',pw=words[paragraph],pg=glues[paragraph],
+                pCl=clause[paragraph],pBase=baseSem[paragraph],pFS=funcStart[paragraph],pFA=funcAfter[paragraph],pSP=singlePen[paragraph],
+                n=pw.length,rowW=widths[row];
+            for(var end=start;end<n;end++){
+                var sep=(end===start||pg[end-1])?'':' ';
+                content+=sep+pw[end];
+                var width=measure(content);if(width>rowW)break;
+                var next=end+1===n;
                 var tail=solve(row+1,next?paragraph+1:paragraph,next?0:end+1);
                 if(!tail)continue;
-                var cost=tail.cost+Math.pow((widths[row]-width)/widths[row],2);
-                var rawWord=words[paragraph][end],last=rawWord.toLowerCase().replace(/[.,!?;:\u2026]+$/g,'');
+                var rag=Math.pow((rowW-width)/rowW,2),sem=0;
                 if(!next){
-                    if(glues[paragraph][end])cost+=0.25;
-                    if(/^(và|của|với|cho|từ|để|về|là|một|các|những|tự)$/.test(last))cost+=0.35;
-                    var pair=last.replace(/[\u201c\u201d\u2018\u2019"()]/g,'')+' '+words[paragraph][end+1].toLowerCase().replace(/[.,!?;:\u2026]+$/g,'').replace(/[\u201c\u201d\u2018\u2019"()]/g,'');
-                    if(VI_COMPOUNDS[pair])cost+=0.35;
-                    if(/[\u201c\u2018(]$/.test(rawWord))cost+=2;
-                    if(/^(\u2026|\.\.\.)$/.test(rawWord))cost+=1;
-                    if(opened[paragraph][end+1]>0)cost+=0.4;
+                    if(pCl[end])rag=Math.max(0,rag-wClause);
+                    sem=pBase[end]+(end>start?pFA[end]:pFS[end]);
                 }
-                if(end===start && words[paragraph].length>1)cost+=last.replace(/[\u201c\u201d\u2018\u2019"()]/g,'').length<=3?0.5:0.08;
-                if(!best || cost<best.cost)best={cost:cost,lines:[content].concat(tail.lines)};
+                if(end===start)sem+=pSP[end];
+                var dpCost=tail.dp+rag+sem,qCost=tail.q+rag+sem*qScale;
+                if(!best || dpCost<best.dp)best={dp:dpCost,q:qCost,lines:[content].concat(tail.lines)};
             }
             memo[key]=best;return best;
         }
-        return solve(0,0,0);
+        var solved=solve(0,0,0);
+        return solved?{cost:solved.q,lines:solved.lines}:null;
     }
     function wrapToWidths(paragraphs,widths,measure) {
         var result=wrapScored(paragraphs,widths,measure);return result?result.lines:null;
@@ -1545,5 +1786,5 @@ var MTA = (function () {
         return savePsd ? psd : pdf;
     }
     return {perf: perf, letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
-            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
+            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, paragraphText: paragraphText, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();
