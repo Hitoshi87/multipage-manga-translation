@@ -131,6 +131,7 @@ manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
 manga_ai/translation/replay_fixture.py
+manga_ai/translation/scene_context.py
 manga_ai/translation/series_context.py
 manga_ai/translation/series_memory.py
 manga_ai/translation/service.py
@@ -288,6 +289,7 @@ tests/test_review_style_ui.js
 tests/test_role_guard.py
 tests/test_save_integrity.js
 tests/test_separator_split.py
+tests/test_scene_context.py
 tests/test_series_context.py
 tests/test_series_memory.py
 tests/test_series_styles.js
