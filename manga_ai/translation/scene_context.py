@@ -28,6 +28,10 @@ class Observation:
                 or not all(isinstance(value, str) and value.strip()
                            for value in (self.id, self.page_id, self.source_revision, self.value))):
             raise ValueError('Invalid pre-scan observation')
+        for position, page_id, revision in self.additional_evidence:
+            if (not isinstance(position, Position)
+                    or not all(isinstance(value, str) and value.strip() for value in (page_id, revision))):
+                raise ValueError('Invalid secondary pre-scan evidence')
         positions = [self.position, *(item[0] for item in self.additional_evidence)]
         if min(positions) != self.position or max(positions) != self.evidence_until:
             raise ValueError('Pre-scan evidence does not cover its declared interval')
@@ -60,7 +64,7 @@ def reconcile(scope, observations, targets, revisions):
         evidence = [(observation.position, observation.page_id, observation.source_revision),
                     *observation.additional_evidence]
         if observation.scope != scope or any(
-            revisions.get(page_id) != revision or is_held_out(frozen, position.volume, page_id)
+            page_id not in revisions or revisions[page_id] != revision or is_held_out(frozen, position.volume, page_id)
             for position, page_id, revision in evidence
         ):
             continue

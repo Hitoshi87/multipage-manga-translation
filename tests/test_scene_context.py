@@ -37,3 +37,14 @@ class SceneContextTest(unittest.TestCase):
                           'confirmed', end, additional_evidence=((end, '010', 'r10'),))
         result = reconcile(scope, [row], {'t': Position(3, 2, 1)}, {'001': 'r1', '010': 'r10'})
         self.assertEqual(result['context']['prior'], [row])
+
+
+    def test_each_secondary_page_requires_actual_revision(self):
+        scope = Scope('fixture', 'ja', 'order')
+        first, second, target = Position(1, 1, 1), Position(1, 1, 2), Position(1, 1, 3)
+        args = ('one', scope, first, '001', 'r1', 'chapter_summary', 'fact', 'confirmed', second)
+        with self.assertRaisesRegex(ValueError, 'secondary'):
+            Observation(*args, additional_evidence=((second, '002', None),))
+        observation = Observation(*args, additional_evidence=((second, '002', 'r2'),))
+        result = reconcile(scope, [observation], {'target': target}, {'001': 'r1'})
+        self.assertEqual(result['context']['prior'], [])
