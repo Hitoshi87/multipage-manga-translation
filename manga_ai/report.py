@@ -18,6 +18,7 @@ from .translation import service
 FIX, LOOK, NOTE = 'fix', 'look', 'note'
 REASONS = {
     'page_failed': (FIX, 'Trang này chưa làm xong (lỗi khi xử lý)'),
+    'output_integrity': (FIX, 'File đã lưu cần đối soát trước khi tiếp tục'),
     'clean_skipped': (FIX, 'Chưa xoá được chữ gốc ở bong bóng này'),
     'manual_text': (FIX, 'Chữ đang ẩn, cần xoá chữ gốc bằng tay'),
     'layout_fallback': (FIX, 'Chữ chưa vừa khung; cần dàn lại (layer có thể đang ẩn)'),
@@ -33,6 +34,7 @@ REASONS = {
     'contrast': (LOOK, 'Chữ trên nền tranh, kiểm tra viền chữ có đọc được'),
     'ocr_suspect': (LOOK, 'Máy có thể đọc sai chữ Nhật'),
     'needs_review': (LOOK, 'Máy chưa chắc bản dịch; cần đối chiếu nguồn'),
+    'no_dialogue': (LOOK, 'Máy đề xuất bỏ trống vùng này; đối chiếu ảnh gốc trước khi chèn chữ'),
     'speaker_unclear': (LOOK, 'Chưa rõ ai nói với ai (cách xưng hô)'),
     'address_terms_changed': (LOOK, 'Lượt kiểm tra ngữ cảnh đã sửa cách xưng hô; cần duyệt quan hệ người nói/người nghe'),
     'dialogue_review_failed': (LOOK, 'Lượt kiểm tra xưng hô chưa chạy được; bản dịch ban đầu được giữ lại'),
@@ -40,6 +42,10 @@ REASONS = {
     'dialogue_review_skipped': (LOOK, 'Nhóm quá dài để kiểm tra xưng hô thêm; cần rà soát bản dịch'),
     'ambiguous_reference': (NOTE, 'Câu có chỗ mơ hồ'),
     'glossary_conflict': (LOOK, 'Tên hoặc thuật ngữ chưa thống nhất'),
+    'glossary_leftover': (LOOK, 'Bản dịch đã dùng tên hoặc thuật ngữ trong danh sách từ cấm; đối chiếu tên đã chốt'),
+    'choppy_commas': (LOOK, 'Câu có nhiều dấu phẩy hoặc bị ngắt thành nhiều cụm ngắn'),
+    'ai_appositive': (LOOK, 'Cụm giải thích chen sau dấu phẩy có thể làm thoại cứng'),
+    'repeated_particle': (LOOK, 'Hai bóng liền kề của cùng người nói lặp từ đệm cuối câu'),
     'quote_cross_batch': (LOOK, 'Câu nhắc lại từ nhóm trước; kiểm tra hai bản dịch có nhất quán'),
     'reading_order_review': (LOOK, 'Trang giữ thứ tự đọc cũ để bảo toàn bản đã dịch hoặc sửa tay; cần kiểm tra'),
     'numeric_source_unverified': (LOOK, 'Nguồn có số chưa được xác nhận; đối chiếu chữ số và đơn vị với ảnh gốc'),
@@ -68,12 +74,17 @@ def severity(codes):
 
 def collect_items(log, texts):
     """Flatten a draft log into per-bubble items and per-page statuses."""
+    from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+    key, _ = find_key(DEFAULT_KEY_ENV)
     items, pages = [], []
     for page in log.get('pages', []):
         pid = page['page']
-        if page.get('status') == 'failed':
-            pages.append({'page': pid, 'status': FIX, 'reasons': ['page_failed'], 'detail': page.get('error', '')})
-            items.append({'page': pid, 'region': None, 'codes': ['page_failed'], 'severity': FIX, 'detail': page.get('error', '')})
+        if page.get('status') in ('failed', 'integrity_pending'):
+            reason = 'output_integrity' if page['status'] == 'integrity_pending' else 'page_failed'
+            detail = redact_diagnostic(page.get('error', ''), key)
+            pages.append({'page': pid, 'status': FIX, 'reasons': [reason], 'detail': detail})
+            items.append({'page': pid, 'region': None, 'codes': [reason], 'severity': FIX,
+                          'detail': detail, 'files': page.get('files', {})})
             continue
         per = {}
 

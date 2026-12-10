@@ -6,9 +6,12 @@ import importlib
 import os
 import sys
 import tempfile
+import time
 import types
 
 import numpy as np
+
+from . import perf_trace
 
 ROOT=Path(__file__).resolve().parent.parent/'models/magi'
 PANEL_WEIGHTS_SHA256='368bdc4363b8daecb29b524dbd607ab31546a92e4b0b25c819ad65594ffb540f'
@@ -55,8 +58,32 @@ def panel_weights():
     return target
 
 
+_MAGI_STATS = {
+    'loads': 0,
+    'process_cold_starts': 0,
+    'reloads_after_eviction': 0,
+    'evictions': 0,
+    'cache_hits': 0,
+    'cache_misses': 0,
+}
+
+
+def magi_stats():
+    """Return MAGI model load, eviction, and cache hit/miss counters."""
+    info = _load_model.cache_info()
+    return {
+        **_MAGI_STATS,
+        'cache_currsize': int(info.currsize),
+    }
+
+
+def reset_magi_stats():
+    for key in _MAGI_STATS:
+        _MAGI_STATS[key] = 0
+
+
 @lru_cache(maxsize=1)
-def model():
+def _load_model():
     for filename,expected in CHECKS.items():
         if filename=='model.safetensors':continue
         path=ROOT/filename
@@ -95,9 +122,74 @@ def model():
             else:sys.modules[name]=value
 
 
+def _clear_model_cache():
+    if _load_model.cache_info().currsize > 0:
+        _MAGI_STATS['evictions'] += 1
+        if perf_trace.is_enabled():
+            perf_trace.record_event(
+                'magi_model_evict',
+                evictions=_MAGI_STATS['evictions'],
+                **perf_trace.sample_memory(include_system=False),
+            )
+    _load_model.cache_clear()
+
+
+def model():
+    before = _load_model.cache_info()
+    was_cached = before.currsize > 0
+    tracing = perf_trace.is_enabled()
+    started = time.perf_counter() if tracing else 0.0
+    net = _load_model()
+    if was_cached:
+        _MAGI_STATS['cache_hits'] += 1
+        if tracing:
+            perf_trace.record_event(
+                'magi_model_load',
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                cache_hit=True,
+                cache_miss=False,
+                cold_start=False,
+                reload_after_eviction=False,
+                load_index=_MAGI_STATS['loads'],
+                evictions=_MAGI_STATS['evictions'],
+                cache_currsize=1,
+                ok=True,
+            )
+    else:
+        _MAGI_STATS['cache_misses'] += 1
+        _MAGI_STATS['loads'] += 1
+        is_reload = _MAGI_STATS['evictions'] > 0 or _MAGI_STATS['loads'] > 1
+        is_cold = not is_reload
+        if is_cold:
+            _MAGI_STATS['process_cold_starts'] += 1
+        else:
+            _MAGI_STATS['reloads_after_eviction'] += 1
+        if tracing:
+            perf_trace.record_event(
+                'magi_model_load',
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                cache_hit=False,
+                cache_miss=True,
+                cold_start=is_cold,
+                reload_after_eviction=is_reload,
+                load_index=_MAGI_STATS['loads'],
+                evictions=_MAGI_STATS['evictions'],
+                cache_currsize=1,
+                ok=True,
+                **perf_trace.sample_memory(include_system=True),
+            )
+    return net
+
+
+model.cache_info = _load_model.cache_info
+model.cache_clear = _clear_model_cache
+
+
 def panels(rgb):
     import torch
     from transformers.image_transforms import center_to_corners_format
+    tracing = perf_trace.is_enabled()
+    started = time.perf_counter() if tracing else 0.0
     h,w=rgb.shape[:2]
     with torch.inference_mode():
         net=model()
@@ -115,4 +207,11 @@ def panels(rgb):
         left=max(0,min(w,round(x1)));top=max(0,min(h,round(y1)))
         right=max(0,min(w,round(x2)));bottom=max(0,min(h,round(y2)))
         if right>left and bottom>top:boxes.append([left,top,right-left,bottom-top])
+    if tracing:
+        perf_trace.record_event(
+            'magi_panels',
+            elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            count=len(boxes),
+            ok=True,
+        )
     return boxes

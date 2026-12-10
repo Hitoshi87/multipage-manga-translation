@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -17,8 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .daemon_client import claim_job
-from .hardware import is_low_memory_machine, windows_memory
+from .hardware import is_low_memory_machine, performance_thread_count, windows_memory
 from .io import read_json, write_json
+from . import perf_trace
 from .worker_heartbeat import heartbeat
 
 SCAN_CACHES = (
@@ -37,7 +39,7 @@ SHARED_CACHES = (
 )
 
 SCAN_OPERATIONS = frozenset((
-    'scan', 'ocr_assist', 'translation_auto_ocr_page',
+    'scan', 'scan_and_ocr_batch', 'ocr_assist', 'translation_auto_ocr_page',
     'translation_ocr_crop', 'translation_ocr_suggest_batch', 'alignment_suggest',
 ))
 CLEAN_OPERATIONS = frozenset((
@@ -48,7 +50,7 @@ HEAVY_INPAINT_CACHES = (
     ('manga_ai.aot_inpaint', 'session'),
 )
 
-MAX_DAEMON_RSS_KIB = int(1.2 * 1024 * 1024)
+MAX_DAEMON_RSS_KIB = int(2.2 * 1024 * 1024)
 
 
 def current_rss_kib() -> int:
@@ -69,18 +71,18 @@ def current_rss_kib() -> int:
     return 0
 
 
-def system_memory_tight() -> bool:
+def system_memory_tight(min_free=25) -> bool:
     try:
         if sys.platform == 'darwin':
             from .photoshop_supervisor import system_free_percent
             free = system_free_percent()
-            return free is not None and free < 25
+            return free is not None and free < min_free
         if sys.platform == 'win32':
             total, available, _ = windows_memory()
         else:
             info = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
             total, available = (int(info[key].split()[0]) for key in ('MemTotal', 'MemAvailable'))
-        return total > 0 and available / total < .25
+        return total > 0 and available / total < min_free / 100
     except (OSError, ValueError, KeyError, AttributeError):
         return False
     return False
@@ -125,11 +127,25 @@ def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool
                 cleared.append(name)
     if cleared:
         gc.collect()
+        if perf_trace.is_enabled():
+            perf_trace.record_event(
+                'daemon_model_eviction',
+                stage_name=keep_stage or 'all',
+                evicted=cleared,
+                count=len(cleared),
+                ok=True,
+                **perf_trace.sample_memory(include_system=False),
+            )
     return {'released': cleared, 'keep_stage': keep_stage}
 
 
 def release_detectors_for_inpaint():
-    if should_constrain_memory() and _clear_targets(SCAN_CACHES + CLEAN_CACHES + SHARED_CACHES):
+    if not should_constrain_memory():
+        return
+    targets = SCAN_CACHES + CLEAN_CACHES
+    if performance_thread_count() is None or current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
+        targets += SHARED_CACHES
+    if _clear_targets(targets):
         gc.collect()
 
 
@@ -156,7 +172,7 @@ class MemoryBudgetTracker:
         if self.active_stage is None or time.monotonic() - self.last_pressure_check < 2:
             return []
         self.last_pressure_check = time.monotonic()
-        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight():
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
             self.active_stage = None
             return release_models()['released']
         return []
@@ -174,25 +190,170 @@ class MemoryBudgetTracker:
         if stage is None:
             return released + self._release_under_pressure()
         constrained = should_constrain_memory()
-        if constrained and (self.active_stage != stage or not self.constrained):
+        if self.active_stage != stage or (constrained and not self.constrained):
             released.extend(release_models(keep_stage=stage)['released'])
         self.constrained = constrained
         self.active_stage = stage
         return released
 
-    def after_dispatch(self, operation: str | None) -> list[str]:
+    def after_dispatch(self, operation: str | None, *, failed=False) -> list[str]:
         stage = stage_for_operation(operation)
         if stage is None:
             return self._release_under_pressure()
-        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or (not self.constrained and system_memory_tight()):
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
             self.active_stage = None
             return release_models(None)['released']
-        if stage == 'clean':
+        if stage == 'clean' and failed:
             released = _clear_targets(HEAVY_INPAINT_CACHES)
             if released:
                 gc.collect()
             return released
         return []
+
+
+def scan_and_ocr_batch(project, entries, settings, cancel=None):
+    from . import volume_scan
+
+    entries = volume_scan.batch_entries(entries)
+    known = volume_scan.existing_replies(project, entries)
+    todo = [entry for entry in entries if entry['page_id'] not in known]
+    if todo:
+        volume_scan.PAGES_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.jpeg-scan-', dir=volume_scan.PAGES_ROOT) as scratch:
+            staged = volume_scan.stage(todo, settings, Path(scratch), cancel)
+            volume_scan.publish(project, staged, cancel)
+            known.update((reply['page_id'], reply) for reply in staged)
+    return {'pages':volume_scan.public_replies([known[entry['page_id']] for entry in entries])}
+
+
+def _scan_ahead_memory_blocked(pressure, *, check_memory_pressure: bool = True) -> str | None:
+    if pressure and Path(pressure).exists():
+        return 'pressure_file'
+    if check_memory_pressure:
+        if current_rss_kib() >= MAX_DAEMON_RSS_KIB:
+            return 'daemon_rss'
+        if system_memory_tight(15):
+            return 'system_memory'
+    return None
+
+
+def with_scan_ahead(project, plan, window_end, cancel, translate):
+    """Overlap one private bounded scan with the last API group, then join before releasing the lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import volume_scan
+    from .engine import Cancelled
+    from .translation import service
+
+    entries = volume_scan.batch_entries(plan['pages'])
+    if type(window_end) is not int or any(not window_end < e['ordinal'] <= window_end+4 for e in entries):
+        raise ValueError('Chỉ được chuẩn bị tối đa bốn trang ngay sau cửa sổ dịch hiện tại')
+    pressure = plan.get('pressure')
+    check_memory = plan.get('check_memory_pressure', True) is not False
+    blocked_reason = _scan_ahead_memory_blocked(pressure, check_memory_pressure=check_memory)
+    if blocked_reason is not None:
+        if perf_trace.is_enabled():
+            perf_trace.record_event('scan_ahead_skipped', stage_name=blocked_reason, count=0, ok=True)
+        return translate(None)
+
+    has_snapshot = any(entry.get('input_kind') == 'snapshot' for entry in entries)
+    default_max_items = volume_scan.DEFAULT_SCAN_AHEAD_MAX_ITEMS if has_snapshot else 4
+    max_items = plan.get('max_items', default_max_items)
+    if type(max_items) is not int or not 1 <= max_items <= 4:
+        raise ValueError('Giới hạn hàng đợi scan-ahead không hợp lệ')
+    byte_budget = plan.get('max_decoded_bytes', volume_scan.DEFAULT_SCAN_AHEAD_BYTE_BUDGET)
+    if type(byte_budget) is not int or byte_budget < 1:
+        raise ValueError('Ngân sách byte giải mã scan-ahead không hợp lệ')
+
+    known = {p['page_id'] for p in service.load(project)['pages']}
+    admitted = []
+    queued_bytes = 0
+    budget_skipped = 0
+    for entry in entries:
+        if len(admitted) >= max_items:
+            break
+        if entry['page_id'] in known:
+            continue
+        if not volume_scan.can_scan_entry(entry):
+            continue
+        probe_path = entry['snapshot'] if entry.get('input_kind') == 'snapshot' else entry['input']
+        info = volume_scan.estimate_decoded_bytes(probe_path, channels=4)
+        if info is None:
+            continue
+        if queued_bytes + info['decoded_bytes'] > byte_budget:
+            budget_skipped += 1
+            break
+        admitted.append(entry)
+        queued_bytes += info['decoded_bytes']
+    entries = admitted
+    if not entries:
+        if perf_trace.is_enabled() and budget_skipped:
+            perf_trace.record_event('scan_ahead_skipped', stage_name='byte_budget', count=budget_skipped, ok=True)
+        return translate(None)
+    stop = threading.Event()
+
+    def cancelled():
+        return stop.is_set() or (cancel and Path(cancel).exists()) or (pressure and Path(pressure).exists())
+
+    volume_scan.PAGES_ROOT.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(prefix='.jpeg-ahead-', dir=volume_scan.PAGES_ROOT) as scratch,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix='manga-scan-ahead') as pool):
+        future = None
+        bg_timing = {'started': None, 'ended': None}
+        fg_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
+
+        def _run_bg_stage():
+            bg_timing['started'] = time.perf_counter()
+            try:
+                return volume_scan.stage(entries, plan['settings'], Path(scratch), cancelled)
+            finally:
+                bg_timing['ended'] = time.perf_counter()
+
+        def start():
+            nonlocal future
+            if future is None and not cancelled():
+                if _scan_ahead_memory_blocked(pressure, check_memory_pressure=check_memory) is not None:
+                    return
+                # The API is the only foreground work during prefetch.
+                # Release clean/inpaint models before the private scan.
+                release_models(keep_stage='scan')
+                future = pool.submit(_run_bg_stage)
+
+        try:
+            report = translate(start)
+            fg_ended = time.perf_counter() if perf_trace.is_enabled() else 0.0
+            if future is None:
+                return report
+            if not report['done'] or report['aborted'] or cancelled():
+                stop.set()
+                return report
+            try:
+                join_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
+                staged = future.result()
+                join_wait_ms = (time.perf_counter() - join_started) * 1000.0 if perf_trace.is_enabled() else 0.0
+                volume_scan.publish(project, staged, cancelled)
+                report['scan_ahead'] = volume_scan.public_replies(staged)
+                if perf_trace.is_enabled() and bg_timing['started'] is not None:
+                    bg_end = bg_timing['ended'] or time.perf_counter()
+                    ov_start = max(fg_started, bg_timing['started'])
+                    ov_end = min(fg_ended, bg_end)
+                    overlap_ms = max(0.0, (ov_end - ov_start) * 1000.0)
+                    perf_trace.record_event(
+                        'scan_ahead_overlap',
+                        wall_ms=(time.perf_counter() - fg_started) * 1000.0,
+                        elapsed_ms=(bg_end - bg_timing['started']) * 1000.0,
+                        wait_ms=join_wait_ms,
+                        overlap_ms=overlap_ms,
+                        bytes=queued_bytes,
+                        count=len(staged),
+                        ok=True,
+                    )
+            except Cancelled:
+                pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                report['scan_ahead_error'] = str(exc)
+            return report
+        finally:
+            stop.set()
 
 
 def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudgetTracker) -> int:
@@ -209,6 +370,7 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
 
     with heartbeat(request_path.parent / 'heartbeat'):
         operation = 'unknown'
+        code = 1
         try:
             request = read_json(request_path)
             request['cancel'] = str(request_path.with_name('cancel'))
@@ -223,12 +385,14 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
             response = {'ok': True, 'result': result}
             code = 0
         except Exception as exc:
-            worker_log(traceback.format_exc())
-            response = {'ok': False, 'error': str(exc), 'type': type(exc).__name__}
+            from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+            key, _ = find_key(DEFAULT_KEY_ENV)
+            worker_log(redact_diagnostic(traceback.format_exc(), key))
+            response = {'ok': False, 'error': redact_diagnostic(exc, key), 'type': type(exc).__name__}
             code = 1
         finally:
             try:
-                tracker.after_dispatch(operation)
+                tracker.after_dispatch(operation, failed=code != 0)
             except Exception:
                 pass
         worker_log('Daemon worker kết thúc: ' + str(code) + '; thời gian ' + str(round(time.monotonic() - started, 1)) + ' giây')

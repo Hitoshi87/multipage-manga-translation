@@ -65,12 +65,44 @@ def ctd_mask(rgb):
     return (cv2.resize(mask[0,0,:nh,:nw], (w,h), interpolation=cv2.INTER_LINEAR) > .3).astype(np.uint8)
 
 
-def detailed_mask(rgb, method, cancel=None, cached_koharu_mask=None):
+def _target_text_windows(detections, target_boxes, width, height):
+    from .clean_refinement import text_window
+
+    def overlaps(first, second):
+        x0, y0, x1, y1 = first
+        a0, b0, a1, b1 = second
+        return max(0, min(x1, a1)-max(x0, a0)) * max(0, min(y1, b1)-max(y0, b0))
+
+    # Match the dilation in complete_glyphs and the 8 px glyph window used
+    # by art_draft. Some accepted detections straddle the edge of the box.
+    radius = max(1, min(5, round(max(height, width)/1440)))
+    targets = [(x, y, x+w, y+h) for x, y, w, h in target_boxes]
+    relevant = [(x0-radius, y0-radius, x1+radius, y1+radius) for x0, y0, x1, y1 in targets]
+    for detection in detections:
+        if detection['kind'] != 'in_bubble' or detection['confidence'] < .8:
+            continue
+        x, y, w, h = detection['box']
+        if any(overlaps((x, y, x+w, y+h), target) >= .85*w*h for target in targets):
+            pad = 8 + radius
+            relevant.append((x-pad, y-pad, x+w+pad, y+h+pad))
+    windows = {i: text_window(d['box'], width, height) for i, d in enumerate(detections) if d['confidence'] >= .85}
+    kept = set()
+    # Both local CTD and glyph completion share mask pixels in overlapping
+    # windows. Keep each touching chain to preserve the original mask there.
+    while relevant:
+        matched = {i for i in windows.keys()-kept if any(overlaps(windows[i], area) for area in relevant)}
+        kept.update(matched)
+        relevant = [windows[i] for i in matched]
+    return [d for i, d in enumerate(detections) if i in kept]
+
+
+def detailed_mask(rgb, method, cancel=None, cached_koharu_mask=None, *, target_boxes=None):
     from .engine import check_cancel
     from .comic_text_ai import detect_multiscale
     from .clean_refinement import complete_glyphs, text_window
     h, w = rgb.shape[:2]
     detections = detect_multiscale(rgb, cancel=cancel)
+    focused = detections if target_boxes is None else _target_text_windows(detections, target_boxes, w, h)
     base = (ctd_mask(rgb) if method in ('ctd', 'hybrid') else
             crop_mask(rgb) if method == 'mask' else
             cached_koharu_mask.copy() if cached_koharu_mask is not None else koharu_mask(rgb))
@@ -78,7 +110,7 @@ def detailed_mask(rgb, method, cancel=None, cached_koharu_mask=None):
         base |= koharu_mask(rgb)
     # Local CTD retains fine glyphs lost when a 4320px page becomes 1024px.
     # Restrict extra evidence to independently detected text, not the whole crop.
-    for d in detections:
+    for d in focused:
         check_cancel(cancel)
         if d['confidence'] < .85:
             continue
@@ -88,7 +120,7 @@ def detailed_mask(rgb, method, cancel=None, cached_koharu_mask=None):
         left, top, right, bottom = max(0, x0-context), max(0, y0-context), min(w, x1+context), min(h, y1+context)
         local = ctd_mask(rgb[top:bottom, left:right])
         base[y0:y1, x0:x1] |= local[y0-top:y1-top, x0-left:x1-left]
-    return complete_glyphs(rgb, base, detections), detections
+    return complete_glyphs(rgb, base, focused), detections
 
 
 @lru_cache(maxsize=2)

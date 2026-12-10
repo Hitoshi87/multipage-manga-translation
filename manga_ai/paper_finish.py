@@ -24,14 +24,6 @@ INK_BELOW = 150         # darker than this is ink or artwork: never repainted
 FLAT_SHARE = .9         # share of untouched interior pixels that must already be paper
 
 
-def _inside(shape, size):
-    mask = np.zeros(size, bool)
-    for y, left, right in shape['rows']:
-        if 0 <= y < size[0]:
-            mask[y, max(0, left):max(0, right)] = True
-    return mask
-
-
 def paper_colour(rgb, gray, free):
     """Most frequent value per channel among bright, untouched interior pixels, or None."""
     sample = free & (gray >= 235)
@@ -46,7 +38,17 @@ def paper_colour(rgb, gray, free):
 
 def finish_region(rgb, gray, overlay, shape):
     """Flatten one balloon in place; returns the number of pixels repainted (0 when skipped)."""
-    inside = _inside(shape, gray.shape)
+    height, width = gray.shape
+    rows = [(y, max(0, left), min(width, right)) for y, left, right in shape['rows']
+            if 0 <= y < height and max(0, left) < min(width, right)]
+    if not rows:
+        return 0
+    x0, x1 = min(left for _, left, _ in rows), max(right for _, _, right in rows)
+    y0, y1 = min(y for y, _, _ in rows), max(y for y, _, _ in rows)+1
+    rgb, gray, overlay = rgb[y0:y1, x0:x1], gray[y0:y1, x0:x1], overlay[y0:y1, x0:x1]
+    inside = np.zeros(gray.shape, bool)
+    for y, left, right in rows:
+        inside[y-y0, left-x0:right-x0] = True
     painted = (overlay[:, :, 3] > 0) & inside
     if not painted.any():
         return 0

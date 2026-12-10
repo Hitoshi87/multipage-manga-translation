@@ -80,6 +80,36 @@ class SupervisorTest(unittest.TestCase):
             self.assertTrue(all('MTA_SUPERVISED_CURSOR=0' in attempt for attempt in attempts))
             wait.assert_called_once()
 
+    def test_payment_failure_waits_for_manual_resume_at_same_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.make_job(tmp)
+            attempts = []
+            waiting = []
+
+            def attempt(app, wrapper, **kwargs):
+                attempts.append(Path(wrapper).read_text(encoding='utf8'))
+                response = {'state': 'failed', 'message': 'Đã dừng dịch: API HTTP 402'} if len(attempts) == 1 else {'state': 'complete'}
+                write_json(Path(wrapper).with_suffix('.json'), response)
+                return SimpleNamespace(stderr='')
+
+            def resume(_):
+                self.assertEqual(len(attempts), 1)
+                waiting.append(read_json(job.parent / 'supervisor_status.json'))
+                (job.parent / 'resume').touch()
+
+            with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                 patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
+                 patch.object(supervisor, 'system_free_percent', return_value=70), \
+                 patch.object(supervisor, 'credential_version', return_value=('environment', None)), \
+                 patch.object(supervisor, 'notify_user'):
+                result = supervisor.run_job(job, sleep=resume)
+            self.assertEqual(result['state'], 'complete')
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(all('MTA_SUPERVISED_CURSOR=0' in value for value in attempts))
+            self.assertEqual([value['state'] for value in waiting], ['waiting_auth'])
+            self.assertIn('số dư', waiting[0]['message'])
+            self.assertFalse((job.parent / 'resume').exists())
+
     def test_upstream_outage_cools_down_then_resumes_same_cursor(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = self.make_job(tmp)
@@ -129,7 +159,12 @@ class SupervisorTest(unittest.TestCase):
             self.assertIn('MTA_SUPERVISED_BATCH_SIZE=1', attempts[1])
             self.assertEqual(start.call_count, 2)
             quit_empty.assert_called_once_with('/Photoshop.app')
-            self.assertEqual(read_json(job.parent / 'supervisor_status.json')['state'], 'complete')
+            status = read_json(job.parent / 'supervisor_status.json')
+            self.assertEqual(status['state'], 'complete')
+            self.assertEqual(status['timings'], result['timings'])
+            recycle, = status['timings']['ps_recycle']
+            self.assertEqual(recycle['cursor'], 4)
+            self.assertGreaterEqual(recycle['seconds'], 0)
 
     def test_live_photoshop_without_response_is_never_replayed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,10 +272,40 @@ class SupervisorTest(unittest.TestCase):
                  patch.object(supervisor,'process_alive',return_value=False), \
                  patch.object(supervisor,'start_photoshop',return_value=12):
                 result=supervisor.run_job(job,sleep=lambda _:None)
-            self.assertEqual(sizes,[2,1])
+            self.assertEqual(sizes,[4,1])
             self.assertEqual(result['state'],'complete')
             self.assertEqual(result['min_system_free_percent'],15)
             self.assertEqual(result['last_min_system_free_percent'],40)
+
+    def test_soft_memory_threshold_limits_attempt_then_restores_two_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.make_job(tmp)
+            attempts = []
+            peaks = [3000000, supervisor.RECYCLE_RSS_KIB, 3000000, 3000000, 3000000]
+            minima = [50, 50, 24, 50, 50]
+            cursors = [4, 12, 14, 16, 18]
+
+            def attempt(app, wrapper, **kwargs):
+                import re
+                self.assertEqual(kwargs['memory_limit_kib'], supervisor.RECYCLE_RSS_KIB)
+                text = Path(wrapper).read_text()
+                i = len(attempts)
+                attempts.append(tuple(int(re.search(key+r'=(\d+)', text)[1])
+                                      for key in ('MTA_SUPERVISED_BATCH_SIZE', 'MTA_SUPERVISED_MAX_BATCHES')))
+                response = {'state':'recycle', 'next_cursor':cursors[i]} if i < len(peaks) else {'state':'complete'}
+                write_json(Path(wrapper).with_suffix('.json'), response)
+                return SimpleNamespace(stderr='', peak_rss_kib=peaks[i] if i < len(peaks) else peaks[-1],
+                                       min_system_free_percent=minima[i] if i < len(minima) else minima[-1])
+
+            with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                 patch.object(supervisor, 'physical_memory_limit_kib', return_value=5500000), \
+                 patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
+                 patch.object(supervisor, 'system_free_percent', return_value=50), \
+                 patch.object(supervisor, 'process_alive', return_value=False), \
+                 patch.object(supervisor, 'start_photoshop', return_value=12):
+                result = supervisor.run_job(job, sleep=lambda _:None)
+            self.assertEqual(attempts, [(4,1),(4,2),(2,1),(2,1),(2,1),(4,2)])
+            self.assertEqual(result['state'],'complete')
 
     def test_cancellation_before_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:

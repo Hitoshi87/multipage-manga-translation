@@ -4,6 +4,8 @@ import re
 import unicodedata
 from collections import Counter
 
+from .dialogue import forbidden_matches
+
 PLACEHOLDER = re.compile(r'\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|%\([^)]+\)[a-zA-Z]|%[0-9]*\$?[sdif]|<[^<>]+>')
 JAPANESE = re.compile(r'[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]')
 MAX_LENGTH_RATIO = 4.0
@@ -13,7 +15,14 @@ ODD_SYMBOLS = re.compile(
     r'|[\U0001F300-\U0001FAFF\u2600-\u27BF]|\.{4,}|\u2026\.+|[^\W\d_]/[^\W\d_]|\((?:TN|Note|lit\.)[^)]*\)', re.I)
 DASH_IN_TEXT = re.compile(r'[\u2014\u2013]|\s-\s|--')
 DASH_IN_SOURCE = re.compile(r'[\u2015\u2500\u2014\u2013\uff0d-]')
-FLAGS = frozenset(('ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'needs_review'))
+WORD = re.compile(r"[^\W\d_]+(?:[’'-][^\W\d_]+)*")
+SENTENCE_END = re.compile(r'[.!?…\n]+')
+AI_APPOSITIVE = re.compile(
+    r'^\s*[A-Z][a-z]+(?:[ -][A-Z][a-z]+)*,\s+(?i:người|kẻ|một|nguyên là|tức)\b'
+    r'|,\s*(?i:(?:người|kẻ)\s+\w+|(?:thứ|cái|nơi|điều)\s+(?:mà|vừa|được)\b'
+    r'|(?:nguyên là|tức cha của|tức mẹ của)\b)', re.MULTILINE)
+FINAL_PARTICLE = re.compile(r'\b(đấy|nhỉ)[\s.!?…’”"»)\]]*$', re.IGNORECASE)
+FLAGS = frozenset(('ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'needs_review', 'no_dialogue'))
 
 
 def term_matches(jp, vi, source, translation):
@@ -61,7 +70,6 @@ def validate_response(raw, targets, *, notes=None):
     expected = [s['id'] for s in targets]
     if len(expected) != len(set(expected)):
         raise ValueError('Duplicate target IDs')
-    by_id = {s['id']: s.get('jp', '') for s in targets if isinstance(s, dict) and 'id' in s}
     rows = obj['translations']
     for r in rows:
         if not isinstance(r, dict):
@@ -84,12 +92,10 @@ def validate_response(raw, targets, *, notes=None):
                 else:
                     norm_flags.append(f)
             r['flags'] = norm_flags
-        if isinstance(r.get('vi'), str) and not r['vi'].strip():
-            src_jp = by_id.get(r.get('id'), '')
-            if isinstance(src_jp, str) and src_jp.strip() and not re.search(r'[0-9A-Za-z\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff]', src_jp):
-                r['vi'] = '…'
     if any(not isinstance(r, dict) or not {'id', 'vi', 'flags'}.issubset(r) or set(r)-{'id','vi','flags','source_evidence'} or not isinstance(r['id'], str)
-           or not isinstance(r['vi'], str) or not r['vi'].strip() or not isinstance(r['flags'], list)
+           or not isinstance(r['vi'], str) or not isinstance(r['flags'], list)
+           or (r['vi'] == '') != ('no_dialogue' in r['flags'])
+           or (r['vi'] != '' and not r['vi'].strip())
            or any(not isinstance(f, str) or f not in FLAGS for f in r['flags']) for r in rows):
         raise ValueError('Invalid translation entry')
     if [r['id'] for r in rows] != expected:
@@ -125,7 +131,18 @@ def validate_response(raw, targets, *, notes=None):
     return rows
 
 
-def qa_warnings(source, text):
+def _choppy_commas(text):
+    for sentence in SENTENCE_END.split(text):
+        clauses = sentence.split(',')
+        if len(clauses) >= 4 and 0 < len(WORD.findall(sentence)) < 12:
+            return True
+        inner = [bool(WORD.fullmatch(clause.strip())) for clause in clauses[1:-1]]
+        if any(first and second for first, second in zip(inner, inner[1:])):
+            return True
+    return False
+
+
+def qa_warnings(source, text, *, forbidden_terms=(), previous_text='', speaker=None, previous_speaker=None):
     """Deterministic hints for review; they do not judge translation quality."""
     result = []
     if JAPANESE.search(text):
@@ -145,6 +162,16 @@ def qa_warnings(source, text):
             result.append('leading_ellipsis')
         if len(re.findall(r'\u2026|\.{3}', text)) > 1:
             result.append('ellipsis_heavy')
+    if _choppy_commas(text):
+        result.append('choppy_commas')
+    if AI_APPOSITIVE.search(text):
+        result.append('ai_appositive')
+    if forbidden_matches(text, forbidden_terms):
+        result.append('glossary_leftover')
+    if speaker and speaker == previous_speaker:
+        current_particle, previous_particle = FINAL_PARTICLE.search(text), FINAL_PARTICLE.search(previous_text)
+        if current_particle and previous_particle and current_particle[1].lower() == previous_particle[1].lower():
+            result.append('repeated_particle')
     if len(source.strip()) >= 3 and len(text.strip()) / len(source.strip()) > MAX_LENGTH_RATIO:
         result.append('long_for_bubble')
     return result

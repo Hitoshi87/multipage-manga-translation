@@ -9,11 +9,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 import uuid
 from pathlib import Path
 
 from .io import import_text, parse_translations, read_json, write_json, import_translation_folder
+from . import perf_trace
 
 
 def doctor():
@@ -47,6 +49,44 @@ def doctor():
 
 
 def dispatch(request):
+    trace_override = request.get('perf_trace') if isinstance(request, dict) else None
+    with perf_trace.use_trace_path(trace_override):
+        if not perf_trace.is_enabled():
+            return _dispatch_locked(request)
+        t_wall = time.perf_counter()
+        ctx_fields = {
+            'operation': request.get('operation'),
+            'request_id': request.get('request_id'),
+            'run_id': request.get('run_id'),
+            'page_id': request.get('page_id'),
+            'group_id': request.get('group_id'),
+        }
+        lock_wait_ms = [0.0]
+        ok = True
+        error_type = None
+        with perf_trace.trace_context(**ctx_fields):
+            try:
+                return _dispatch_locked(request, lock_wait_ms=lock_wait_ms)
+            except Exception as exc:
+                ok = False
+                error_type = type(exc).__name__
+                raise
+            finally:
+                wall_ms = (time.perf_counter() - t_wall) * 1000.0
+                elapsed_ms = max(0.0, wall_ms - lock_wait_ms[0])
+                perf_trace.record_event(
+                    'backend_processing',
+                    elapsed_ms=elapsed_ms,
+                    wall_ms=wall_ms,
+                    wait_ms=lock_wait_ms[0],
+                    ok=ok,
+                    error_type=error_type,
+                    cache_stats=perf_trace.collect_cache_stats(),
+                    **perf_trace.sample_memory(include_system=False),
+                )
+
+
+def _dispatch_locked(request, lock_wait_ms=None):
     # An orphaned worker can outlive a crashed Photoshop process. Serialize
     # all project requests until it finishes, including reads of its state.
     scope = request.get('worker_scope')
@@ -55,16 +95,27 @@ def dispatch(request):
         # Resolve the project before appending the suffix so aliases and a
         # symlink to the same project do not create separate worker locks.
         canonical_scope = Path(scope).expanduser().resolve()
+        t0 = time.perf_counter() if lock_wait_ms is not None else 0.0
         with project_lock(str(canonical_scope) + '.workers', request.get('cancel')):
-            return _dispatch_with_project_lock(request)
-    return _dispatch_with_project_lock(request)
+            if lock_wait_ms is not None:
+                lock_wait_ms[0] += (time.perf_counter() - t0) * 1000.0
+            return _dispatch_with_project_lock(request, lock_wait_ms=lock_wait_ms)
+    return _dispatch_with_project_lock(request, lock_wait_ms=lock_wait_ms)
 
 
-def _dispatch_with_project_lock(request):
+def _dispatch_with_project_lock(request, lock_wait_ms=None):
     project = request.get('project')
-    if project and str(request.get('operation', '')).startswith('translation_'):
+    operation = request.get('operation', '')
+    if project and (
+        str(operation).startswith('translation_')
+        or str(operation).startswith('feedback_')
+        or operation == 'scan_and_ocr_batch'
+    ):
         from .project_lock import project_lock
+        t0 = time.perf_counter() if lock_wait_ms is not None else 0.0
         with project_lock(project, request.get('cancel')):
+            if lock_wait_ms is not None:
+                lock_wait_ms[0] += (time.perf_counter() - t0) * 1000.0
             return _dispatch(request)
     return _dispatch(request)
 
@@ -73,6 +124,9 @@ def _dispatch(request):
     if request.get("accel"):
         os.environ["MANGA_ACCEL"] = str(request["accel"]).lower()
     operation = request.get("operation")
+    if operation == 'scan_and_ocr_batch':
+        from .worker_daemon import scan_and_ocr_batch
+        return scan_and_ocr_batch(request['project'], request['pages'], request['settings'], request.get('cancel'))
     if operation == "release_models":
         from .worker_daemon import release_models
         return release_models(request.get("keep_stage"), release_heavy_inpaint=bool(request.get("release_heavy_inpaint")))
@@ -82,6 +136,61 @@ def _dispatch(request):
     if operation == 'review_mark':
         from .report import mark_reviewed
         return {'marked': mark_reviewed(request['state'], request['keys'], request.get('status', 'done'))}
+    if isinstance(operation, str) and operation.startswith('feedback_'):
+        from . import feedback_importer
+        if operation == 'feedback_discover':
+            held_out = feedback_importer.protected_pages(path=request.get('held_out_path'))
+            if request.get('batch_path'):
+                batch = read_json(request['batch_path'])
+                return {
+                    'schema': 1,
+                    'source': str(request['batch_path']),
+                    'candidates': [feedback_importer.classify_cached_item(item, held_out)
+                                  for item in batch.get('candidates') or []],
+                    'conflicts': [feedback_importer.classify_cached_item(item, held_out)
+                                  for item in batch.get('conflicts') or []],
+                    'summary': batch.get('summary') or {
+                        'candidate_queue': len(batch.get('candidates') or []),
+                        'conflict_queue': len(batch.get('conflicts') or []),
+                    },
+                }
+            if request.get('sidecars') is not None:
+                return feedback_importer.discover_sidecar_candidates(
+                    request['project'],
+                    request['sidecars'],
+                    series=request.get('series', ''),
+                    volume=request.get('volume', ''),
+                    edition=request.get('edition', 'default'),
+                    held_out_pages=held_out,
+                )
+            return feedback_importer.discover_job_candidates(
+                request['jobs'],
+                request['projects_by_volume'],
+                series=request.get('series', ''),
+                edition=request.get('edition', 'default'),
+                held_out_pages=held_out,
+            )
+        if operation == 'feedback_apply_decision':
+            receipt_path = request.get('receipt_path')
+            held_out_path = request.get('held_out_path') or feedback_importer.DEFAULT_EVAL_PAGES_PATH
+            if receipt_path:
+                return feedback_importer.apply_decision_with_receipt(
+                    request['project'],
+                    request['decision'],
+                    receipt_path,
+                    use_lock=False,
+                    cancel=request.get('cancel'),
+                    held_out_path=held_out_path,
+                )
+            return feedback_importer.apply_decision(
+                request['project'],
+                request['decision'],
+                use_lock=False,
+                cancel=request.get('cancel'),
+                held_out_path=held_out_path,
+            )
+        if operation == 'feedback_reconcile':
+            return feedback_importer.reconcile_receipts(request['project'], request['receipts'])
     if isinstance(operation, str) and operation.startswith('translation_'):
         from .translation import service
         action = operation[len('translation_'):]
@@ -140,8 +249,20 @@ def _dispatch(request):
             return service.auto_ocr_page(request['project'],request['page_id'],request.get('cancel'))
         if action == 'visual_ocr_page':
             return service.visual_ocr_page(request['project'],request['page_id'],request.get('cancel'))
+        if action == 'visual_ocr_batch':
+            return service.visual_ocr_batch(request['project'], request['page_ids'], request.get('cancel'))
+        if action == 'audit_ocr':
+            return service.audit_ocr_sources(request['project'], request.get('page_ids'))
         if action == 'verify_page':
             return service.verify_page(request['manifest'], request['snapshot'])
+        if action == 'verify_jpeg':
+            from .volume_scan import verify_jpeg
+            verify_jpeg(request['project'], request['page_id'], request['input'])
+            return {'verified':True}
+        if action == 'verify_snapshot':
+            from .volume_scan import verify_snapshot
+            verify_snapshot(request['project'], request['page_id'], request['input'])
+            return {'verified':True}
         if action == 'prepare':
             return service.prepare(request['project'])
         if action == 'resume_or_prepare':
@@ -163,10 +284,17 @@ def _dispatch(request):
                     'omitted_context_count':group.get('omitted_context_count',0)}
         if action == 'autopilot':
             from .translation import autopilot
-            return autopilot.autopilot(request['project'], request.get('run_id'), max_attempts=int(request.get('max_attempts',3)),
-                budget_seconds=request.get('budget_seconds'), auto_exclude=request.get('auto_exclude') is not False, cancel=request.get('cancel'),
-                max_page_ordinal=request.get('max_page_ordinal'), max_groups=request.get('max_groups'),
-                max_slice_attempts=request.get('max_slice_attempts'), retry_parked=request.get('retry_parked') is True)
+            def translate(before_last_group=None):
+                return autopilot.autopilot(request['project'], request.get('run_id'), max_attempts=int(request.get('max_attempts',3)),
+                    budget_seconds=request.get('budget_seconds'), auto_exclude=request.get('auto_exclude') is not False, cancel=request.get('cancel'),
+                    max_page_ordinal=request.get('max_page_ordinal'), max_groups=request.get('max_groups'),
+                    max_slice_attempts=request.get('max_slice_attempts'), retry_parked=request.get('retry_parked') is True,
+                    ordered=request.get('ordered') is True, before_last_group=before_last_group)
+            if request.get('scan_ahead') and request.get('ordered') is True:
+                from .worker_daemon import with_scan_ahead
+                return with_scan_ahead(request['project'], request['scan_ahead'], request.get('max_page_ordinal'),
+                                       request.get('cancel'), translate)
+            return translate()
         if action == 'review_queue':
             from .report import review_queue
             return review_queue(request['project'], request['log'], request.get('state'))
@@ -226,6 +354,13 @@ def _dispatch(request):
             return service.approve_lettering(request['project'],request['run_id'],request['segment_id'],request['text'])
         if action == 'mapping':
             return service.export_mapping(request['project'], request['run_id'])
+        if action in ('output_inspect', 'output_publish', 'output_checkpoint'):
+            from .translation import output_integrity
+            return {
+                'output_inspect': output_integrity.inspect,
+                'output_publish': output_integrity.publish,
+                'output_checkpoint': output_integrity.checkpoint,
+            }[action](request)
         if action == 'draft_mapping':
             return service.export_mapping(request['project'], request['run_id'], draft=True, page_ids=request.get('page_ids'))
         raise ValueError('Thao tác dịch không được hỗ trợ: ' + action)
@@ -265,7 +400,8 @@ def _dispatch(request):
     if operation == "scan":
         from .engine import analyse
         return analyse(request["input"], request["out"], request.get("lang", "eng"),
-                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"), request.get('detector', 'opencv'), request.get('layout','opencv'), request.get('detail','standard'))
+                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"), request.get('detector', 'opencv'), request.get('layout','opencv'), request.get('detail','standard'),
+                       skip_tesseract=request.get('skip_tesseract') is True)
     if operation == 'inspect_input_memory':
         from .input_memory import inspect_inputs
         return {'items': inspect_inputs(request['paths'], int(request.get('requested_channels', 0)))}
@@ -274,7 +410,10 @@ def _dispatch(request):
         return list_engines()
     if operation == 'run_engine':
         from .engines import run_engine
-        return run_engine(request['engine_id'],request['manifest'],request['mapping'],request.get('cancel'),request.get('preview',False),request.get('engine_version'))
+        return run_engine(
+            request['engine_id'], request['manifest'], request['mapping'], request.get('cancel'),
+            request.get('preview', False), request.get('engine_version'),
+            experimental_p5=request.get('experimental_p5', False))
     if operation == "clean":
         from .engine import render_clean
         return render_clean(request["manifest"], request["mapping"], request.get("cancel"), request.get("preview", False))
@@ -338,6 +477,7 @@ def main(argv=None):
         if not args.response:
             parser.error("--response bắt buộc với --request")
         from .worker_heartbeat import heartbeat
+        from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
         import time
         started = time.monotonic()
         def worker_log(message):
@@ -358,33 +498,38 @@ def main(argv=None):
                 response = {"ok": True, "result": result}
                 code = 0
             except Exception as exc:
-                traceback.print_exc()
+                key, _ = find_key(DEFAULT_KEY_ENV)
+                diagnostic = redact_diagnostic(traceback.format_exc(), key)
+                print(diagnostic, end='', file=sys.stderr)
                 if os.name=='nt':
                     try:
                         with (args.request.parent/'worker.log').open('a',encoding='utf-8') as log:
-                            log.write(traceback.format_exc())
+                            log.write(diagnostic)
                     except OSError:
                         pass
-                response = {"ok": False, "error": str(exc), "type": type(exc).__name__}
+                response = {"ok": False, "error": redact_diagnostic(exc, key), "type": type(exc).__name__}
                 code = 1
             worker_log('Worker kết thúc: '+str(code)+'; thời gian '+str(round(time.monotonic()-started,1))+' giây')
         write_json(args.response, response)
         return code
     if args.command == "translate":
         import json
-        from .translation import autopilot, service as translation_service
-        if args.estimate_only:
-            print(json.dumps(autopilot.estimate(args.project), ensure_ascii=False, indent=2))
-            return 0
+        from .project_lock import project_lock
+        from .translation import autopilot
         def show(info):
             print(json.dumps({'group': f"{info['index']}/{info['total']}", 'status': info['status'], 'attempts': info['attempts'],
                               'error': info['error']}, ensure_ascii=False), flush=True)
         # Automatic cast lookahead is disabled until facts can be retrieved
         # with a verified temporal boundary; --no-cast remains accepted.
-        report = autopilot.autopilot(args.project, max_attempts=args.max_attempts, auto_exclude=not args.no_exclude, progress=show)
-        if report['done'] and not args.no_shorten:
-            from .translation import shorten
-            report['shorten'] = shorten.auto_shorten(args.project, report['run_id'])
+        with project_lock(args.project):
+            if args.estimate_only:
+                print(json.dumps(autopilot.estimate(args.project), ensure_ascii=False, indent=2))
+                return 0
+            report = autopilot.autopilot(args.project, max_attempts=args.max_attempts,
+                                         auto_exclude=not args.no_exclude, progress=show)
+            if report['done'] and not args.no_shorten:
+                from .translation import shorten
+                report['shorten'] = shorten.auto_shorten(args.project, report['run_id'])
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report['done'] else 3
     if args.command == "doctor":

@@ -12,6 +12,7 @@ callers such as the Photoshop bridge that wait a limited time per request.
 import time
 
 from . import service
+from .providers import is_payment_required
 
 PERMANENT = ('Chưa có API key', 'API HTTP 4', 'Nguồn đã thay đổi', 'Nguồn hoặc profile', 'Profile đã thay đổi',
              'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn', 'Không tìm thấy')
@@ -22,7 +23,7 @@ SYSTEMIC = ('Chưa có API key', 'API HTTP 401', 'API HTTP 403', 'Đã hủy',
 def classify_error(message):
     """Return 'systemic', 'permanent' or 'transient' for an error message."""
     text = str(message)
-    if any(marker in text for marker in SYSTEMIC):
+    if is_payment_required(text) or any(marker in text for marker in SYSTEMIC):
         return 'systemic'
     if any(marker in text for marker in PERMANENT) and 'API HTTP 429' not in text:
         return 'permanent'
@@ -85,7 +86,7 @@ def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=Non
 
 def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_consecutive=5, auto_exclude=True,
               cancel=None, progress=None, sleep=time.sleep, now=time.monotonic, max_page_ordinal=None,
-              max_groups=None, max_slice_attempts=None, retry_parked=False):
+              max_groups=None, max_slice_attempts=None, retry_parked=False, ordered=False, before_last_group=None):
     """Translate every pending group of the latest (or given) run.
 
     Returns a report; `done` is True when nothing is left to do (all groups
@@ -124,11 +125,19 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
             service.save(path, state)
     failed, consecutive, aborted, reason = [], 0, False, ''
     visited=0
-    for index, group in enumerate(run['groups'], 1):
+    groups = run['groups']
+    if ordered:
+        from .grouping import reading_order
+        _, positions = reading_order(state)
+        groups = sorted(groups, key=lambda group: min(positions.get(t['id'], len(positions)) for t in group['targets']))
+    for index, group in enumerate(groups, 1):
         if group['status'] == 'completed':
             continue
         if _failed_attempts(group) >= max_attempts:
             failed.append({'group_id': group['id'], 'error': _last_error(group), 'attempts': _failed_attempts(group), 'parked': True})
+            if ordered:
+                aborted, reason = True, 'Nhóm trước chưa hoàn tất: '+_last_error(group)
+                break
             continue
         if deadline is not None and now() >= deadline:
             break
@@ -137,6 +146,8 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
         if cancel and _exists(cancel):
             aborted, reason = True, 'Đã hủy'
             break
+        if before_last_group and all(other['status'] == 'completed' for other in groups[index:]):
+            before_last_group()
         result = run_group_with_retry(path, run_id, group['id'], max_attempts=max_attempts, deadline=deadline,
                                       cancel=cancel, sleep=sleep, now=now, max_slice_attempts=max_slice_attempts)
         visited+=1
@@ -144,12 +155,17 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
             progress({'index': index, 'total': len(run['groups']), **result})
         if result['status'] == 'completed':
             consecutive = 0
+        elif result['status'] == 'pending' and ordered:
+            break
         elif result['status'] == 'failed':
             consecutive += 1
             failed.append({'group_id': group['id'], 'error': result['error'], 'attempts': result['attempts'],
                            'parked': _failed_attempts_now(path, run_id, group['id']) >= max_attempts or result['kind'] != 'transient'})
             if result['kind'] == 'systemic':
                 aborted, reason = True, result['error']
+                break
+            if ordered:
+                aborted, reason = True, 'Nhóm trước chưa hoàn tất: '+result['error']
                 break
             if consecutive >= max_consecutive:
                 aborted, reason = True, 'Quá nhiều nhóm thất bại liên tiếp; kiểm tra kết nối hoặc API'

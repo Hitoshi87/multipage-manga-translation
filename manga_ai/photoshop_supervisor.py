@@ -18,11 +18,16 @@ from pathlib import Path
 
 from .io import read_json, write_json
 from .hardware import default_volume_batch_size, total_physical_memory_bytes
+from .translation.providers import is_payment_required
 
 try:
     import fcntl
 except ImportError:  # The rest of the application also runs on Windows.
     fcntl = None
+
+
+RECYCLE_RSS_KIB = int(4.5 * 1024**2)
+RECYCLE_FREE_PERCENT = 25
 
 
 def photoshop_processes():
@@ -116,7 +121,7 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
             except OSError:
                 pass
         if pressure is not None and ((memory_limit_kib and peak_rss_kib >= memory_limit_kib) or
-                                     (min_system_free_percent is not None and min_system_free_percent < 20)):
+                                     (min_system_free_percent is not None and min_system_free_percent < RECYCLE_FREE_PERCENT)):
             try:
                 pressure.touch()
             except OSError:
@@ -225,7 +230,7 @@ def notify_user(state):
         'cancelled': 'Tác vụ đã dừng tại checkpoint.',
         'failed': 'Tác vụ đã dừng vì lỗi. Xem supervisor_status.json để tiếp tục.',
         'waiting_memory': 'Máy đang thiếu bộ nhớ; tác vụ chờ tại checkpoint.',
-        'waiting_auth': 'API từ chối xác thực. Cập nhật API key hoặc quyền truy cập để tiếp tục.',
+        'waiting_auth': 'API đang chờ xử lý. Xem supervisor_status.json để tiếp tục.',
     }
     if sys.platform != 'darwin' or state not in messages:
         return
@@ -253,12 +258,13 @@ def credential_version(key_env):
 
 
 def wait_for_auth_repair(job, directory, state, status_path, before, *, sleep=time.sleep,
-                         now=time.monotonic, timeout=12*60*60):
+                         now=time.monotonic, timeout=12*60*60, payment_required=False):
     """Wait for changed key metadata or an explicit retry, without API polling."""
     key_env = job.get('profile', {}).get('key_env', 'MANGA_TRANSLATION_API_KEY')
     cancel, retry = directory/'cancel', directory/'resume'
-    state.update(state='waiting_auth', credential_source=before[0],
-                 message='API từ chối xác thực. Cập nhật key/quyền hoặc mở Tiep_tuc.command; Dung.command để dừng.')
+    message = ('API HTTP 402. Kiểm tra thanh toán hoặc số dư, rồi mở Tiep_tuc.command để tiếp tục.'
+               if payment_required else 'API từ chối xác thực. Cập nhật key/quyền hoặc mở Tiep_tuc.command.')
+    state.update(state='waiting_auth', credential_source=before[0], message=message+' Dung.command để dừng.')
     write_json(status_path, state)
     if job.get('progress'):
         # Replace the last page message so a paused API request does not look
@@ -276,7 +282,7 @@ def wait_for_auth_repair(job, directory, state, status_path, before, *, sleep=ti
         if credential_version(key_env) != before:
             return True
         sleep(5)
-    raise RuntimeError('Chờ sửa xác thực API quá 12 giờ; checkpoint vẫn được giữ.')
+    raise RuntimeError('Chờ xử lý lỗi API quá 12 giờ; checkpoint vẫn được giữ.')
 
 
 def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
@@ -297,7 +303,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
     batch_cap = default_volume_batch_size()
     state = {'state': 'starting', 'cursor': 0, 'crashes': 0, 'total_crashes': 0, 'app': app_path,
              'batch_size': batch_cap, 'memory_limit_kib': physical_memory_limit_kib(),
+             'batches_per_attempt': 1,
              'peak_photoshop_rss_kib': 0}
+    recycle_rss_limit = min(RECYCLE_RSS_KIB, state['memory_limit_kib'])
     low_memory_batches = 0
     launch_failures = 0
     upstream_failures = 0
@@ -305,12 +313,12 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
 
     def wait_for_memory():
         free = system_free_percent()
-        if free is None or free >= 25:
+        if free is None or free >= RECYCLE_FREE_PERCENT:
             state['system_free_percent'] = free
             return not cancel_path.exists()
         deadline = time.monotonic() + 300
         notified = False
-        while free is not None and free < 25:
+        while free is not None and free < RECYCLE_FREE_PERCENT:
             if cancel_path.exists():
                 return False
             state.update(state='waiting_memory', system_free_percent=free,
@@ -349,16 +357,17 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                              ';$.global.MTA_SUPERVISED_RESULT=' + json.dumps(str(attempt_path), ensure_ascii=True) +
                              ';$.global.MTA_SUPERVISED_CURSOR=' + str(state['cursor']) +
                              ';$.global.MTA_SUPERVISED_BATCH_SIZE=' + str(state['batch_size']) +
+                             ';$.global.MTA_SUPERVISED_MAX_BATCHES=' + str(state['batches_per_attempt']) +
                              ';$.global.MTA_SUPERVISED_PRESSURE=' + json.dumps(str(pressure), ensure_ascii=True) +
                              ';try{$.evalFile(new File(' + json.dumps(job['script'], ensure_ascii=True) + '));}'+
                              'finally{$.global.MTA_SUPERVISED_JOB=null;$.global.MTA_SUPERVISED_SCOPE=null;'+
                              '$.global.MTA_SUPERVISED_RESULT=null;$.global.MTA_SUPERVISED_CURSOR=null;'+
-                             '$.global.MTA_SUPERVISED_BATCH_SIZE=null;$.global.MTA_SUPERVISED_PRESSURE=null;}}}', encoding='utf-8')
+                             '$.global.MTA_SUPERVISED_BATCH_SIZE=null;$.global.MTA_SUPERVISED_MAX_BATCHES=null;$.global.MTA_SUPERVISED_PRESSURE=null;}}}', encoding='utf-8')
         state.update(state='running', pid=pid, attempt=attempt, message='')
         write_json(status_path, state)
         credential_before = credential_version(job.get('profile', {}).get('key_env', 'MANGA_TRANSLATION_API_KEY'))
         result = launch_attempt(app_path, bootstrap, started=started, cancel=cancel_path, pid=pid,
-                                pressure=pressure, memory_limit_kib=state['memory_limit_kib'],
+                                pressure=pressure, memory_limit_kib=recycle_rss_limit,
                                 progress=job.get('progress'))
         peak = max(0, int(getattr(result, 'peak_rss_kib', 0) or 0))
         min_free = getattr(result, 'min_system_free_percent', None)
@@ -379,8 +388,12 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                 response = read_json(attempt_path)
             except (OSError, ValueError):
                 pass
-        if response and response.get('state') == 'failed' and re.search(r'API HTTP (401|403)|Chưa có API key', str(response.get('message', ''))):
-            if not wait_for_auth_repair(job, directory, state, status_path, credential_before, sleep=sleep):
+        message = response.get('message', '') if response else ''
+        payment_required = is_payment_required(message)
+        if response and response.get('state') == 'failed' and (
+                payment_required or re.search(r'API HTTP (401|403)|Chưa có API key', str(message))):
+            if not wait_for_auth_repair(job, directory, state, status_path, credential_before,
+                                        sleep=sleep, payment_required=payment_required):
                 state.update(state='cancelled')
                 break
             continue
@@ -417,6 +430,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             if peak >= state['memory_limit_kib'] or (min_free is not None and min_free < 20):
                 state['batch_size'] = 1
                 low_memory_batches = 0
+            elif peak >= recycle_rss_limit or (min_free is not None and min_free < RECYCLE_FREE_PERCENT):
+                state['batch_size'] = min(state['batch_size'], 2)
+                low_memory_batches = 0
             elif peak and state['batch_size'] < batch_cap:
                 low_memory_batches += 1
                 if low_memory_batches >= 2:
@@ -424,8 +440,15 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                     low_memory_batches = 0
             else:
                 low_memory_batches = 0
+            # A live pressure marker can still stop a longer attempt at a page checkpoint.
+            state['batches_per_attempt'] = (2 if state['batch_size'] == 4 and
+                                            0 < peak < recycle_rss_limit and
+                                            min_free is not None and min_free >= RECYCLE_FREE_PERCENT else 1)
             state.update(state='restarting')
             write_json(status_path, state)
+            recycle_started = time.monotonic()
+            recycle = {'cursor': next_cursor, 'seconds': 0}
+            state.setdefault('timings', {}).setdefault('ps_recycle', []).append(recycle)
             if process_alive(pid, app_path):
                 quit_empty(app_path)
                 deadline = time.monotonic() + 25
@@ -442,15 +465,22 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                         alive = process_alive(pid, app_path)
                 if alive:
                     if peak < state['memory_limit_kib'] and (min_free is None or min_free >= 25) and javascript_barrier(app_path):
+                        recycle['seconds'] = round(time.monotonic()-recycle_started, 3)
                         continue
                     raise RuntimeError('Photoshop chưa thoát; không khởi chạy bản thứ hai.')
+            recycle['seconds'] = time.monotonic()-recycle_started
             if cancel_path.exists():
                 state.update(state='cancelled')
                 break
             if not wait_for_memory():
                 state.update(state='cancelled')
                 break
-            pid = start_photoshop(app_path)
+            restart_started = time.monotonic()
+            try:
+                pid = start_photoshop(app_path)
+            finally:
+                recycle['seconds'] = round(recycle['seconds'] + time.monotonic()-restart_started, 3)
+                write_json(status_path, state)
             continue
         if cancel_path.exists():
             state.update(state='cancelled')
@@ -494,6 +524,7 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         # Retry only one page at a time after a crash to reduce peak pressure
         # and avoid repeating the entire four-page scan group.
         state['batch_size'] = 1
+        state['batches_per_attempt'] = 1
         low_memory_batches = 0
         if state['crashes'] > max_crashes:
             raise RuntimeError('Photoshop thoát nhiều lần tại cùng một nhóm; đã dừng để tránh lặp vô hạn.')

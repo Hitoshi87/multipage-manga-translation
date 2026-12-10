@@ -9,10 +9,14 @@ import os
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+import hashlib
 import math
 import re
 import shutil
 import time
+from collections import OrderedDict
+from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -25,6 +29,8 @@ from .coordinates import analysis_image, project_regions, project_box, project_m
 
 cv2.setNumThreads(1)
 LANGUAGES = ("eng", "jpn", "jpn_vert", "chi_sim", "chi_tra", "kor")
+_OCR_EVIDENCE = OrderedDict()
+_OCR_EVIDENCE_LIMIT = 512
 
 
 def bubble_font_style(region):
@@ -69,7 +75,7 @@ class Cancelled(RuntimeError):
 
 
 def check_cancel(path):
-    if path and Path(path).exists():
+    if path and (path() if callable(path) else Path(path).exists()):
         raise Cancelled("Đã hủy tác vụ")
 
 
@@ -252,7 +258,45 @@ def ocr_words(rgb, lang, psm, timeout):
     return words
 
 
-def region_ocr(rgb, candidate, lang, cancel=None):
+def _cached_ocr_reader(executable, lang):
+    """Reuse word geometry only for identical pixels, settings and traineddata."""
+    tessdata = os.environ.get('TESSDATA_PREFIX')
+    if not tessdata:
+        return ocr_words
+    def identity(path):
+        stat = path.stat()
+        return (path.resolve(), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+
+    try:
+        executable_id = identity(Path(executable))
+    except OSError:
+        return ocr_words
+    signatures = {}
+    # Regional recovery may retry a vertical crop as horizontal Japanese.
+    for language in {lang, 'jpn', 'jpn_vert'}:
+        try:
+            signatures[language] = tuple(identity(Path(tessdata)/(name+'.traineddata')) for name in language.split('+'))
+        except OSError:
+            continue
+
+    def read(rgb, language, psm, timeout):
+        if language not in signatures:
+            return ocr_words(rgb, language, psm, timeout)
+        key = (executable_id, signatures[language], language, psm, timeout, rgb.shape,
+               hashlib.sha256(np.ascontiguousarray(rgb)).digest())
+        if key in _OCR_EVIDENCE:
+            _OCR_EVIDENCE.move_to_end(key)
+            return deepcopy(_OCR_EVIDENCE[key])
+        words = ocr_words(rgb, language, psm, timeout)
+        _OCR_EVIDENCE[key] = deepcopy(words)
+        if len(_OCR_EVIDENCE) > _OCR_EVIDENCE_LIMIT:
+            _OCR_EVIDENCE.popitem(last=False)
+        return words
+
+    return read
+
+
+def region_ocr(rgb, candidate, lang, cancel=None, *, word_reader=None):
     """OCR a geometry-defined interior at 2x; never expand the cleaning region."""
     x, y, w, h = candidate["box"]
     crop = rgb[y:y+h, x:x+w].copy()
@@ -260,14 +304,15 @@ def region_ocr(rgb, candidate, lang, cancel=None):
     scale = min(2.0, 1600 / max(w, h))
     crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     crop = cv2.copyMakeBorder(crop, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=(255,255,255))
-    local = ocr_words(crop, lang, 5 if "vert" in lang else 6, 8)
+    read = word_reader or ocr_words
+    local = read(crop, lang, 5 if "vert" in lang else 6, 8)
     for word in local:
         wx, wy, ww, wh = word["box"]
         word["box"] = [x + round((wx-12)/scale), y + round((wy-12)/scale),
                        max(1, round(ww/scale)), max(1, round(wh/scale))]
     if lang.startswith('jpn') and candidate.get('detector')=='ai_balloon':
         from .text_recovery import recover_words
-        local=recover_words(rgb,candidate,local,ocr_words,lambda:check_cancel(cancel))
+        local=recover_words(rgb,candidate,local,read,lambda:check_cancel(cancel))
     return local
 
 
@@ -419,12 +464,12 @@ def unexplained_ink_limit(candidate, text, confidence):
     return .015
 
 
-def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector='opencv', layout='opencv', detail='standard'):
+def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector='opencv', layout='opencv', detail='standard', *, skip_tesseract=False):
     started = time.monotonic()
     check_cancel(cancel)
     if psm not in (3, 5, 6, 11, 12):
         raise ValueError("PSM được hỗ trợ: 3, 5, 6, 11, 12")
-    tesseract_path()
+    executable = tesseract_path()
     available = pytesseract.get_languages(config="")
     missing = [s for s in lang.split("+") if s not in available]
     if missing:
@@ -498,6 +543,12 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         raise ValueError('Detector không được hỗ trợ: '+str(detector))
     check_cancel(cancel)
     regional = any(v.startswith(("jpn", "chi_", "kor")) for v in lang.split("+"))
+    # Baberu supplies the final text but cannot replace Tesseract's word
+    # boxes and confidence used to split balloons and prove an erasure.
+    # Skip the subprocess only when those exact word results are available.
+    read_region = region_ocr
+    if skip_tesseract and detector == 'ai' and lang in ('jpn', 'jpn_vert'):
+        read_region = partial(region_ocr, word_reader=_cached_ocr_reader(executable, lang))
     words = [] if regional else ocr_words(rgb, lang, psm, 45)
     region_calls = 0
     regions = []
@@ -549,7 +600,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                 continue
             region_calls += 1
             try:
-                candidate_words = region_ocr(rgb, candidate, lang, cancel)
+                candidate_words = read_region(rgb, candidate, lang, cancel)
             except Cancelled:
                 raise
             except RuntimeError:  # timed out region; retain page processing
@@ -590,7 +641,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                             break
                         region_calls += 1
                         try:
-                            child_words = region_ocr(rgb, child, lang, cancel)
+                            child_words = read_region(rgb, child, lang, cancel)
                         except Cancelled:
                             raise
                         except RuntimeError:
@@ -700,13 +751,10 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         unresolved=[r for r in regions if r.get('detector')=='ai_balloon' and
                     (not r.get('auto_clean') or clean_block_reason(proof_manifest,r))]
         if unresolved:
-            from .model_preview import ctd_mask
-            from .head_protection import detect as detect_heads
-            from .balloon_clean import supported_mask
-            pixel_mask=ctd_mask(rgb);heads=detect_heads(rgb)
-            proof_detections=detect_comic_text(rgb)
+            from .balloon_clean import page_evidence, supported_mask
+            evidence = page_evidence(rgb, remember=skip_tesseract)
             for region in unresolved:
-                proof=supported_mask(rgb,region,pixel_mask,proof_detections,heads)
+                proof=supported_mask(rgb,region,*evidence)
                 if proof is not None:
                     region.update(_mask=proof,clean_method='model_supported_text',auto_clean=True,warnings=[],fill=[255,255,255])
     if layout not in ('opencv','koharu','magi'):raise ValueError('Model bố cục không hợp lệ')
@@ -717,7 +765,6 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         # Reuse only when both operations see the identical pixels. Large AI
         # scans use a reduced image, so they deliberately take the old path.
         if analysis_size==original_size:
-            import hashlib
             cached_mask=koharu_mask(rgb,tensors)
             np.savez_compressed(out/'koharu_mask_cache.npz', mask=cached_mask,
                 image_digest=hashlib.sha256(rgb.tobytes()).hexdigest(),
@@ -770,14 +817,10 @@ def _box_overlap(inner, outer):
     return max(0,min(x+w,X+W)-max(x,X))*max(0,min(y+h,Y+H)-max(y,Y))/max(1,w*h)
 
 
-def render_clean(manifest_path, mapping, cancel=None, preview=False):
-    manifest_path = Path(manifest_path).resolve()
-    root = manifest_path.parent
-    manifest = validate_manifest(read_json(manifest_path))
-    mapping = checked_mapping(manifest, mapping)
+def clean_overlay(rgb, manifest, mapping, root, cancel=None):
+    """Apply the baseline clean gates and return the overlay in memory."""
     selected = {v["id"] for v in mapping if v["clean"]}
     forced = {v["id"] for v in mapping if v["clean"] and v["force"]}
-    rgb = read_image(root / "original.png")
     if rgb.shape[:2] != (manifest["height"], manifest["width"]):
         raise ValueError("Ảnh gốc không khớp kích thước manifest")
     overlay = np.zeros((*rgb.shape[:2], 4), np.uint8)
@@ -817,13 +860,10 @@ def render_clean(manifest_path, mapping, cancel=None, preview=False):
             skip_reason_codes[region['id']] = 'TEXT_MASK_EMPTY'
             continue
         if region.get('clean_method')=='model_supported_text':
-            from .balloon_clean import supported_mask
-            from .model_preview import ctd_mask
-            from .comic_text_ai import detect as detect_text
-            from .head_protection import detect as detect_heads
+            from .balloon_clean import page_evidence, supported_mask
             size=manifest.get('analysis_size',[manifest['width'],manifest['height']])
             if proof_rgb is None:proof_rgb=cv2.resize(rgb,tuple(size),interpolation=cv2.INTER_AREA)
-            if model_proof is None:model_proof=(ctd_mask(proof_rgb),detect_text(proof_rgb),detect_heads(proof_rgb))
+            if model_proof is None:model_proof=page_evidence(proof_rgb)
             geometry=region.get('analysis_geometry',region)
             proof=supported_mask(proof_rgb,geometry,*model_proof)
             expected=project_mask(proof,region['box']) if proof is not None else None
@@ -863,24 +903,35 @@ def render_clean(manifest_path, mapping, cancel=None, preview=False):
         patch[mask > 0, :3] = region["fill"]
         patch[mask > 0, 3] = 255
         applied.append(region["id"])
-    cleaned = rgb.copy()
-    cleaned[overlay[:, :, 3] > 0] = overlay[:, :, :3][overlay[:, :, 3] > 0]
     for region_id in skipped:
         skip_reason_codes.setdefault(region_id, 'MASK_PROOF_REJECTED')
+    return overlay, {"applied": applied, "skipped": skipped, "blocked": blocked, "skip_reason_codes": skip_reason_codes}
+
+
+def render_clean(manifest_path, mapping, cancel=None, preview=False):
+    manifest_path = Path(manifest_path).resolve()
+    root = manifest_path.parent
+    manifest = validate_manifest(read_json(manifest_path))
+    mapping = checked_mapping(manifest, mapping)
+    rgb = read_image(root / "original.png")
+    overlay, result = clean_overlay(rgb, manifest, mapping, root, cancel)
+    cleaned = rgb.copy()
+    painted = overlay[:, :, 3] > 0
+    cleaned[painted] = overlay[:, :, :3][painted]
     prefix = "trial_" if preview else ""
     save_image(root / (prefix + "clean_overlay.png"), overlay)
     save_image(root / (prefix + "clean.png"), cleaned)
     if not preview:
         manifest["mapping"] = mapping
-        manifest["clean_ids"] = applied
+        manifest["clean_ids"] = result['applied']
         manifest['clean_policy_version'] = 2
-        manifest['clean_blocked'] = blocked
-        manifest['clean_skip_reason_codes'] = skip_reason_codes
+        manifest['clean_blocked'] = result['blocked']
+        manifest['clean_skip_reason_codes'] = result['skip_reason_codes']
         write_json(manifest_path, manifest)
     thumb = Image.fromarray(cleaned)
     thumb.thumbnail((440, 520))
     thumb.save(root / (prefix + "clean_small.png"))
-    return {"overlay": str(root / (prefix + "clean_overlay.png")), "preview": str(root / (prefix + "clean_small.png")), "applied": applied, "skipped": skipped, "blocked": blocked, "skip_reason_codes": skip_reason_codes,
+    return {"overlay": str(root / (prefix + "clean_overlay.png")), "preview": str(root / (prefix + "clean_small.png")), **result,
             "manifest": str(manifest_path)}
 
 

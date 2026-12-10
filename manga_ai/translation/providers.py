@@ -1,16 +1,40 @@
 """Explicit registry of translation transports; no dynamic code discovery."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+API_DEADLINE_SECONDS = 160  # The Photoshop bridge waits 180 seconds per RPC.
+DEFAULT_KEY_ENV = 'MANGA_TRANSLATION_API_KEY'
+_BEARER = re.compile(r'(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+')
+
+
+def redact_diagnostic(message, key=None):
+    text = str(message)
+    if key:
+        text = text.replace(key, '[redacted]')
+    return _BEARER.sub('Bearer [redacted]', text)
+
+
+def is_payment_required(error):
+    return bool(re.search(r'\bAPI HTTP 402\b', str(error)))
 
 
 class ProviderResponseError(ValueError):
     def __init__(self, message, metadata):
         super().__init__(message)
         self.metadata = metadata
+
+
+class ProviderTimeoutError(ValueError):
+    pass
+
+
+class ProviderJSONError(ValueError):
+    pass
 
 
 def key_file(name):
@@ -64,11 +88,14 @@ def openai_compatible(profile, system, payload):
                       data=json.dumps(body,ensure_ascii=False).encode(),
                       headers={'Content-Type':'application/json','Authorization':'Bearer '+key}, method='POST')
     started = time.monotonic()
-    deadline = started + 160  # Photoshop bridge waits 180 seconds per RPC.
-    for attempt in range(int(profile['retries']) + 1):
+    review_deadline = profile.get('_review_deadline')
+    deadline = review_deadline if review_deadline is not None else started + API_DEADLINE_SECONDS
+    # The reviewer owns the retry so it can change the next request's payload.
+    retries = 0 if review_deadline is not None else int(profile['retries'])
+    for attempt in range(retries + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ValueError('Đã hết thời gian thử API; tiếp tục nhóm sau')
+            raise ProviderTimeoutError('Đã hết thời gian thử API; tiếp tục nhóm sau')
         try:
             with urlopen(request, timeout=min(int(profile['timeout']), max(1,remaining))) as response:
                 chunks = []
@@ -100,11 +127,11 @@ def openai_compatible(profile, system, payload):
                 detail = ''
                 try:
                     err = json.loads(raw).get('error')
-                    detail = ': ' + (err.get('message') if isinstance(err, dict) else str(err))[:120]
+                    detail = ': ' + redact_diagnostic(err.get('message') if isinstance(err, dict) else err, key)[:120]
                 except (ValueError, AttributeError, TypeError):
                     pass
-                if attempt == int(profile['retries']):
-                    raise ValueError('API trả dữ liệu không hợp lệ' + detail) from None
+                if attempt == retries:
+                    raise ProviderJSONError('API trả dữ liệu không hợp lệ' + detail) from None
                 choice = None
             if choice is None:
                 delay = min(2 ** attempt, 4, max(0, deadline - time.monotonic()))
@@ -125,12 +152,14 @@ def openai_compatible(profile, system, payload):
         except HTTPError as exc:
             if exc.code != 429 and exc.code < 500:
                 raise ValueError('API HTTP ' + str(exc.code)) from None
-            if attempt == int(profile['retries']):
+            if attempt == retries:
                 raise ValueError('API tạm thời lỗi HTTP ' + str(exc.code)) from None
         except (URLError, TimeoutError) as exc:
-            if attempt == int(profile['retries']):
+            if attempt == retries:
+                if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
+                    raise ProviderTimeoutError('API hết thời gian phản hồi') from None
                 raise ValueError('Không kết nối được API') from None
-        if attempt < int(profile['retries']):
+        if attempt < retries:
             delay = min(2 ** attempt, 4, max(0,deadline-time.monotonic()))
             if delay:time.sleep(delay)
     raise ValueError('API không phản hồi')

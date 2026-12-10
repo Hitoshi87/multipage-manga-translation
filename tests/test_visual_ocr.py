@@ -113,3 +113,70 @@ class VisualOcrTests(unittest.TestCase):
             result=dispatch({'operation':'translation_visual_ocr_page','project':str(self.project),'page_id':'p'})
         self.assertEqual(result['data']['done'],True)
         method.assert_called_once_with(str(self.project),'p',None)
+
+    def add_page(self, name, ordinal, sources):
+        folder = self.root/name
+        folder.mkdir()
+        Image.new('RGB',(200,200),'white').save(folder/'original.png')
+        regions = [{'id':f'B{i+1:03}', 'box':[20,30,100,110], 'safe':[25,35,90,100],
+                    'fill':[255,255,255], 'auto_clean':False, 'source':text}
+                   for i,text in enumerate(sources)]
+        write_json(folder/'manifest.json',{'schema':1,'width':200,'height':200,'regions':regions})
+        service.index_page(self.project,folder/'manifest.json',name,ordinal)
+
+    def test_filter_preserves_uncertain_numbers_names_blank_and_disagreement(self):
+        for jp, raw, status, expected in [
+                ('今日はいい天気です', '今日はいい天気です', 'unreviewed', False),
+                ('あと二十円', 'あと二十円', 'unreviewed', True),
+                ('宮下さん', '宮下さん', 'unreviewed', True),
+                ('', '', 'unreviewed', True),
+                ('きょうの献立', 'ぜんぶひみつ', 'unreviewed', True),
+                ('残り２００円', '残り２００円', 'verified', False)]:
+            with self.subTest(jp=jp,status=status):
+                self.assertEqual(service._needs_visual_ocr({'jp':jp,'raw_ocr':raw,'source_status':status}),expected)
+
+    def test_batch_shares_one_call_across_pages_and_preserves_provenance(self):
+        self.add_page('next',2,['二十円','こんにちは',''])
+        service.save_profile(self.project, {'vision_mode':'target_crop','thinking':'adaptive','json_mode':True})
+
+        def provider(profile, _, payload):
+            self.assertEqual(profile['thinking'],'disabled')
+            self.assertTrue(profile['json_mode'])
+            self.assertEqual(len(profile['_vision_images']),3)
+            self.assertEqual([crop['image_number'] for crop in payload['crops']],[1,2,3])
+            self.assertNotIn('二十円', json.dumps(payload,ensure_ascii=False))
+            replies = [{'id':c['id'],'main_text':'二十円','uncertain':False} for c in payload['crops']]
+            return '```json\n'+json.dumps({'items':replies})+'\n```', {}
+
+        with patch.object(service,'call_provider',side_effect=provider) as mocked:
+            result = service.visual_ocr_batch(self.project,['p','next'])['data']
+            self.assertTrue(service.visual_ocr_batch(self.project,['p','next'])['data']['done'])
+        mocked.assert_called_once()
+        self.assertEqual(result['attempted_by_page'],{'p':1,'next':2})
+        second = service.load(self.project)['pages'][1]
+        self.assertIsNone(second['segments'][-1]['jp'])
+        self.assertNotIn('visual_ocr',second['segments'][1])
+        self.assertEqual(second['segments'][-1]['visual_ocr']['image_digest'],second['image_digest'])
+
+    def test_bad_json_retries_with_smaller_batch_then_resumes_remaining_crops(self):
+        self.add_page('next',2,['１００円'])
+        sizes = []
+        def provider(_, __, payload):
+            sizes.append(len(payload['crops']))
+            if len(sizes)==1:
+                return 'malformed',{}
+            return json.dumps({'items':[{'id':c['id'],'main_text':'１００円','uncertain':False}
+                                        for c in payload['crops']]}),{}
+        with patch.object(service,'call_provider',side_effect=provider):
+            first = service.visual_ocr_batch(self.project,['p','next'])['data']
+            second = service.visual_ocr_batch(self.project,['p','next'])['data']
+        self.assertEqual(sizes,[2,1,1])
+        self.assertFalse(first['done'])
+        self.assertTrue(second['done'])
+        self.assertEqual(second['attempted_by_page'],{'next':1})
+
+    def test_402_stops_batch_without_retry(self):
+        with patch.object(service,'call_provider',side_effect=ValueError('API HTTP 402')) as mocked:
+            with self.assertRaisesRegex(ValueError,'402'):
+                service.visual_ocr_batch(self.project,['p'])
+        mocked.assert_called_once()

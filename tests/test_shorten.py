@@ -62,12 +62,31 @@ class ShortenTests(unittest.TestCase):
         self.assertEqual(saved[self.seg['B001']]['auto_shorten_attempts'],1)
         self.assertNotIn('auto_shorten_attempts',saved[self.seg['B003']])
 
+    def test_payment_failure_stops_and_preserves_completed_pages(self):
+        rows = [{'segment_id': self.seg[region], 'page_id': page, 'jp': 'そうですね', 'vi': LONG, 'budget': 45}
+                for region, page in [('B001', 'p1'), ('B003', 'p2'), ('B004', 'p3')]]
+        first = (json.dumps({'items': [{'id': self.seg['B001'], 'vi': SHORT}]}), {})
+        with patch.object(shorten, 'assess', return_value={'candidates': rows}), \
+             patch.object(service, 'call_provider', side_effect=[first, ValueError('API HTTP 402')]) as provider:
+            report = shorten.auto_shorten(self.project, rounds=1)
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(report['abort_reason'], 'API HTTP 402')
+        self.assertFalse(report['done'])
+        self.assertEqual(set(report['timings']), {'p1', 'p2'})
+        self.assertEqual(self.row()['lettering_translation'], SHORT)
+        run = service.load(self.project)['runs'][-1]
+        saved = {r['id']:r for g in run['groups'] for r in g['results']}
+        self.assertNotIn('auto_shorten_attempts', saved[self.seg['B003']])
+        self.assertNotIn('auto_shorten_attempts', saved[self.seg['B004']])
+
     def test_a_shorter_rewrite_is_a_proposal_until_manually_approved(self):
         def provider(profile, prompt, payload):
+            self.assertEqual(profile['thinking'], 'disabled')
             return json.dumps({'items': [{'id': payload['items'][0]['id'], 'vi': SHORT}]}), {}
         with patch.object(service, 'call_provider', side_effect=provider):
             report = shorten.auto_shorten(self.project)
         self.assertEqual(len(report['shortened']), 1)
+        self.assertGreater(report['timings']['page1'], 0)
         row = self.row()
         self.assertEqual(row['semantic_translation'], LONG)
         self.assertEqual(row['lettering_translation'], SHORT)

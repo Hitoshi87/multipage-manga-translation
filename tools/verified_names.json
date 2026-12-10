@@ -1,0 +1,17 @@
+{
+  "series": "ザ・シェフ (The Chef)",
+  "verified_names": [
+    {"name": "Miyako", "jp": "京", "furigana": "みやこ", "vol": 33, "page": "008", "id": "B005"},
+    {"name": "Masahiko", "jp": "真彦", "furigana": "まさひこ", "vol": 33, "page": "031", "id": "B004"},
+    {"name": "Mayuko", "jp": "繭子", "furigana": "まゆこ", "vol": 33, "page": "075", "id": "B001"},
+    {"name": "Kaieda", "jp": "海江田", "furigana": "かいえだ", "vol": 33, "page": "096", "id": "B002"},
+    {"name": "Kudo Yoko", "jp": "工藤瑤子", "vol": 33, "page": "173", "id": "B005", "evidence": "source_dialogue"},
+    {"name": "Mitsutomo", "jp": "三友", "furigana": "みつとも", "vol": 32, "page": "145", "id": "B001"},
+    {"name": "Hatayama", "jp": "畑山", "furigana": "はたやま", "vol": 32, "page": "075", "id": "B001"},
+    {"name": "Koganemochi", "jp": "小金持", "furigana": "こがねもち", "vol": 33, "page": "071", "id": "B004"},
+    {"name": "Tanigami Hiroshi", "jp": "谷上浩", "furigana": "たにがみひろし", "vol": 33, "page": "137", "id": "B001"},
+    {"name": "Inugami Eisuke", "jp": "犬神英介", "furigana": "いぬがみえいすけ", "vol": 32, "page": "093", "id": "B001"},
+    {"name": "Sushizen", "jp": "鮨善", "vol": 32, "page": "007", "id": "B005", "evidence": "source_dialogue"},
+    {"name": "Kikuzushi", "jp": "菊寿し", "vol": 32, "page": "006", "id": "B002", "evidence": "source_sign"}
+  ]
+}

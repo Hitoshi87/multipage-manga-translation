@@ -3,39 +3,300 @@
 Photoshop does the real typesetting; this module reproduces the planner so that
 fit can be estimated without Photoshop (auto-shorten, QA, previews). The two
 implementations are kept in step by tests/test_layout_plan_parity.py.
+
+Three-tier layout scoring architecture (P4-A):
+1. Hard constraints: line width <= balloon band width, glyph/bounds fit,
+   preservation of authored manual line breaks and native editable text layers.
+2. Semantic scoring: clause boundaries, Vietnamese compounds & algorithmic
+   reduplication, function-word dangling guard, proper-name/title binding
+   (evaluated on pre-uppercase source tokens), number+unit binding, and
+   sentence-final particle orphan protection.
+3. Visual scoring: line raggedness, font size maximization, smoothing,
+   centering, vertical shift, and balloon fill utilization.
+
+Attribution (MIT License):
+Portions of the general Vietnamese compound vocabulary and linguistic break
+categories are adapted from surinatheworld/lilybeta (`app/core/vi_words.py`,
+commit `3f75b9b`), Copyright (c) 2026 surinatheworld, licensed under the MIT
+License (permission granted with attribution and license notice preserved).
 """
 import math
 import re
 
-FUNCTION_WORDS = frozenset(('và', 'của', 'với', 'cho', 'từ', 'để', 'về', 'là', 'một', 'các', 'những', 'tự'))
-VI_COMPOUNDS = frozenset((
-    'cảm ơn', 'xin lỗi', 'tất nhiên', 'tuyệt vời', 'bình tĩnh', 'cẩn thận', 'nguy hiểm', 'quan trọng',
-    'thật sự', 'thực sự', 'chắc chắn', 'hiển nhiên', 'đương nhiên', 'bất ngờ', 'ngạc nhiên', 'hoảng hốt',
-    'lo lắng', 'vui vẻ', 'hạnh phúc', 'buồn bã', 'tức giận', 'thất vọng', 'hy vọng', 'tin tưởng',
-    'quyết định', 'chuẩn bị', 'giải thích', 'hiểu lầm', 'nhầm lẫn', 'thay đổi', 'tiếp tục', 'bắt đầu',
-    'kết thúc', 'hoàn thành', 'thành công', 'thất bại', 'cố gắng', 'nỗ lực', 'khó khăn', 'dễ dàng',
-    'đơn giản', 'phức tạp', 'đặc biệt', 'bình thường', 'kỳ lạ', 'lạ lùng', 'bí mật', 'sự thật',
-    'dối trá', 'vô nghĩa', 'vô ích', 'có ích', 'đáng sợ', 'kinh khủng', 'tồi tệ', 'tuyệt đối',
-    'hoàn toàn', 'vừa nãy', 'hồi nãy', 'bây giờ', 'lúc này', 'lúc đó', 'sau này', 'trước đây',
-    'hôm nay', 'hôm qua', 'ngày mai', 'mọi người', 'ai đó', 'gì đó', 'đâu đó', 'thế nào',
-    'tại sao', 'vì sao', 'như vậy', 'thế này', 'thế kia', 'không thể', 'có thể', 'phải không',
-    'đúng không', 'biết đâu', 'lẽ nào', 'chẳng lẽ', 'dù sao', 'thực ra', 'thật ra', 'vốn dĩ',
-    'gia đình', 'bạn bè', 'đồng đội', 'kẻ thù', 'thầy giáo', 'cô giáo', 'học sinh', 'bác sĩ',
-    'cảnh sát', 'đầu bếp', 'nhà hàng', 'bệnh viện', 'trường học', 'công ty', 'thế giới', 'tương lai',
-    'quá khứ', 'hiện tại', 'ký ức', 'giấc mơ', 'sức mạnh', 'khả năng', 'cơ hội', 'lý do',
-    'nguyên nhân', 'kết quả', 'mục tiêu', 'nhiệm vụ', 'kế hoạch', 'tình hình', 'tình trạng', 'cảm giác',
-    'tâm trạng', 'tính cách', 'thái độ', 'hành động', 'lời nói', 'câu chuyện', 'vấn đề', 'chuyện này',
-    'chuyện đó', 'việc này', 'việc đó', 'người này', 'người đó', 'nơi này', 'nơi đó', 'hương vị',
-    'món ăn', 'nguyên liệu', 'thực khách', 'khách hàng', 'chủ quán', 'quản lý', 'nhân viên', 'đồng nghiệp',
+# Tuned via sensitivity analysis on non-held-out development data (W2b_s0.80).
+SEMANTIC_WEIGHTS = {
+    'clause': 0.15,
+    'func': 0.50,
+    'compound': 0.60,
+    'name': 0.60,
+    'num_unit': 0.60,
+    'particle': 0.65,
+    'quality_scale': 0.80,
+}
+
+FUNCTION_WORDS = frozenset((
+    'và', 'của', 'với', 'cho', 'từ', 'để', 'về', 'là', 'một', 'các', 'những', 'tự',
+    'ở', 'tại', 'trong', 'trên', 'dưới', 'như', 'bằng', 'rằng', 'nếu', 'vì', 'bị',
+    'sẽ', 'đã', 'đang', 'rất', 'hãy', 'đừng', 'chớ', 'không', 'chẳng', 'chả', 'mỗi', 'mọi', 'cái', 'mà',
 ))
+FINAL_PARTICLES = frozenset((
+    'ạ', 'à', 'ừ', 'nhé', 'nha', 'nhỉ', 'hả', 'hở', 'hử', 'chứ', 'đấy', 'đây', 'đó',
+    'vậy', 'thế', 'đi', 'nào', 'thôi', 'cơ', 'kìa', 'luôn', 'chưa', 'không', 'nữa', 'quá', 'lên', 'mà', 'nè',
+))
+TITLE_WORDS = frozenset((
+    'ông', 'bà', 'anh', 'chị', 'em', 'cô', 'chú', 'bác', 'cậu', 'bé', 'thầy', 'ngài', 'lão',
+    'sĩ', 'đốc', 'trưởng', 'phó', 'sư', 'vua',
+))
+UNIT_WORDS = frozenset((
+    'yên', 'đồng', 'đô', 'triệu', 'tỷ', 'tỉ', 'nghìn', 'ngàn', 'vạn', 'trăm',
+    'tháng', 'năm', 'ngày', 'tuần', 'giờ', 'phút', 'giây', 'lần', 'tuổi',
+    'người', 'vị', 'món', 'phần', 'cái', 'chiếc', 'con', 'chén', 'bát', 'ly', 'đĩa',
+    'tầng', 'phòng', 'bước', 'mét', 'km', 'cm', 'mm', 'kg', 'g', 'ml', 'lít', '%',
+))
+ORDINAL_HEADS = frozenset(('thế', 'kỷ', 'tầng', 'chương', 'tập', 'phần', 'số', 'phòng', 'bàn', 'hạng', 'loại'))
+NUM_WORDS = frozenset((
+    'một', 'hai', 'ba', 'bốn', 'năm', 'sáu', 'bảy', 'tám', 'chín', 'mười',
+    'vài', 'mấy', 'nửa', 'cả', 'chục', 'trăm', 'nghìn', 'ngàn', 'vạn', 'triệu', 'tỷ',
+))
+
+# General Vietnamese multi-syllable compounds (domain-neutral; partially adapted
+# from surinatheworld/lilybeta app/core/vi_words.py, MIT License, Copyright (c) 2026 surinatheworld).
+VI_COMPOUNDS = frozenset((
+    'cảm ơn', 'cám ơn', 'xin lỗi', 'xin chào', 'tạm biệt', 'nhất định', 'trân trọng', 'kiểm soát',
+    'khoảnh khắc', 'nhỏ bé', 'to lớn', 'tất nhiên', 'dĩ nhiên', 'tuyệt vời', 'bình tĩnh', 'cẩn thận',
+    'nguy hiểm', 'quan trọng', 'nghiêm túc', 'thoải mái', 'an toàn', 'thật sự', 'thực sự', 'chắc chắn',
+    'hiển nhiên', 'đương nhiên', 'hình như', 'có lẽ', 'bất ngờ', 'ngạc nhiên', 'hoảng hốt', 'hoảng sợ',
+    'lo lắng', 'bối rối', 'xấu hổ', 'ngại ngùng', 'ngượng ngùng', 'vui vẻ', 'hạnh phúc', 'buồn bã',
+    'cô đơn', 'tức giận', 'giận dỗi', 'thất vọng', 'hy vọng', 'hi vọng', 'tin tưởng', 'tin cậy',
+    'tôn trọng', 'ngưỡng mộ', 'quyết định', 'lựa chọn', 'chuẩn bị', 'giải thích', 'hiểu lầm', 'hiểu biết',
+    'nhầm lẫn', 'nhận ra', 'phát hiện', 'thay đổi', 'tiếp tục', 'bắt đầu', 'kết thúc', 'dừng lại',
+    'trở lại', 'quay lại', 'trở về', 'quay về', 'đi về', 'về nhà', 'ra ngoài', 'vào trong', 'hoàn thành',
+    'thành công', 'thất bại', 'chiến thắng', 'chiến đấu', 'bảo vệ', 'giúp đỡ', 'cố gắng', 'nỗ lực',
+    'chăm chỉ', 'khó khăn', 'khó chịu', 'dễ chịu', 'dễ dàng', 'dễ thương', 'đáng yêu', 'xinh đẹp',
+    'đơn giản', 'phức tạp', 'đặc biệt', 'bình thường', 'kỳ lạ', 'kì lạ', 'lạ lùng', 'bí mật', 'sự thật',
+    'dối trá', 'nói dối', 'lừa dối', 'vô nghĩa', 'vô ích', 'có ích', 'đáng sợ', 'đáng ghét', 'đáng tiếc',
+    'kinh khủng', 'tồi tệ', 'tuyệt đối', 'hoàn hảo', 'hoàn toàn', 'vừa nãy', 'hồi nãy', 'lúc nãy',
+    'bây giờ', 'từ giờ', 'lúc này', 'lúc đó', 'khi nào', 'bao giờ', 'lúc nào', 'sau này', 'trước đây',
+    'hôm nay', 'hôm qua', 'ngày mai', 'tối nay', 'sáng nay', 'chiều nay', 'đêm nay', 'năm nay',
+    'tuần sau', 'lần sau', 'lần này', 'lần đầu', 'ngày xưa', 'sáng sớm', 'buổi sáng', 'buổi trưa',
+    'buổi chiều', 'buổi tối', 'ban đêm', 'nửa đêm', 'mọi người', 'mọi thứ', 'mọi chuyện', 'tất cả',
+    'người ta', 'chúng ta', 'chúng tôi', 'chúng mình', 'bọn mình', 'bọn tôi', 'tụi mình', 'tụi tớ',
+    'các cậu', 'các bạn', 'cậu ấy', 'cô ấy', 'anh ấy', 'chị ấy', 'em ấy', 'ông ấy', 'bà ấy', 'bạn ấy',
+    'hắn ta', 'cô ta', 'anh ta', 'ai đó', 'gì đó', 'đâu đó', 'cái gì', 'chuyện gì', 'việc gì',
+    'điều gì', 'thứ gì', 'cái đó', 'cái này', 'chỗ này', 'chỗ đó', 'ở đây', 'ở đó', 'đằng kia',
+    'đằng ấy', 'đằng sau', 'phía trước', 'phía sau', 'phía trên', 'phía dưới', 'bên cạnh', 'bên trong',
+    'bên ngoài', 'xung quanh', 'khắp nơi', 'thế nào', 'tại sao', 'vì sao', 'bởi vì', 'tại vì', 'cho nên',
+    'vì vậy', 'nhưng mà', 'thế nhưng', 'tuy nhiên', 'nếu như', 'giá như', 'mặc dù', 'dù sao', 'dù vậy',
+    'thế thì', 'vậy thì', 'thì ra', 'hóa ra', 'hoá ra', 'rốt cuộc', 'cuối cùng', 'đầu tiên', 'như vậy',
+    'như thế', 'thế này', 'thế kia', 'như này', 'như kia', 'không thể', 'có thể', 'không sao', 'không phải',
+    'phải không', 'đúng không', 'đúng vậy', 'đúng rồi', 'cũng được', 'được rồi', 'thôi nào', 'đi thôi',
+    'biết đâu', 'lẽ nào', 'chẳng lẽ', 'thực ra', 'thật ra', 'thật tình', 'nói thật', 'nói chung',
+    'ví dụ', 'chẳng hạn', 'vốn dĩ', 'bao nhiêu', 'mấy giờ', 'một chút', 'một lát', 'một lúc', 'một lần',
+    'một mình', 'một ngày', 'chút xíu', 'quá đáng', 'rất nhiều', 'đôi khi', 'thỉnh thoảng', 'luôn luôn',
+    'mãi mãi', 'ít khi', 'có khi', 'sau khi', 'trước khi', 'trong khi', 'trong lúc', 'cho đến', 'cho tới',
+    'mãi đến', 'đến nỗi', 'đến mức', 'hơn nữa', 'ngoài ra', 'thêm nữa', 'còn nữa', 'vẫn còn', 'vẫn chưa',
+    'đã từng', 'sắp sửa', 'vừa mới', 'mới đây', 'gần đây', 'sớm muộn', 'mau chóng', 'nhanh chóng',
+    'lập tức', 'đột nhiên', 'bỗng nhiên', 'tự nhiên', 'cố ý', 'vô tình', 'tình cờ', 'ngẫu nhiên',
+    'may mắn', 'xui xẻo', 'không may', 'gia đình', 'bố mẹ', 'cha mẹ', 'ba mẹ', 'ông bà', 'vợ chồng',
+    'anh trai', 'chị gái', 'em gái', 'em trai', 'bạn bè', 'bạn thân', 'bạn gái', 'bạn trai', 'người yêu',
+    'người lạ', 'cô gái', 'chàng trai', 'con gái', 'con trai', 'cô bé', 'cậu bé', 'trẻ con', 'phụ nữ',
+    'đàn ông', 'con người', 'thiếu nữ', 'tiểu thư', 'công chúa', 'hoàng tử', 'đức vua', 'nữ hoàng',
+    'đồng đội', 'đồng minh', 'kẻ thù', 'thầy giáo', 'cô giáo', 'giáo viên', 'học sinh', 'sinh viên',
+    'bác sĩ', 'cảnh sát', 'đầu bếp', 'nhà hàng', 'khách sạn', 'cửa hàng', 'siêu thị', 'công viên',
+    'bệnh viện', 'trường học', 'lớp học', 'công ty', 'thành phố', 'đất nước', 'thế giới', 'vũ trụ',
+    'bầu trời', 'mặt trời', 'mặt trăng', 'ngôi sao', 'thời tiết', 'thời gian', 'thời điểm', 'thời kỳ',
+    'tương lai', 'quá khứ', 'hiện tại', 'ký ức', 'kỷ niệm', 'giấc mơ', 'ước mơ', 'giấc ngủ', 'sức mạnh',
+    'sức khỏe', 'sức khoẻ', 'khả năng', 'cơ hội', 'lý do', 'lí do', 'nguyên nhân', 'kết quả', 'mục tiêu',
+    'nhiệm vụ', 'kế hoạch', 'tình hình', 'tình trạng', 'cảm giác', 'cảm thấy', 'cảm xúc', 'tình cảm',
+    'tình yêu', 'trái tim', 'tâm trạng', 'tâm tư', 'tính cách', 'thái độ', 'hành động', 'lời nói',
+    'lời hứa', 'hứa hẹn', 'câu chuyện', 'nói chuyện', 'trò chuyện', 'lắng nghe', 'trả lời', 'câu hỏi',
+    'suy nghĩ', 'ý nghĩ', 'ý kiến', 'ý tưởng', 'vấn đề', 'chuyện này', 'chuyện đó', 'việc này', 'việc đó',
+    'người này', 'người đó', 'nơi này', 'nơi đó', 'làm việc', 'công việc', 'sai lầm', 'lỗi lầm',
+    'trách nhiệm', 'cơ thể', 'khuôn mặt', 'đôi mắt', 'mái tóc', 'bàn tay', 'đôi tay', 'giọng nói',
+    'nụ cười', 'mỉm cười', 'nước mắt', 'khóc lóc', 'buồn ngủ', 'mệt mỏi', 'đói bụng', 'chăm sóc',
+    'nghỉ ngơi', 'thư giãn', 'điện thoại', 'tin nhắn', 'máy tính', 'trò chơi', 'âm nhạc', 'bài hát',
+    'chính xác', 'nhanh lên', 'từ từ', 'chậm lại', 'im lặng', 'yên lặng', 'bâng khuâng', 'khoan đã', 'chờ chút',
+    'chờ đã', 'đợi đã', 'đợi chút', 'trời ơi', 'chết tiệt', 'khốn kiếp', 'chính mình', 'bản thân',
+    'thân thiết', 'quen thuộc', 'làm quen', 'quen biết', 'toàn bộ', 'toàn thân', 'thật lòng', 'thành thật',
+    'chân thành', 'từ trước', 'ngồi xuống', 'đứng dậy', 'đứng lên', 'nằm xuống', 'trưởng thành',
+    'lớn lên', 'chịu đựng', 'tha thứ', 'xin phép', 'làm phiền', 'phiền phức', 'rắc rối', 'yên tâm',
+    'an tâm', 'cảm động', 'xúc động', 'tự do', 'nhân vật', 'công bằng', 'sư phụ', 'đệ tử', 'rõ ràng',
+    'cả hai', 'phân biệt', 'quan hệ', 'sẵn sàng', 'giải quyết', 'cùng nhau', 'sống chung',
+    'phục vụ', 'giám đốc', 'tai nạn', 'giao thông', 'địa phương', 'hội nghị', 'xử lý', 'thế kỷ',
+    'chính phủ', 'nghị sĩ', 'quốc hội', 'chủ tịch', 'rác thải', 'công nghiệp', 'nông nghiệp', 'lâm nghiệp',
+    'phương pháp', 'vũ lực', 'bạo lực', 'khả nghi', 'nghi ngờ', 'nhất thời', 'tạm thời', 'đặc sản',
+    'bắt cóc', 'hợp tác', 'cạnh tranh', 'đầu tư', 'tài sản', 'bất động', 'động sản', 'cá nhân', 'công cộng',
+    'thực tế', 'chi tiết', 'điều kiện', 'tiêu chuẩn', 'chất lượng', 'số lượng', 'tự hào', 'tự tin',
+    'độc lập', 'công lý', 'pháp luật', 'quyền lực', 'nghĩa vụ', 'quyền lợi', 'lợi ích', 'ăn vạ',
+    'đồ dùng', 'dời lịch', 'tổ chức', 'hệ thống', 'môi trường', 'xã hội', 'kinh tế', 'chính trị',
+    'văn hóa', 'lịch sử', 'khoa học', 'kỹ thuật', 'nghệ thuật', 'thể thao', 'giáo dục', 'y tế', 'quân đội',
+    'tòa án', 'nhà nước', 'địa điểm', 'khu vực', 'phản ứng', 'ảnh hưởng', 'phát triển', 'xây dựng',
+    'bảo đảm', 'đảm bảo', 'duy trì', 'cải thiện', 'nâng cao', 'tăng cường', 'giảm thiểu', 'hoạt động',
+    'quản lý', 'nhân viên', 'đồng nghiệp', 'khách hàng', 'bữa sáng', 'bữa trưa', 'bữa tối', 'nấu ăn',
+    'món ăn', 'đồ ăn', 'thức ăn', 'ăn uống', 'uống nước',
+))
+
 SMOOTHING = (.97, .94, .91, .88, .85, .82, .79, .76, .73, .70, .67, .64, .61, .58)
 _OPEN = re.compile('[“‘(]')
 _CLOSE = re.compile('[”’)]')
 _OPEN_END = re.compile('[“‘(]$')
+_PUNCT_STRIP = '.,!?;:…"\'“”‘’()[]«»—–-'
+_CLAUSE_END = frozenset(',.!?;:…')
 _HYPHEN_SPLIT = re.compile(
     r'^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[\u2013\u2014-])([A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[^\s\u2013\u2014-]*)$'
     r'|^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,})([\u2013\u2014-]{2,}[.!?\u2026\u201d\u2019)]*)$'
 )
+_ONSET_RE = re.compile(r'^(ngh|ng|gh|gi|kh|nh|ph|th|tr|ch|qu|[bcdđghklmnpqrstvx])?')
+_VOWEL_RE = re.compile(r'[aăâeêioôơuưy]')
+_ALPHA_RE = re.compile(r'^[a-z\u00e0-\u024f\u1e00-\u1eff]+$')
+_NUM_TOKEN_RE = re.compile(r'^[$€£¥₫]?\d+(?:[.,]\d+)?%?$')
+_PLAIN_NUM_RE = re.compile(r'^\d+(?:[.,]\d+)?%?$')
+_UPPER_CHAR_RE = re.compile(r'[A-Z\u00c0-\u00d6\u00d8-\u00de\u0102\u0110\u0128\u0168\u01a0\u01af\u1ea0-\u1ef8]')
+_LOWER_CHAR_RE = re.compile(r'[a-z\u00e0-\u00f6\u00f8-\u00ff\u0103\u0111\u0129\u0169\u01a1\u01b0\u1ea1-\u1ef9]')
+
+# Mirrorable 1-to-1 Vietnamese tone-strip & register maps (identical in Python and ES3).
+_VI_TONE_BASE = {
+    'á': ('a', True), 'à': ('a', False), 'ả': ('a', True), 'ã': ('a', True), 'ạ': ('a', True),
+    'ắ': ('ă', True), 'ằ': ('ă', False), 'ẳ': ('ă', True), 'ẵ': ('ă', True), 'ặ': ('ă', True),
+    'ấ': ('â', True), 'ầ': ('â', False), 'ẩ': ('â', True), 'ẫ': ('â', True), 'ậ': ('â', True),
+    'é': ('e', True), 'è': ('e', False), 'ẻ': ('e', True), 'ẽ': ('e', True), 'ẹ': ('e', True),
+    'ế': ('ê', True), 'ề': ('ê', False), 'ể': ('ê', True), 'ễ': ('ê', True), 'ệ': ('ê', True),
+    'í': ('i', True), 'ì': ('i', False), 'ỉ': ('i', True), 'ĩ': ('i', True), 'ị': ('i', True),
+    'ó': ('o', True), 'ò': ('o', False), 'ỏ': ('o', True), 'õ': ('o', True), 'ọ': ('o', True),
+    'ố': ('ô', True), 'ồ': ('ô', False), 'ổ': ('ô', True), 'ỗ': ('ô', True), 'ộ': ('ô', True),
+    'ớ': ('ơ', True), 'ờ': ('ơ', False), 'ở': ('ơ', True), 'ỡ': ('ơ', True), 'ợ': ('ơ', True),
+    'ú': ('u', True), 'ù': ('u', False), 'ủ': ('u', True), 'ũ': ('u', True), 'ụ': ('u', True),
+    'ứ': ('ư', True), 'ừ': ('ư', False), 'ử': ('ư', True), 'ữ': ('ư', True), 'ự': ('ư', True),
+    'ý': ('y', True), 'ỳ': ('y', False), 'ỷ': ('y', True), 'ỹ': ('y', True), 'ỵ': ('y', True),
+}
+_VI_NFD_COMPOSE = {
+    'a\u0300': 'à', 'a\u0301': 'á', 'a\u0303': 'ã', 'a\u0309': 'ả', 'a\u0323': 'ạ',
+    'a\u0306': 'ă', 'a\u0302': 'â',
+    'ă\u0300': 'ằ', 'ă\u0301': 'ắ', 'ă\u0303': 'ẵ', 'ă\u0309': 'ẳ', 'ă\u0323': 'ặ',
+    'â\u0300': 'ầ', 'â\u0301': 'ấ', 'â\u0303': 'ẫ', 'â\u0309': 'ẩ', 'â\u0323': 'ậ',
+    'e\u0300': 'è', 'e\u0301': 'é', 'e\u0303': 'ẽ', 'e\u0309': 'ẻ', 'e\u0323': 'ẹ',
+    'e\u0302': 'ê',
+    'ê\u0300': 'ề', 'ê\u0301': 'ế', 'ê\u0303': 'ễ', 'ê\u0309': 'ể', 'ê\u0323': 'ệ',
+    'i\u0300': 'ì', 'i\u0301': 'í', 'i\u0303': 'ĩ', 'i\u0309': 'ỉ', 'i\u0323': 'ị',
+    'o\u0300': 'ò', 'o\u0301': 'ó', 'o\u0303': 'õ', 'o\u0309': 'ỏ', 'o\u0323': 'ọ',
+    'o\u0302': 'ô', 'o\u031b': 'ơ',
+    'ô\u0300': 'ồ', 'ô\u0301': 'ố', 'ô\u0303': 'ỗ', 'ô\u0309': 'ổ', 'ô\u0323': 'ộ',
+    'ơ\u0300': 'ờ', 'ơ\u0301': 'ớ', 'ơ\u0303': 'ỡ', 'ơ\u0309': 'ở', 'ơ\u0323': 'ợ',
+    'u\u0300': 'ù', 'u\u0301': 'ú', 'u\u0303': 'ũ', 'u\u0309': 'ủ', 'u\u0323': 'ụ',
+    'u\u031b': 'ư',
+    'ư\u0300': 'ừ', 'ư\u0301': 'ứ', 'ư\u0303': 'ữ', 'ư\u0309': 'ử', 'ư\u0323': 'ự',
+    'y\u0300': 'ỳ', 'y\u0301': 'ý', 'y\u0303': 'ỹ', 'y\u0309': 'ỷ', 'y\u0323': 'ỵ',
+}
+_VI_COMBINING = frozenset('\u0300\u0301\u0302\u0303\u0306\u0309\u031b\u0323')
+
+
+def _to_vi_nfc_lower(text):
+    """Fold Vietnamese NFD combining sequences into lowercase NFC (pure-ES3 parity)."""
+    s = text.lower()
+    out = []
+    for ch in s:
+        if ch in _VI_COMBINING and out:
+            merged = _VI_NFD_COMPOSE.get(out[-1] + ch)
+            if merged:
+                out[-1] = merged
+                continue
+        out.append(ch)
+    return ''.join(out)
+
+
+def _bare(word):
+    return _to_vi_nfc_lower(word).strip(_PUNCT_STRIP)
+
+
+def _has_trailing_punct(word):
+    return word.rstrip('"\'”’)') != word.rstrip(_PUNCT_STRIP)
+
+
+def _has_leading_punct(word):
+    return word.lstrip('"\'“‘(') != word.lstrip(_PUNCT_STRIP)
+
+
+def _ends_clause(word):
+    trimmed = word.rstrip('"\'”’)')
+    return bool(trimmed) and trimmed[-1] in _CLAUSE_END
+
+
+def _is_title_case(word):
+    # Normalize NFD combining marks for case inspection without lowercasing
+    stripped = word.strip(_PUNCT_STRIP)
+    if len(stripped) < 2:
+        return False
+    first = stripped[0]
+    if not _UPPER_CHAR_RE.match(first):
+        return False
+    # Require at least one lowercase letter so ALL-CAPS tokens are not mistaken for proper names
+    return bool(_LOWER_CHAR_RE.search(stripped[1:]))
+
+
+def _strip_vi_tones(syllable):
+    out = []
+    trac = False
+    for ch in syllable:
+        entry = _VI_TONE_BASE.get(ch)
+        if entry:
+            out.append(entry[0])
+            if entry[1]:
+                trac = True
+        else:
+            out.append(ch)
+    return ''.join(out), trac
+
+
+def is_vi_reduplication(a, b):
+    """Algorithmic Vietnamese reduplication check with tone-harmony false-positive guard."""
+    if len(a) < 2 or len(b) < 2 or not _ALPHA_RE.match(a) or not _ALPHA_RE.match(b):
+        return False
+    if a == b:
+        return True
+    if (a in FUNCTION_WORDS or b in FUNCTION_WORDS or a in FINAL_PARTICLES or b in FINAL_PARTICLES
+            or a in NUM_WORDS or b in NUM_WORDS or a in UNIT_WORDS or b in UNIT_WORDS
+            or a in TITLE_WORDS or b in TITLE_WORDS):
+        return False
+    pa, trac_a = _strip_vi_tones(a)
+    pb, trac_b = _strip_vi_tones(b)
+    if trac_a != trac_b:
+        return False
+    if not _VOWEL_RE.search(pa) or not _VOWEL_RE.search(pb):
+        return False
+    ha = _ONSET_RE.match(pa).group(0)
+    hb = _ONSET_RE.match(pb).group(0)
+    ra, rb = pa[len(ha):], pb[len(hb):]
+    return len(ra) >= 2 and ra == rb and ha != hb
+
+
+def _is_joined(left, right):
+    if _has_trailing_punct(left) or _has_leading_punct(right):
+        return False
+    a, b = _bare(left), _bare(right)
+    return (f'{a} {b}' in VI_COMPOUNDS) or is_vi_reduplication(a, b)
+
+
+def _is_num_unit(left, right):
+    if _has_trailing_punct(left) or _has_leading_punct(right):
+        return False
+    a, b = _bare(left), _bare(right)
+    if (bool(_NUM_TOKEN_RE.match(a)) or a in NUM_WORDS) and b in UNIT_WORDS:
+        return True
+    if a in ORDINAL_HEADS and bool(_PLAIN_NUM_RE.match(b)):
+        return True
+    return False
+
+
+def _is_proper_pair(left_src, right_src, is_first_tok):
+    if _has_trailing_punct(left_src) or _has_leading_punct(right_src):
+        return False
+    if not _is_title_case(right_src):
+        return False
+    if (not is_first_tok) and _is_title_case(left_src):
+        return True
+    if _bare(left_src) in TITLE_WORDS:
+        return True
+    return False
 
 
 def _tokenize_paragraph(p):
@@ -54,13 +315,31 @@ def _tokenize_paragraph(p):
     return tokens, glue
 
 
-def wrap_scored(paragraphs, widths, measure):
-    """Line breaking with a readability cost; returns (cost, lines) or None."""
+def wrap_scored(paragraphs, widths, measure, source_paragraphs=None):
+    """Three-tier line breaking: hard width fit + semantic cost + visual raggedness.
+
+    Returns (quality_cost, lines) or None. When `source_paragraphs` is given
+    (pre-uppercase source text), proper-name detection inspects original casing
+    while measuring widths on `paragraphs`.
+    """
     words, glues = [], []
     for p in paragraphs:
         ws, gs = _tokenize_paragraph(p)
         words.append(ws)
         glues.append(gs)
+    src_words = None
+    if source_paragraphs and len(source_paragraphs) == len(paragraphs):
+        candidate_src = []
+        ok_src = True
+        for i, sp in enumerate(source_paragraphs):
+            sws, _ = _tokenize_paragraph(sp)
+            if len(sws) != len(words[i]):
+                ok_src = False
+                break
+            candidate_src.append(sws)
+        if ok_src:
+            src_words = candidate_src
+
     opened = []
     for ws in words:
         depth = 0
@@ -69,11 +348,19 @@ def wrap_scored(paragraphs, widths, measure):
             depth += len(_OPEN.findall(w)) - len(_CLOSE.findall(w))
             row.append(max(0, depth))
         opened.append(row)
+
+    w_clause = SEMANTIC_WEIGHTS['clause']
+    w_func = SEMANTIC_WEIGHTS['func']
+    w_comp = SEMANTIC_WEIGHTS['compound']
+    w_name = SEMANTIC_WEIGHTS['name']
+    w_num = SEMANTIC_WEIGHTS['num_unit']
+    w_part = SEMANTIC_WEIGHTS['particle']
+    q_scale = SEMANTIC_WEIGHTS['quality_scale']
     memo = {}
 
     def solve(row, par, start):
         if row == len(widths):
-            return (0, []) if par == len(words) else None
+            return (0.0, 0.0, []) if par == len(words) else None
         if par >= len(words) or widths[row] <= 0:
             return None
         key = (row, par, start)
@@ -91,32 +378,58 @@ def wrap_scored(paragraphs, widths, measure):
             tail = solve(row + 1, par + 1 if nxt else par, 0 if nxt else end + 1)
             if not tail:
                 continue
-            cost = tail[0] + ((widths[row] - width) / widths[row]) ** 2
+            rag = ((widths[row] - width) / widths[row]) ** 2
+            sem = 0.0
             raw = words[par][end]
-            last = raw.lower().rstrip('.,!?;:…')
+            last = _to_vi_nfc_lower(raw).rstrip('.,!?;:…')
             if not nxt:
+                right = words[par][end + 1]
+                before = words[par][end - 1] if end > start else ''
+                src_l = src_words[par][end] if src_words else raw
+                src_r = src_words[par][end + 1] if src_words else right
                 if glues[par][end]:
-                    cost += .25
-                if last in FUNCTION_WORDS:
-                    cost += .35
-                pair = re.sub('[“”‘’"()]', '', last) + ' ' + re.sub('[“”‘’"()]', '', words[par][end + 1].lower().rstrip('.,!?;:…'))
-                if pair in VI_COMPOUNDS:
-                    cost += .35
+                    sem += .55
+                if _ends_clause(raw):
+                    rag = max(0.0, rag - w_clause)
+                else:
+                    if _is_joined(raw, right):
+                        sem += w_comp
+                    if _is_proper_pair(src_l, src_r, end == 0):
+                        sem += w_name
+                    if _is_num_unit(raw, right):
+                        sem += w_num
+                    if (_bare(raw) in FUNCTION_WORDS
+                            and not _has_trailing_punct(raw)
+                            and not _has_leading_punct(right)):
+                        if not (before and _is_joined(before, raw)):
+                            sem += w_func
                 if _OPEN_END.search(raw):
-                    cost += 2
+                    sem += 2.0
                 if raw in ('…', '...'):
-                    cost += 1
+                    sem += 1.0
                 if opened[par][end + 1] > 0:
-                    cost += .4
+                    sem += .4
+                if (end + 1 == len(words[par]) - 1
+                        and len(words[par]) >= 3
+                        and not _has_trailing_punct(raw)
+                        and _bare(right) in FINAL_PARTICLES):
+                    # Avoid double-counting with the next row's single-word orphan penalty
+                    # (+0.50 for <=3 chars, +0.08 for >3 chars) so every stranded final
+                    # particle carries a uniform total semantic penalty of w_part.
+                    next_orphan = .5 if len(_bare(right)) <= 3 else .08
+                    sem += max(0.0, w_part - next_orphan)
             if end == start and len(words[par]) > 1:
-                bare = re.sub('[“”‘’"()]', '', last)
-                cost += .5 if len(bare) <= 3 else .08
-            if best is None or cost < best[0]:
-                best = (cost, [content] + tail[1])
+                bare_l = re.sub('[“”‘’"()]', '', last)
+                sem += .5 if len(bare_l) <= 3 else .08
+            dp_cost = tail[0] + rag + sem
+            q_cost = tail[1] + rag + sem * q_scale
+            if best is None or dp_cost < best[0]:
+                best = (dp_cost, q_cost, [content] + tail[2])
         memo[key] = best
         return best
 
-    return solve(0, 0, 0)
+    solved = solve(0, 0, 0)
+    return (solved[1], solved[2]) if solved else None
 
 
 def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
@@ -169,7 +482,7 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
             spans.append(sp)
             widths.append(sp[1] - sp[0] - 4)
             total_width += widths[-1]
-        wrapped = wrap_scored(paragraphs, widths, lambda t: unit_width(t) * size if t else 0)
+        wrapped = wrap_scored(paragraphs, widths, lambda t: unit_width(t) * size if t else 0, o.get('sourceParagraphs'))
         if not wrapped:
             return None
         lines = wrapped[1]
@@ -231,7 +544,8 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
             break
         alt = feasible(size)
         if alt:
-            score = alt['quality'] + 1.2 * (1 - factor)
+            drop = max(0.0, 1.0 - factor)
+            score = alt['quality'] + 1.2 * drop + 6.0 * drop * drop
             if score < best_score:
                 best, best_score = alt, score
     if not o.get('_boosted') and o.get('sparseBoost', 0) > 1 and best['fill'] < o.get('sparseFill', 0):
@@ -261,7 +575,8 @@ def layout_candidates(shape, paragraphs, unit_width, ref_ratio, o):
                 result.append(plan)
     largest = max(plan['size'] for plan in result)
     for index, plan in enumerate(result):
-        plan['selectionScore'] = plan['quality'] + 1.2 * max(0, 1 - plan['size'] / largest)
+        drop = max(0.0, 1.0 - plan['size'] / largest)
+        plan['selectionScore'] = plan['quality'] + 1.2 * drop + 6.0 * drop * drop
         plan['candidateOrder'] = index
     result.sort(key=lambda plan: (plan['selectionScore'], plan['candidateOrder']))
     return result

@@ -1,9 +1,9 @@
 """Local Baberu ONNX inference, based on upstream Apache-2.0 onnx_infer.py."""
 
+from .hardware import configure_worker_session_options
 from .runtime.resources import sha256_file
 from functools import lru_cache
 from pathlib import Path
-import hashlib
 import json
 import unicodedata
 
@@ -19,21 +19,35 @@ FILES={
 }
 
 
+@lru_cache(maxsize=16)
+def _model_sha256(path, identity):
+    return sha256_file(path)
+
+
 @lru_cache(maxsize=1)
 def sessions():
     import onnxruntime as ort
     for name,checksum in FILES.items():
         f=ROOT/name
-        if not f.is_file() or sha256_file(f)!=checksum:
+        try:
+            stat = f.stat()
+            identity = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
+            valid = f.is_file() and _model_sha256(f, identity) == checksum
+        except OSError:
+            valid = False
+        if not valid:
             raise RuntimeError('Thiếu Baberu OCR; chạy scripts/setup_assist_models.py')
     opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
     opts.enable_cpu_mem_arena=False;opts.enable_mem_pattern=False
+    configure_worker_session_options(opts)
     def load(name):return ort.InferenceSession(str(ROOT/name),sess_options=opts,providers=['CPUExecutionProvider'])
     chars=json.loads((ROOT/'tokenizer/vocab.json').read_text(encoding='utf8'))
     return load('onnx/vision_int4.onnx'),load('onnx/decoder_prefill_int8.onnx'),load('onnx/decoder_step_int8.onnx'),chars
 
 
-def read(rgb,max_tokens=160):
+def read(rgb,max_tokens=160,*,cancel=None):
+    from .engine import check_cancel
+    check_cancel(cancel)
     vis,pre,step,chars=sessions()
     image=Image.fromarray(rgb).convert('RGB').resize((224,224),Image.Resampling.BICUBIC)
     x=np.asarray(image,dtype=np.float32)/255
@@ -43,6 +57,7 @@ def read(rgb,max_tokens=160):
     logits,past=out[0][0,-1].astype(np.float64),out[1:];seq=[1];tokens=[];pos=emb.shape[1]+1
     names=['past_k'+str(i) for i in range(6)]+['past_v'+str(i) for i in range(6)]
     for _ in range(max_tokens):
+        check_cancel(cancel)
         for tid in set(seq):logits[tid]=logits[tid]*1.2 if logits[tid]<0 else logits[tid]/1.2
         if tokens:
             last=tokens[-1];ch=chars[last-4] if 4<=last<len(chars)+4 else ''

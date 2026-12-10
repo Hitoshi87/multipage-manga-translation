@@ -21,7 +21,8 @@ class WorkerMemoryTests(unittest.TestCase):
         context = patch.dict(sys.modules, modules)
         context.start()
         self.addCleanup(context.stop)
-        for name, value in (('is_low_memory_machine', True), ('current_rss_kib', 2000), ('system_memory_tight', False)):
+        for name, value in (('is_low_memory_machine', True), ('current_rss_kib', 2000),
+                            ('system_memory_tight', False), ('performance_thread_count', None)):
             context = patch.object(daemon, name, return_value=value)
             setattr(self, name, context.start())
             self.addCleanup(context.stop)
@@ -44,9 +45,11 @@ class WorkerMemoryTests(unittest.TestCase):
         daemon.release_detectors_for_inpaint()
         self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SHARED_CACHES))
         self.load(daemon.HEAVY_INPAINT_CACHES)
+        before = self.load(daemon.HEAVY_INPAINT_CACHES)
         released = tracker.after_dispatch('run_engine')
-        self.assertIn('manga_ai.model_preview.lama_session', released)
-        self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.HEAVY_INPAINT_CACHES))
+        self.assertEqual(released, [])
+        tracker.before_dispatch('run_engine')
+        self.assertEqual(self.load(daemon.HEAVY_INPAINT_CACHES), before)
 
     def test_stage_change_clears_earlier_clean_models_and_policy_changes_drop_reused_sessions(self):
         tracker = daemon.MemoryBudgetTracker()
@@ -57,6 +60,28 @@ class WorkerMemoryTests(unittest.TestCase):
         self.load(daemon.SCAN_CACHES)
         tracker.before_dispatch('scan', 'cpu')
         self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SCAN_CACHES))
+
+    def test_clean_uses_twenty_percent_pressure_threshold(self):
+        tracker = daemon.MemoryBudgetTracker()
+        tracker.before_dispatch('run_engine')
+        self.load(daemon.HEAVY_INPAINT_CACHES)
+        self.system_memory_tight.reset_mock()
+        self.system_memory_tight.side_effect = lambda min_free=25: 22 < min_free
+        self.assertEqual(tracker.after_dispatch('run_engine'), [])
+        self.system_memory_tight.assert_called_once_with(20)
+        self.system_memory_tight.side_effect = lambda min_free=25: 19 < min_free
+        self.assertIn('manga_ai.model_preview.lama_session', tracker.after_dispatch('run_engine'))
+
+    def test_inpaint_keeps_shared_detectors_only_within_ram_budget(self):
+        self.performance_thread_count.return_value = 6
+        self.load(daemon.SCAN_CACHES)
+        shared = self.load(daemon.SHARED_CACHES)
+        daemon.release_detectors_for_inpaint()
+        self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SCAN_CACHES))
+        self.assertEqual(self.load(daemon.SHARED_CACHES), shared)
+        self.current_rss_kib.return_value = daemon.MAX_DAEMON_RSS_KIB
+        daemon.release_detectors_for_inpaint()
+        self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SHARED_CACHES))
 
     def test_rss_and_system_pressure_enable_eviction_even_on_large_machines(self):
         self.is_low_memory_machine.return_value = False

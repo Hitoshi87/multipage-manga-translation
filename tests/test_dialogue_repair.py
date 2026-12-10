@@ -7,12 +7,29 @@ from PIL import Image
 import cv2
 import numpy as np
 from manga_ai.bubble_refinement import split_text_groups, split_vertical_text_groups
-from manga_ai.balloon_clean import supported_mask
+from manga_ai.balloon_clean import _PAGE_EVIDENCE, page_evidence, supported_mask
 from manga_ai.engine import bubble_font_style
 from manga_ai.engine_art_draft import _local_glyph_mask
 
 
 class DialogueRepairTest(unittest.TestCase):
+    def test_scan_model_evidence_is_only_reused_for_identical_cpu_pixels(self):
+        self.addCleanup(_PAGE_EVIDENCE.clear)
+        rgb = np.full((30, 50, 3), 255, np.uint8)
+        with patch.dict('os.environ', {'MANGA_ACCEL':'cpu'}), \
+             patch('manga_ai.model_preview.ctd_mask', return_value=np.zeros(rgb.shape[:2], np.uint8)) as ctd, \
+             patch('manga_ai.comic_text_ai.detect', return_value=[]), \
+             patch('manga_ai.head_protection.detect', return_value=[]):
+            scan = page_evidence(rgb, remember=True)
+            self.assertIs(page_evidence(rgb.copy()), scan)
+            ctd.assert_called_once()
+            rgb[0,0,0] = 254
+            self.assertIsNot(page_evidence(rgb), scan)
+            with patch.dict('os.environ', {'MANGA_ACCEL':'auto'}):
+                rgb[0,0,0] = 255
+                self.assertIsNot(page_evidence(rgb), scan)
+            self.assertEqual(ctd.call_count, 3)
+
     def test_art_draft_mask_requires_evidence_and_stays_inside_outline(self):
         rgb=np.full((120,120,3),255,np.uint8);rgb[45:55,45:55]=0
         region={'box':[20,20,80,80], 'outline':[[20,20],[99,20],[99,99],[20,99]],'detector':'ai_balloon'}

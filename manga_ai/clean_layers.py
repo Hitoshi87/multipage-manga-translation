@@ -122,7 +122,7 @@ def attach_region_layers(result, manifest_path, regions_by_id):
     return result
 
 
-def attach_from_manifest(result, manifest_path):
+def attach_from_manifest(result, manifest_path, *, experimental_p5=False):
     """Read the manifest's regions and split the overlay; any failure keeps the single overlay."""
     try:
         from .io import read_json
@@ -130,7 +130,7 @@ def attach_from_manifest(result, manifest_path):
         # Flatten the paper first, so the per-bubble layers and the measured shapes use the final overlay.
         from .paper_finish import finish_result
         finish_result(result, manifest_path, regions)
-        original_shapes = protect_opaque_balloons(result, manifest_path, regions)
+        original_shapes = protect_opaque_balloons(result, manifest_path, regions, experimental_p5=experimental_p5)
         attach_region_layers(result, manifest_path, regions)
         # Balloon extents measured from the cleaned page, for centring the lettering (never raises).
         from .shape_refine import attach_refined_shapes
@@ -144,7 +144,7 @@ def attach_from_manifest(result, manifest_path):
         return result
 
 
-def protect_opaque_balloons(result, manifest_path, regions_by_id):
+def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimental_p5=False):
     """Clip clean pixels to an independently measured original white interior.
 
     Only ordinary opaque AI balloons with an independently closed bright region
@@ -170,7 +170,20 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id):
         overlay=np.asarray(image.convert('RGBA')).copy()
     if overlay.shape[:2] != gray.shape:
         return {}
-    shapes={}; clipped={}
+    shapes={}; clipped={}; ink_clipped=[]
+    rgb = None
+    heads = None
+
+    def has_head_evidence():
+        nonlocal rgb, heads
+        if rgb is None:
+            from .flat_ink import detect_heads
+            with Image.open(root/'original.png') as image:
+                rgb = np.asarray(image.convert('RGB'))
+            heads = detect_heads(rgb)
+        return heads is not None
+
+    restored = False
     for region in eligible:
         x,y,w,h=region['box'];rid=region['id']
         # Do not remove another region's pixels in overlapping detector boxes.
@@ -193,11 +206,55 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id):
             if y0<=yy<y1:
                 allowed[yy-y0,max(0,left-x0):min(x1-x0,right-x0)]=1
         target=overlay[y0:y1,x0:x1]
-        outside=(target[:,:,3]>0)&(allowed==0)
+        painted = target[:,:,3] > 0
+        outside = painted & (allowed == 0)
+        dark = gray[y0:y1,x0:x1] < 210
+        residual = outside | ((allowed > 0) & ~painted)
+        method = region.get('clean_method')
+        if (method == 'japanese_bubble_components' and np.count_nonzero(residual & dark) >= 8
+                and has_head_evidence()):
+            from .flat_ink import flat_ink_mask
+            # Lettering rows can shrink around the safe text box and clip a
+            # valid ink mask. Recheck the original pixels before retaining
+            # those glyphs, independently of the narrower lettering rows.
+            proof = flat_ink_mask(rgb, region, target[:,:,3], heads)
+            if proof is not None:
+                glyphs, paper = proof
+                outside &= ~glyphs
+                missing = glyphs & ~painted
+                if np.any(missing & dark):
+                    target[missing, :3] = paper
+                    target[missing, 3] = 255
+                    restored = True
+        adaptive = experimental_p5 is True and method in ('japanese_bubble_components', 'model_supported_text')
+        lost = outside & dark if adaptive else None
+        if lost is not None and np.count_nonzero(lost) >= 8:
+            proof = None
+            try:
+                if has_head_evidence():
+                    from .flat_ink import refine_clipped_ink
+                    with Image.open(root/'masks'/f'{rid}.png') as image:
+                        seed = np.asarray(image.convert('L')) > 0
+                    proof = refine_clipped_ink(rgb, gray, region, seed, target, allowed > 0, lost, clean_shape, heads)
+            except Exception as exc:
+                # Keep the baseline clip/review decision if the optional proof fails.
+                result.setdefault('p5_refinement_errors', {})[rid] = type(exc).__name__
+            if proof is not None:
+                glyphs, paper = proof
+                change = glyphs & (outside | (target[:, :, 3] == 0))
+                target[change, :3] = paper
+                target[change, 3] = 255
+                outside &= ~glyphs
+                restored = True
         if outside.any():
+            if np.count_nonzero(outside & dark) >= 8:
+                ink_clipped.append(rid)
             clipped[rid]=int(outside.sum());target[outside]=0
-    if clipped:
+    if clipped or restored:
         Image.fromarray(overlay,'RGBA').save(overlay_path)
+    if clipped:
         result['geometry_clipped']=clipped
         result['review_ids']=list(dict.fromkeys(result.get('review_ids',[])+list(clipped)))
+    if ink_clipped:
+        result['ink_clipped_ids'] = ink_clipped
     return shapes

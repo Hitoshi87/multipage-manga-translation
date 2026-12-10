@@ -50,6 +50,12 @@ class XlsxImportTests(unittest.TestCase):
             parsed = parse_translations(import_text(xlsx))
             self.assertTrue(parsed["marked"])
             self.assertEqual(parsed["pages"], {"1": ["Xin chào!", "Cảm ơn nhé!"], "2": ["Hẹn gặp lại."]})
+            from manga_ai.cli import dispatch
+
+            for path in (xlsx, Path(tmp)):
+                with self.subTest(path=path):
+                    result = dispatch({'operation': 'import', 'path': str(path)})
+                    self.assertEqual(parse_translations(result['text'])['pages'], parsed['pages'])
 
 
 if __name__ == "__main__":

@@ -12,4 +12,21 @@ calls=0;
 const succeeds={saveAs(file){calls++;assert.strictEqual(ctx.app.displayDialogs,'NO');if(calls===1)throw Error('path error');file.exists=true;}};
 ctx.saveAsWithTempFallback(succeeds,new File('/out/page.pdf'),{layers:true,preserveEditing:true});
 assert.strictEqual(calls,2);assert.strictEqual(clears,0);assert.strictEqual(copied,1);assert.strictEqual(ctx.app.displayDialogs,'ALL');
+const verified = new File('/out/verified.pdf');
+verified.exists = true;
+assert.throws(() => ctx.saveAsWithTempFallback(failed, verified, {layers:true}), /đã tồn tại/);
+assert(verified.exists);
+assert.strictEqual(calls,2);
+const partial = new File('/out/partial.pdf');
+let temporary;
+assert.throws(() => ctx.saveAsWithTempFallback({saveAs(file) {
+    if (file === partial) {
+        file.exists = true;
+        throw Error('synthetic ENOSPC');
+    }
+    temporary = file;
+    file.exists = true;
+    file.copy = () => { partial.exists = true; return false; };
+}}, partial, {layers:true}), /ENOSPC/);
+assert(!partial.exists && !temporary.exists);
 console.log('Editable save errors preserve layers/effects and restore dialog settings PASS');

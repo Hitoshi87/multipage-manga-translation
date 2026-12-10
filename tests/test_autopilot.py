@@ -52,6 +52,52 @@ class AutopilotTests(unittest.TestCase):
             self.assertEqual(report['completed'],1)
             self.assertEqual(provider.call_count,1)
 
+    def test_payment_failure_during_draft_stops_after_one_group_and_preserves_retry_budget(self):
+        run = service.prepare(self.project)['data']
+        with patch.object(service, 'call_provider', side_effect=ValueError('API HTTP 402')) as provider:
+            for count in range(1, 5):
+                report = autopilot.autopilot(self.project, run['id'], auto_exclude=False)
+                self.assertTrue(report['aborted'])
+                self.assertEqual(report['abort_reason'], 'API HTTP 402')
+                self.assertEqual(report['parked'], [])
+                self.assertEqual(report['pending'], 3)
+                self.assertEqual(provider.call_count, count)
+        first, second, third = service.load(self.project)['runs'][-1]['groups']
+        self.assertEqual(autopilot._failed_attempts(first), 0)
+        self.assertEqual(len(first['attempts']), 4)
+        self.assertTrue(all(a['draft_seconds'] >= 0 and 'review_seconds' not in a for a in first['attempts']))
+        self.assertEqual([second['attempts'], third['attempts']], [[], []])
+        with patch.object(service, 'call_provider', side_effect=self.ok) as provider:
+            resumed = autopilot.autopilot(self.project, run['id'], auto_exclude=False)
+        self.assertTrue(resumed['done'])
+        self.assertEqual(provider.call_count, 3)
+
+    def test_payment_failure_during_review_resumes_from_cached_draft(self):
+        service.save_profile(self.project, {'group_size': 1, 'dialogue_review': True})
+        run = service.prepare(self.project)['data']
+        def provider(profile, prompt, payload):
+            if 'draft_translations' in payload:
+                raise ValueError('API HTTP 402')
+            return self.ok(profile, prompt, payload)
+
+        with patch.object(service, 'call_provider', side_effect=provider) as mocked:
+            report = autopilot.autopilot(self.project, run['id'], auto_exclude=False)
+        self.assertEqual(mocked.call_count, 2)
+        self.assertTrue(report['aborted'])
+        group = service.load(self.project)['runs'][-1]['groups'][0]
+        self.assertEqual(group['results'], [])
+        self.assertEqual(autopilot._failed_attempts(group), 0)
+        self.assertGreaterEqual(group['attempts'][-1]['draft_seconds'], 0)
+        self.assertGreaterEqual(group['attempts'][-1]['review_seconds'], 0)
+
+        with patch.object(service, 'call_provider', side_effect=self.ok) as mocked:
+            report = autopilot.autopilot(self.project, run['id'], auto_exclude=False, max_groups=1)
+        self.assertEqual(mocked.call_count, 1)
+        self.assertIn('draft_translations', mocked.call_args.args[2])
+        self.assertEqual(report['completed'], 1)
+        group = service.load(self.project)['runs'][-1]['groups'][0]
+        self.assertTrue(group['attempts'][-1]['draft_reused'])
+
     def test_streaming_reuses_previous_results_and_context_without_future_pages(self):
         requests=[]
         def provider(profile,system,payload):
@@ -75,6 +121,25 @@ class AutopilotTests(unittest.TestCase):
         (self.dir/'3'/'original.png').unlink()  # unrelated future page must not block this export
         mapping=service.export_mapping(self.project,first['run_id'],draft=True,page_ids=['page2'])
         self.assertEqual([p['page_id'] for p in mapping['data']['pages']],['page2'])
+
+    def test_four_page_window_prepares_one_group_for_a_two_page_export(self):
+        service.save_profile(self.project, {'group_size':20})
+        folder = self.dir/'4'
+        folder.mkdir()
+        (folder/'original.png').write_bytes(b'fourth page')
+        manifest = json.loads((self.dir/'1'/'manifest.json').read_text())
+        write_json(folder/'manifest.json', manifest)
+        service.index_page(self.project, folder/'manifest.json', 'page4', 4)
+        with patch.object(service, 'call_provider', side_effect=self.ok) as provider:
+            report = autopilot.autopilot(self.project, auto_exclude=False, max_page_ordinal=4)
+            run = service.load(self.project)['runs'][-1]
+            first = service.export_mapping(self.project, run['id'], draft=True, page_ids=['page1','page2'])['data']['pages']
+            second = autopilot.autopilot(self.project, auto_exclude=False, max_page_ordinal=4)
+        provider.assert_called_once()
+        self.assertTrue(report['done'] and second['done'])
+        self.assertEqual([page['page_id'] for page in first], ['page1','page2'])
+        self.assertEqual([target['page_id'] for target in run['groups'][0]['targets']],
+                         ['page1','page2','page3','page4'])
 
     def test_streaming_rejects_changed_prior_source(self):
         with patch.object(service,'call_provider',side_effect=self.ok):

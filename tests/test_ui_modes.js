@@ -209,7 +209,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
       selectedEngine:()=>({id:'baseline'}),tick:()=>true,
       app:{open:f=>({name:f.name,width:{as:()=>10},height:{as:()=>10},close(){}})},SaveOptions:{DONOTSAVECHANGES:0},
       MTA:{sourceNameAllowed:()=>true,mkdir:()=>({fsName:'/tmp'}),unique:()=>1,snapshot:()=>({fsName:'/tmp/snapshot.png'}),read:()=>JSON.stringify({regions:[],layout_model:'opencv'}),write:(f,s)=>{written[f.fsName]=JSON.parse(s);},writeCheckpoint:(f,s)=>{written[f.fsName]=JSON.parse(s);},validateManifest(){}},
-      detect(doc){if(doc.name==='1.png')throw Error('Không đọc được trang');return {manifestPath:'/tmp/manifest.json'};},
+      detect(doc, reuseOcrEvidence){assert.strictEqual(reuseOcrEvidence,true);if(doc.name==='1.png')throw Error('Không đọc được trang');return {manifestPath:'/tmp/manifest.json'};},
       build(s){s.cleanResult={skipped:[],applied:[]};s.savedFiles={pdf:'/out/2.pdf'};},
       rpc(req){
         assert.strictEqual(volumeCtx.activeWorkerScope,'/out/project.json','scan and translation RPCs share the project worker scope');
@@ -227,14 +227,13 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
       }};
     vm.createContext(volumeCtx);
     useVolumeSources(volumeCtx);
-    vm.runInContext(source.slice(source.indexOf('        function runVolume('),source.indexOf('        // Bounded, chronological batches')),volumeCtx);
+    vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),source.indexOf('        // Bounded, chronological batches')),volumeCtx);
     const result=volumeCtx.runVolume({folder:{getFiles:()=>files},project:'/out/project.json',profile:{},output:{fsName:'/out'},note(){},streamLimit:2,openReport:false});
     assert.deepStrictEqual(Array.from(result.log,x=>x.status),['failed','draft'],'scan failure does not prevent another page from exporting');
     assert.match(result.log[0].error,/Không đọc được trang/);
     assert.strictEqual(written['/out/draft_run1.json'].pages.length,2,'failure and exported page are checkpointed');
     assert.strictEqual(volumeCtx.activeWorkerScope,null,'worker scope is restored after the run');
     pages=[{page_id:'2.png',ordinal:2,manifest:'/tmp/old.json',segments:[{id:'s',source_status:'unreviewed'}]}];calls.length=0;
-    vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),source.indexOf('        function runVolume(')),volumeCtx);
     volumeCtx.runVolume({folder:{getFiles:()=>files},project:'/out/project.json',profile:{},output:{fsName:'/out'},note(){},streamLimit:2,openReport:false});
     assert(calls.includes('translation_verify_page')&&calls.includes('translation_index'),'unreferenced old OpenCV scan is refreshed to MAGI');
     pages=[];calls.length=0;failNumeric=true;
@@ -307,15 +306,17 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
   }
   {
     const all=Array.from({length:9},(_,i)=>({name:String(i+1)+'.png'}));
-    function MockFile(path){this.fsName=path;this.exists=true;}
+    const outputs=new Set();
+    function MockFile(path){this.fsName=path;this.exists=path==='/pressure'||outputs.has(path);}
     all.forEach(f=>Object.setPrototypeOf(f,MockFile.prototype));
     const batches=[],cfg={folder:{fsName:'/in',getFiles:filter=>all.filter(filter)},output:{fsName:'/out'},project:'/out/p.json',profile:{},title:'test',note(){},engine:{id:'baseline'}};
-    const streamCtx={File:MockFile,savePdf:{value:true},savePsd:{value:false},MTA:{sourceNameAllowed:()=>true,validOutput:p=>!!p && !p.includes('broken')},latestDraftLog:()=>null,
+    const streamCtx={File:MockFile,chapterRender:()=>({formats:streamCtx.savePsd.value?['pdf','psd']:['pdf']}),
+      chapterRequest:(cfg,run,file,render,operation)=>({operation,page_id:file.name,render}),savePdf:{value:true},savePsd:{value:false},MTA:{sourceNameAllowed:()=>true,validOutput:p=>!!p && !p.includes('broken')},latestDraftLog:()=>null,
       rpc(req){if(req.operation==='translation_load')return {runs:[],profiles:[{revision:'a'}]};return {};},
       runVolume(part){
-        batches.push({indices:Array.from(part.indices),limit:part.streamLimit});
+        batches.push({indices:Array.from(part.indices),scan:Array.from(part.scanIndices),limit:part.streamLimit});
         const scoped=streamCtx.MTA.volumeSourceFiles(part.folder,part.pageNames);
-        part.indices.forEach(i=>part.sharedLog.push({page:scoped[i].name,status:'draft',mapped:1,required:1,files:{pdf:'/out/'+scoped[i].name+'.pdf'}}));
+        part.indices.forEach(i=>part.sharedLog.push({page:scoped[i].name,status:'draft',integrity:'verified',mapped:1,required:1,files:{pdf:'/out/'+scoped[i].name+'.pdf'}}));
         return {log:part.sharedLog,summary:{pages:part.sharedLog.length},html:null};
       }};
     vm.createContext(streamCtx);
@@ -344,25 +345,36 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     assert.notStrictEqual(ctx.MTA.sourceProjectKey('/in',pages),ctx.MTA.sourceProjectKey('/in',all));
     batches.length=0;
     streamCtx.runStreamingVolume({...cfg,heavyPages:['3.png','7.png']});
-    assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1],[2],[3,4,5],[6],[7,8]],'large pages are isolated without skipping neighbors');
-    assert.deepStrictEqual(batches.map(b=>b.limit),[2,3,6,7,9]);
+    assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1],[2],[3],[4,5],[6],[7],[8]],'large pages are isolated without skipping neighbors');
+    assert.deepStrictEqual(batches.map(b=>b.scan),batches.map(b=>b.indices),'preparation never crosses a heavy page');
     const saved={run_id:'run1',pages:[0,1,2].map(i=>({page:all[i].name,status:'draft',mapped:1,required:1,files:{pdf:'/out/'+all[i].name+'.pdf'}}))};
+    saved.pages.forEach(p=>outputs.add(p.files.pdf));
+    outputs.add('/out/broken.pdf');outputs.add('/out/good.pdf');
     streamCtx.latestDraftLog=()=>({fsName:'/out/draft_run1.json'});
     streamCtx.MTA.read=()=>JSON.stringify(saved);streamCtx.MJSON=JSON;
-    streamCtx.rpc=req=>req.operation==='translation_load'?{runs:[{id:'run1',streaming:true,profile_revision:'a'}],profiles:[{revision:'a'}]}:{};
+    streamCtx.rpc=req=>{
+      if(req.operation==='translation_load')return {runs:[{id:'run1',streaming:true,profile_revision:'a'}],profiles:[{revision:'a'}]};
+      if(req.operation==='translation_output_inspect'){
+        const entry=saved.pages.find(x=>x.page===req.page_id);
+        if(entry.files.pdf.includes('broken')||req.render.formats.includes('psd'))return {state:'attention',reason:'stale'};
+        return {state:'verified',files:entry.files,required:1};
+      }
+      return {};
+    };
     batches.length=0;
     const resumed=streamCtx.runStreamingVolume(cfg);
     assert.deepStrictEqual(batches.map(b=>b.indices),[[3],[4,5,6,7],[8]],'resume skips existing exported pages');
     assert.strictEqual(resumed.log.length,9);
     saved.pages[1].files.pdf='/out/broken.pdf';
     batches.length=0;
-    streamCtx.runStreamingVolume(cfg);
-    assert.deepStrictEqual(batches[0].indices,[1,3],'a damaged output is processed again');
+    const damaged=streamCtx.runStreamingVolume(cfg);
+    assert.deepStrictEqual(batches[0].indices,[3],'a damaged output is preserved for review');
+    assert.strictEqual(damaged.pendingPages[0].reason,'integrity_pending');
     saved.pages[1].files.pdf='/out/good.pdf';
     streamCtx.savePsd.value=true;
     batches.length=0;
     streamCtx.runStreamingVolume(cfg);
-    assert.deepStrictEqual(batches[0].indices,[0,1,2,3],'missing requested PSD is retried even when PDF exists');
+    assert.deepStrictEqual(batches[0].indices,[3],'existing PDFs are preserved when PSD is missing');
     streamCtx.savePsd.value=false;
     streamCtx.latestDraftLog=()=>null;
     streamCtx.rpc=req=>req.operation==='translation_load'?{runs:[],profiles:[{revision:'a'}]}:{};
@@ -384,6 +396,12 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const compact=streamCtx.runStreamingVolume({...cfg,maxBatches:1,openFinalReport:false});
     assert.strictEqual(compact.nextStart,2);
     assert.deepStrictEqual(batches.map(b=>b.indices),[[0,1]]);
+    assert.deepStrictEqual(batches[0].scan,[0,1,2,3],'soft pressure keeps the four-page translation window');
+    assert.strictEqual(batches[0].limit,4);
+    batches.length=0;
+    const healthy=streamCtx.runStreamingVolume({...cfg,batchSize:4,maxBatches:2,openFinalReport:false});
+    assert.strictEqual(healthy.nextStart,8,'healthy Photoshop handles two four-page windows per launch');
+    assert.deepStrictEqual(batches.map(b=>b.limit),[4,8]);
     streamCtx.defaultVolumeBatchSize=4;
     streamCtx.runVolume=part=>({log:[{page:'1.png'}],failed:[],memoryYield:true,nextStart:1});
     const pressured=streamCtx.runStreamingVolume({...cfg,maxBatches:1,pressureFile:'/pressure',openFinalReport:false});
@@ -392,8 +410,8 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const pending=streamCtx.volumePending(all,[
       {page:'1.png',status:'failed',error:'disk error'},
       {page:'2.png',status:'draft',mapped:1,required:2,files:{pdf:'/out/good.pdf'}},
-      {page:'3.png',status:'draft',mapped:1,required:1,files:{pdf:'/out/broken.pdf'}},
-      {page:'4.png',status:'draft',mapped:1,required:1,files:{pdf:'/out/good.pdf'}}
+      {page:'3.png',status:'draft',integrity:'verified',mapped:1,required:1,files:{pdf:'/out/broken.pdf'}},
+      {page:'4.png',status:'draft',integrity:'verified',mapped:1,required:1,files:{pdf:'/out/good.pdf'}}
     ]);
     assert.deepStrictEqual(Array.from(pending.slice(0,4),p=>p.reason),['failed','mapping_incomplete','output_invalid','not_processed']);
     assert.strictEqual(streamCtx.volumePageFinished({status:'draft',files:{pdf:'/out/good.pdf'}}),false,'missing mapping counts cannot mark a page finished');

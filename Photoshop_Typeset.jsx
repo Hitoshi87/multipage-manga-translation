@@ -8,15 +8,17 @@
 #include "scripts/repair.jsxinc"
 #include "scripts/redraw_tools.jsxinc"
 #include "scripts/batch_editor.jsxinc"
-/* Manga Typesetter — UI 1107-ui.6. File > Scripts > Browse. UTF-8. */
+/* Manga Typesetter — UI 1107-ui.7. File > Scripts > Browse. UTF-8. */
 (function () {
     var root = new File($.fileName).parent;
     var supervisedPath=$.global.MTA_SUPERVISED_JOB || null, supervisedResult=$.global.MTA_SUPERVISED_RESULT || null;
     var supervisedScope=$.global.MTA_SUPERVISED_SCOPE || supervisedPath;
     var supervisedCursor=Number($.global.MTA_SUPERVISED_CURSOR || 0), supervisedJob=null, supervisorStarting=null, supervisedProgressAt=0, supervisedLastMessage='Đang chuẩn bị';
     var supervisedBatchSize=Number($.global.MTA_SUPERVISED_BATCH_SIZE || 4);
+    var supervisedMaxBatches=Number($.global.MTA_SUPERVISED_MAX_BATCHES || 1);
     var supervisedPressure=$.global.MTA_SUPERVISED_PRESSURE || null;
     $.global.MTA_SUPERVISED_JOB=null;$.global.MTA_SUPERVISED_RESULT=null;$.global.MTA_SUPERVISED_CURSOR=null;$.global.MTA_SUPERVISED_SCOPE=null;$.global.MTA_SUPERVISED_BATCH_SIZE=null;$.global.MTA_SUPERVISED_PRESSURE=null;
+    $.global.MTA_SUPERVISED_MAX_BATCHES=null;
     var oldRuler = app.preferences.rulerUnits, oldType = app.preferences.typeUnits;
     var oldDialogs = app.displayDialogs;
     var initial = app.documents.length ? app.activeDocument : null;
@@ -53,7 +55,7 @@
         translation.preferredSize = [720, 125];
         var imports = typesetTab.add('group');
         var sourceTools=sourceTab.add('group');
-        var openText = imports.add('button', undefined, 'Mở TXT/DOCX');
+        var openText = imports.add('button', undefined, 'Mở TXT/DOCX/XLSX');
         var openTranslations = imports.add('button', undefined, 'Thư mục bản dịch');
         var importResult = sourceTools.add('button', undefined, 'Mở manifest / dữ liệu chờ duyệt');
         var check = sourceTools.add('button', undefined, 'Kiểm tra Python');
@@ -413,7 +415,7 @@
             }
             return {pages: pages, marked: marked, filename_pages: /\[Trang\s+\d+\]/i.test(translation.text)};
         }
-        function detect(doc) {
+        function detect(doc, reuseOcrEvidence) {
             var chosen=selectedEngine();
             if (!lang.selection) throw Error("Chọn OCR đúng chữ gốc: Nhật dọc = jpn_vert; Nhật ngang = jpn; Anh = eng.");
             var folder = MTA.mkdir(root.fsName + '/work/pages/' + MTA.unique());
@@ -421,7 +423,7 @@
             var input = MTA.snapshot(doc, folder);
             tick((aiDetector.value ? 'AI bo bong bóng + OCR: ' : 'OpenCV + OCR: ') + doc.name, 25);
             var result = rpc({operation: 'scan', input: input.fsName, out: folder.fsName,
-                              lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu'][detailChoice.selection.index]});
+                              lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu'][detailChoice.selection.index], skip_tesseract:reuseOcrEvidence===true});
             var stored=new File(result.manifest),savedData=MJSON.parse(MTA.read(stored));
             savedData.engine_selection=chosen;savedData.ui_version=MTA.uiVersion;MTA.write(stored,MJSON.stringify(savedData));result.engine_selection=chosen;
             return {doc: doc, folder: folder, manifestPath: result.manifest, data: result, mapping: null, engine:chosen,
@@ -730,11 +732,54 @@
             for(var i=0;i<copy.length;i++) if(!copy[i].translation.replace(/\s/g,'')) copy[i].translation='Clean không typeset';
             return copy;
         }
+        function chapterRender(engine) {
+            var formats=[];
+            if(savePdf.value)formats.push('pdf');
+            if(savePsd.value)formats.push('psd');
+            if(png.value)formats.push('png');
+            if(jpg.value)formats.push('jpg');
+            return {version:1,formats:formats,pdfLayers:pdfLayers.value,engine:engine,
+                    typography:options(null),color:colorModeIndex(),alreadyClean:alreadyClean.value,
+                    previewOnly:savePdf.value&&!pdfLayers.value&&!savePsd.value};
+        }
+        function chapterRequest(cfg, runId, file, render, operation) {
+            return {operation:operation,project:cfg.project,run_id:runId,
+                    page_id:decodeURI(file.name),input:file.fsName,render:render};
+        }
+        function chapterMappingIssue(found) {
+            if(!found || !found.integrity_revision || !(found.required_regions instanceof Array) ||
+               !(found.mapping instanceof Array))return 'mapping_unverified';
+            var required={},seen={},i,key,row;
+            for(i=0;i<found.required_regions.length;i++){
+                key='$'+found.required_regions[i];
+                if(required[key])return 'mapping_duplicate_required';
+                required[key]=true;
+            }
+            for(i=0;i<found.mapping.length;i++){
+                row=found.mapping[i];key='$'+row.id;
+                if(!required[key])return 'mapping_unexpected_region';
+                if(seen[key])return 'mapping_duplicate_region';
+                if(typeof row.translation!=='string'||!row.translation.replace(/\s/g,'')||
+                   typeof row.display!=='string'||!row.display.replace(/\s/g,''))return 'mapping_empty_text';
+                seen[key]=true;
+            }
+            for(key in required)if(required.hasOwnProperty(key)&&!seen[key])return 'mapping_incomplete';
+            return null;
+        }
+        function cleanupChapterStage(stage) {
+            if(!stage || !stage.exists)return;
+            try{
+                var files=stage.getFiles();
+                for(var i=0;i<files.length;i++)if(files[i] instanceof File)files[i].remove();
+                stage.remove();
+            }catch(_){}
+        }
         function build(s, onlyClean, save, keepOpen) {
             if (save && !savePsd.value && !savePdf.value) throw Error('Chọn ít nhất một định dạng lưu: PSD hoặc Photoshop PDF.');
             s.omittedTranslations=onlyClean?[]:MTA.unmappedTranslations(s.reviewLines||[],s.mapping);
             if(s.omittedTranslations.length && !s.allowOmitted)throw Error('Chưa ghép '+s.omittedTranslations.length+' câu dịch; chưa tạo file để tránh thiếu chữ.');
             var config = onlyClean ? null : options(s.doc), result, copy = null;
+            var cleanStarted = s.timings ? (new Date()).getTime() : 0;
             try { result = prepareClean(s, onlyClean); }
             catch (cleanError) {
                 if (!s.visibleFallback || cancelled || cleanError.workerUnresponsive) throw cleanError;
@@ -744,25 +789,36 @@
                     skippedClean.push(s.mapping[ci].id); blockedClean[s.mapping[ci].id] = s.cleanError;
                 }
                 result = {applied:[], skipped:skippedClean, blocked:blockedClean};
+            } finally {
+                if(s.timings)addVolumeTiming(s.timings,'clean',volumeSeconds(cleanStarted));
             }
             s.cleanResult=result;
-            s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[];
+            s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[],expectedLayers=[];
+            var typesetStarted = s.timings ? (new Date()).getTime() : 0;
+            var perfOn = MTA.perf && MTA.perf.enabled();
+            if (perfOn) MTA.perf.setContext({ page_id: s.doc ? decodeURI(s.doc.name) : null });
             try {
                 app.activeDocument = s.doc;
+                var dupTok = perfOn ? MTA.perf.begin('photoshop_duplicate') : null;
                 copy = s.doc.duplicate(s.doc.name.replace(/\.[^.]+$/, '') + (onlyClean ? ' — CLEAN' : ' — Typeset'));
+                if (dupTok) MTA.perf.end(dupTok, { ok: true });
                 if (result.applied.length || (result.full_page && result.mask_pixels > 0)) {
                     // Prefer one layer per bubble; the single page overlay is the fallback.
+                    var ovTok = perfOn ? MTA.perf.begin('overlay_creation') : null;
                     var cleanLayers = 0;
                     if (result.layer_split === 'regions' && result.region_layers && result.region_layers.length)
                         cleanLayers = MTA.addRegionOverlays(copy, result.region_layers, {aiIds: result.art_inpaint_ids || []});
                     s.cleanLayerCount = cleanLayers;
                     if (!cleanLayers) MTA.addOverlay(copy, result.overlay, (result.experimental || (result.art_inpaint_ids && result.art_inpaint_ids.length)) ? 'CLEAN AI PHỤC HỒI NỀN — CẦN KIỂM TRA' : undefined);
+                    if (ovTok) MTA.perf.end(ovTok, { ok: true, count: cleanLayers || 1 });
                 }
+                var hiddenCleanLayers=[];
                 if (!onlyClean) {
                     var group = copy.layerSets.add(); group.name = s.draft ? 'TYPESET — NHÁP CHƯA DUYỆT' : 'TYPESET — Tiếng Việt';
                     // Pass 1 (no layers kept): fit every bubble with a generous cap, then
                     // limit oversized ones to 1.25x the page median for consistent lettering.
                     if (config.autoSize && config.sizePolicy==='adaptive') {
+                        var dryTok = perfOn ? MTA.perf.begin('layout_dry_run') : null;
                         var dryConfig = {}, sizes = [];
                         for (var dk in config) dryConfig[dk] = config[dk];
                         dryConfig.dryRun = true; dryConfig.maxCap = config.max * 4;
@@ -780,7 +836,9 @@
                             if (info && info.id === pregion.id) sizes.push(info.size);
                         }
                         config.maxCap = MTA.pageSizeCap(sizes, 1.3, config.min);
+                        if (dryTok) MTA.perf.end(dryTok, { ok: true, count: sizes.length });
                     }
+                    var textTok = perfOn ? MTA.perf.begin('text_layer_creation') : null;
                     for (var j = 0; j < s.mapping.length; j++) {
                         if (!tick('Dàn chữ ' + s.mapping[j].id, 65 + 25 * j / Math.max(1, s.mapping.length))) throw Error('Đã hủy');
                         if (!s.mapping[j].translation.replace(/\s/g, '')) continue;
@@ -805,16 +863,32 @@
                             s.layoutFallback.push({id:region.id, reason:String(fitError.message || fitError)});
                         }
                         textLayer.name = '[' + ({dialogue:'THOẠI',box:'Ô VUÔNG',shout:'HÉT'})[role] + '] ' + (region.merged_suspect ? '[NGHI GỘP Ô — CẦN TÁCH] ' : '') + textLayer.name;
-                        if(result.art_inpaint_ids){for(var ai=0;ai<result.art_inpaint_ids.length;ai++)if(result.art_inpaint_ids[ai]===region.id){textLayer.name='[AI PHỤC HỒI NỀN — CẦN DUYỆT] '+textLayer.name;if(!MTA.addWhiteStroke(copy,textLayer,Math.max(1,Math.min(4,copy.width.as('px')/480))))s.contrastReview.push(region.id);break;}}
+                        if(result.art_inpaint_ids){
+                            for(var ai=0;ai<result.art_inpaint_ids.length;ai++){
+                                if(result.art_inpaint_ids[ai]!==region.id)continue;
+                                textLayer.name='[AI PHỤC HỒI NỀN — CẦN DUYỆT] '+textLayer.name;
+                                var editableGrayPdf = colorModeIndex()===0 && savePdf.value && pdfLayers.value;
+                                if(!MTA.addArtInpaintStroke(copy,textLayer,Math.max(1,Math.min(4,copy.width.as('px')/480)),editableGrayPdf)){
+                                    s.contrastReview.push(region.id);
+                                    if(s.chapterIntegrity && editableGrayPdf && copy.mode===DocumentMode.GRAYSCALE)
+                                        throw Error(region.id+': Không tạo được viền tương phản native.');
+                                }
+                                break;
+                            }
+                        }
                         if(s.draft && s.draftReview){for(var dri=0;dri<s.draftReview.length;dri++)if(s.draftReview[dri].region_id===region.id){var dr=s.draftReview[dri];if(dr.flags.length || dr.source_status!=='verified')textLayer.name='[NHÁP CẦN DUYỆT] '+textLayer.name;break;}}
                         var wasCleaned=false;
                         for(var cleanedIndex=0;cleanedIndex<result.applied.length;cleanedIndex++) if(result.applied[cleanedIndex]===region.id) wasCleaned=true;
+                        var clippedInk=result.ink_clipped_ids||[];
+                        for(var clippedIndex=0;clippedIndex<clippedInk.length;clippedIndex++) if(clippedInk[clippedIndex]===region.id) wasCleaned=false;
                         if (!wasCleaned && !alreadyClean.value) {
-                            textLayer.name = (result.experimental ? '[KIỂM TRA CLEAN AI — CHỮ HIỆN] ' : (s.visibleFallback ? '[CẦN CLEAN — CHỮ HIỆN] ' : '[CẦN CLEAN — CHỮ ẨN] ')) + textLayer.name;
-                            if (!s.visibleFallback && !result.experimental) textLayer.visible = false;
+                            textLayer.name = '[CẦN CLEAN — CHỮ ẨN] ' + textLayer.name;
+                            textLayer.visible = false;
+                            hiddenCleanLayers.push(textLayer);
                             s.manualText.push(region.id);
                         }
                         if(layoutFailed)textLayer.visible=false;
+                        if(s.chapterIntegrity)expectedLayers.push({id:region.id,layer:textLayer});
                     }
                     // Flag cramped or sparse lettering so review starts there.
                     var flagged=MTA.layoutFlags(layoutInfos,{min:config.min,max:config.max});
@@ -836,6 +910,7 @@
                             unplaced.textItem.contents = s.reviewLines[index]; unplaced.visible = false;
                         }
                     }
+                    if (textTok) MTA.perf.end(textTok, { ok: true, count: layoutInfos.length });
                 }
                 var wantColor = colorModeIndex();      // 0 keep the source mode, 1 RGB, 2 CMYK
                 if (wantColor === 2 && copy.mode !== DocumentMode.CMYK) {
@@ -848,17 +923,54 @@
                 s.outputColorMode=String(copy.mode);s.outputColorProfile=null;
                 try { s.outputColorProfile=copy.colorProfileName; } catch (_) {}
                 if (!tick('Chuẩn bị lưu…', 95)) throw Error('Đã hủy trước khi lưu');
+                MTA.hideUncleanedText(copy, hiddenCleanLayers);
                 s.savedFiles = {};
-                var saved = save ? MTA.saveCopy(copy, outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
+                if(s.chapterIntegrity){
+                    if(expectedLayers.length!==s.mapping.length || s.layoutFallback.length || s.manualText.length)
+                        throw Error('Vùng bắt buộc còn chữ ẩn hoặc cần sửa tay; chưa xuất bản chương.');
+                    if(expectedLayers.length && savePdf.value && !pdfLayers.value && !savePsd.value)
+                        throw Error('Cần PDF có layer hoặc kèm PSD để xác minh chữ native.');
+                    for(var vi=0;vi<expectedLayers.length;vi++){
+                        var record=expectedLayers[vi],layer=record.layer;
+                        layer.name='[MMT '+record.id+'] '+layer.name;
+                        expectedLayers[vi]={name:layer.name,visible:layer.visible,
+                            text:String(layer.textItem.contents).replace(/\r\n?/g,'\n')};
+                    }
+                }
+                var saveTok = perfOn ? MTA.perf.begin('pdf_save_copy') : null;
+                var saved = save ? MTA.saveCopy(copy, s.chapterStage || outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
+                if (saveTok) MTA.perf.end(saveTok, { ok: true });
                 if(saved && !onlyClean){
+                    var scTok = perfOn ? MTA.perf.begin('sidecar') : null;
+                    var scBytes = 0;
                     var lettering={schema:1,options:config,regions:{}};
                     for(var si=0;si<layoutInfos.length;si++){var info=layoutInfos[si];lettering.regions['$'+info.id]={styleId:info.styleId,text:info.sourceText,layout:info.selection,sizeException:info.sizeException||null,renderedText:info.content};}
-                    for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format]))MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),MJSON.stringify(lettering));
+                    var scBody = null;
+                    for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format])){if(scBody===null)scBody=MJSON.stringify(lettering);MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),scBody);scBytes+=scBody.length;}
+                    if (scTok) MTA.perf.end(scTok, { ok: true, bytes: scBytes });
                 }
-                if (!keepOpen) { copy.close(SaveOptions.DONOTSAVECHANGES); copy = null; }
+                if(s.chapterIntegrity){
+                    s.nativeVerified=[];
+                    var w=copy.width.as('px'),h=copy.height.as('px');
+                    for(var fi=0;fi<2;fi++){
+                        var format=fi?'psd':'pdf',artifact=s.savedFiles[format];
+                        if(!artifact)continue;
+                        var verifyTok=perfOn?MTA.perf.begin('export_reopen',{format:format}):null,verified=false;
+                        try{
+                            MTA.verifyChapterOutput(artifact,expectedLayers,w,h,format==='psd'||pdfLayers.value);
+                            verified=true;s.nativeVerified.push(format);
+                        }finally{if(verifyTok)MTA.perf.end(verifyTok,{ok:verified});}
+                    }
+                }
+                if (!keepOpen) {
+                    var closeTok = perfOn ? MTA.perf.begin('photoshop_close') : null;
+                    copy.close(SaveOptions.DONOTSAVECHANGES); copy = null;
+                    if (closeTok) MTA.perf.end(closeTok, { ok: true });
+                }
                 tick((s.manualText.length ? 'Vùng cần clean/duyệt: '+s.manualText.length+'. ' : '') + (saved ? 'Đã lưu: ' + saved.fsName : 'Đã tạo bản sao CLEAN') + MTA.cleanResultSummary(result), 100);
                 return saved ? saved.fsName : '';
             } catch (e) { if (copy) copy.close(SaveOptions.DONOTSAVECHANGES); throw e; }
+            finally { if(s.timings)addVolumeTiming(s.timings,'photoshop_typeset_save',volumeSeconds(typesetStarted)); if (perfOn) MTA.perf.flush(); }
         }
         // Shared volume pipeline: scan -> OCR -> translate -> clean -> typeset for a list of pages.
         // cfg: project, profile, title, note(text), label, [engine], [folder], [indices], [output].
@@ -881,6 +993,106 @@
             return true;
         }
 
+        function volumeSeconds(started){
+            return Math.max(0, (new Date()).getTime()-started)/1000;
+        }
+        function addVolumeTiming(timings,stage,seconds){
+            timings[stage]=(timings[stage]||0)+seconds;
+        }
+        function paymentRequired(error){
+            return /\bAPI HTTP 402\b/.test(String(error && (error.message||error)));
+        }
+        function volumeAbortMessage(reason){
+            var hint=paymentRequired(reason)?
+                ' Hãy kiểm tra thanh toán hoặc số dư API.':
+                (/API HTTP (401|403)|Chưa có API key/.test(String(reason))?
+                    ' Hãy kiểm tra API key/quyền truy cập với nhà cung cấp; nhập key mới vào ô API key trong script rồi chạy lại cùng thư mục kết quả.':'');
+            return 'Đã dừng dịch: '+reason+'. Các trang đã xuất vẫn được giữ; chạy lại để tiếp tục.'+hint;
+        }
+        function jpegInputs(sources, indices){
+            var pages=[];
+            for(var i=0;i<indices.length;i++){
+                var index=indices[i],file=sources[index],name=decodeURI(file.name);
+                if(file.fsName && /\.jpe?g$/i.test(name))pages.push({input:file.fsName,page_id:name,ordinal:index+1});
+            }
+            return pages;
+        }
+        function jpegScanSettings(){
+            return {lang:lang.selection.text,psm:lang.selection.text==='jpn_vert'?5:11,rtl:rtl.value,
+                detector:aiDetector.value?'ai':'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'),
+                detail:['standard','multiscale','koharu'][detailChoice.selection.index],engine:selectedEngine(),ui_version:MTA.uiVersion};
+        }
+        function cleanupAheadScratch(folder){
+            if(!folder || !folder.exists)return;
+            try{
+                var items=folder.getFiles();
+                for(var i=0;i<items.length;i++){
+                    if(items[i] instanceof Folder)cleanupAheadScratch(items[i]);
+                    else try{items[i].remove();}catch(_){}
+                }
+                folder.remove();
+            }catch(_){}
+        }
+        function buildScanAheadPlan(sources,nextIndices,cfg,loadProjectFn){
+            var aheadJpegs=jpegInputs(sources,nextIndices);
+            if(!aheadJpegs.length)return {plan:null,scratch:null};
+            var useSnapshot=!!(cfg.snapshotScanAhead || (typeof MTA!=='undefined' && MTA.snapshotScanAheadEnabled));
+            if(!useSnapshot)return {plan:{pages:aheadJpegs,settings:jpegScanSettings(),pressure:cfg.pressureFile||null},scratch:null};
+            var known={},data=null,i;
+            try{data=loadProjectFn();}catch(_){}
+            if(data && data.pages)for(i=0;i<data.pages.length;i++)known['$'+data.pages[i].page_id]=true;
+            var pending=[],paths=[];
+            for(i=0;i<aheadJpegs.length;i++){
+                if(!known['$'+aheadJpegs[i].page_id]){pending.push(aheadJpegs[i]);paths.push(aheadJpegs[i].input);}
+            }
+            if(!pending.length)return {plan:null,scratch:null};
+            var inspected=null;
+            try{inspected=rpc({operation:'inspect_input_memory',paths:paths,requested_channels:3}).items;}catch(_){inspected=null;}
+            if(!inspected || inspected.length!==pending.length)
+                return {plan:{pages:pending,settings:jpegScanSettings(),pressure:cfg.pressureFile||null},scratch:null};
+            var maxItems=(typeof cfg.snapshotScanAheadMaxItems==='number' && cfg.snapshotScanAheadMaxItems>=1 && cfg.snapshotScanAheadMaxItems<=4)?Math.floor(cfg.snapshotScanAheadMaxItems):1;
+            var byteBudget=(typeof cfg.snapshotScanAheadByteBudget==='number' && cfg.snapshotScanAheadByteBudget>0)?Math.floor(cfg.snapshotScanAheadByteBudget):(128*1024*1024);
+            var planned=[],queuedBytes=0,scratch=null;
+            for(i=0;i<pending.length && planned.length<maxItems;i++){
+                if(cfg.pressureFile && (new File(cfg.pressureFile)).exists)break;
+                var entry=pending[i],meta=inspected[i];
+                if(!meta || meta.unknown || meta.heavy)continue;
+                var estBytes=(Number(meta.width)||0)*(Number(meta.height)||0)*4;
+                if(!estBytes || queuedBytes+estBytes>byteBudget)break;
+                if(meta.direct_jpeg===true){
+                    planned.push(entry);queuedBytes+=estBytes;continue;
+                }
+                var snapDoc=null;
+                try{
+                    if(!scratch)scratch=MTA.mkdir(root.fsName+'/work/pages/.snap_ahead_'+MTA.unique());
+                    var sub=MTA.mkdir(scratch.fsName+'/'+entry.ordinal);
+                    var openTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_open',{page_id:entry.page_id,stage_name:'scan_ahead_snapshot'}):null;
+                    snapDoc=app.open(sources[entry.ordinal-1]);
+                    if(openTok)MTA.perf.end(openTok,{ok:true});
+                    var w=Math.round(snapDoc.width.as('px')),h=Math.round(snapDoc.height.as('px'));
+                    var modeName=String(snapDoc.mode||'');
+                    var profileName='';
+                    try{profileName=String(snapDoc.colorProfileName||'');}catch(_){}
+                    var snapFile=MTA.snapshot(snapDoc,sub);
+                    planned.push({
+                        input:entry.input,page_id:entry.page_id,ordinal:entry.ordinal,
+                        input_kind:'snapshot',snapshot:snapFile.fsName,size:[w,h],
+                        orientation:meta.orientation||1,color_mode:modeName,color_profile:profileName
+                    });
+                    queuedBytes+=estBytes;
+                }catch(_){
+                    // Skip failed snapshot cleanly; foreground sequential scan handles this page.
+                }finally{
+                    if(snapDoc){
+                        var closeTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{page_id:entry.page_id,stage_name:'scan_ahead_snapshot'}):null;
+                        try{snapDoc.close(SaveOptions.DONOTSAVECHANGES);}catch(_){}
+                        if(closeTok)MTA.perf.end(closeTok,{ok:true});
+                    }
+                }
+            }
+            if(!planned.length){cleanupAheadScratch(scratch);return {plan:null,scratch:null};}
+            return {plan:{pages:planned,settings:jpegScanSettings(),pressure:cfg.pressureFile||null,max_items:maxItems,max_decoded_bytes:byteBudget},scratch:scratch};
+        }
         function runVolume(cfg){
             var project=cfg.project;cfg.label=cfg.label||'';
             var oldWorkerScope=activeWorkerScope;activeWorkerScope=project;
@@ -888,54 +1100,142 @@
             function latestRun(data){if(!data.runs.length)throw Error('Chưa có lượt dịch');return data.runs[data.runs.length-1];}
             function fileMb(path){try{var f=new File(path);return f.exists?Math.round(f.length/104857.6)/10:null;}catch(_){return null;}}
             var srcFolder=cfg.folder||inputFolder,savedOutput=outputFolder,rep2=null,logFile=null,log=cfg.sharedLog||[],failed=cfg.sharedFailures||[];
+            // Seconds accumulated across retries by page, with separate attempt samples by group.
+            var timings=cfg.sharedTimings||{pages:{},groups:{}},scanFailures=[],chosen,autoExcluded=0;
             function addFailure(item){for(var fi=0;fi<failed.length;fi++)if(failed[fi].group_id===item.group_id && failed[fi].stage===item.stage){failed[fi]=item;return;}failed.push(item);}
+            function pageTiming(page){return timings.pages[page]||(timings.pages[page]={});}
+            function measurePage(page,stage,work){
+                var started=(new Date()).getTime();
+                try{return work();}finally{addVolumeTiming(pageTiming(page),stage,volumeSeconds(started));}
+            }
+            function updateGroupTimings(run){
+                if(!run)return;
+                for(var i=0;i<run.groups.length;i++){
+                    var group=run.groups[i],attempts=(group.prior_attempts||[]).concat(group.attempts||[]),samples=[];
+                    for(var j=0;j<attempts.length;j++){
+                        var a=attempts[j],sample={at:a.at,status:a.status};
+                        if(typeof a.draft_seconds==='number')sample.draft=a.draft_seconds;
+                        if(typeof a.review_seconds==='number')sample.review=a.review_seconds;
+                        if(sample.draft!==undefined||sample.review!==undefined)samples.push(sample);
+                    }
+                    if(samples.length)timings.groups[group.id]=samples;
+                }
+            }
+            function writeVolumeCheckpoint(current){
+                var pending=[],runId=current?current.id:null;
+                if(current)for(var i=0;i<current.groups.length;i++)if(current.groups[i].status!=='completed')pending.push(current.groups[i].id);
+                var file=new File(outputFolder.fsName+'/draft_'+(runId||'scan_pending')+'.json');
+                var body={run_id:runId,project:project,auto_excluded:autoExcluded,
+                    blocked_source_ids:current?current.blocked_ids:[],remaining_groups:pending,
+                    translation_failures:failed,pages:log,timings:timings};
+                if(cfg.chapterManaged)rpc({operation:'translation_output_checkpoint',project:project,value:body});
+                else MTA.writeCheckpoint(file,MJSON.stringify(body));
+                return file;
+            }
+            function abortVolume(reason){
+                addFailure({stage:'autopilot',error:reason});
+                var data=loadProject(),current=data.runs.length?latestRun(data):null;
+                updateGroupTimings(current);
+                return {log:log,logFile:writeVolumeCheckpoint(current),failed:failed,scanFailures:scanFailures,
+                    engine:chosen,autoExcluded:autoExcluded,aborted:true,abortReason:reason};
+            }
             if(cfg.output)outputFolder=cfg.output;
             try{
                 if(!lang.selection || !/^jpn/.test(lang.selection.text))throw Error('Hãy chọn OCR Nhật trước khi chạy volume.');
                 if(!savePsd.value && !savePdf.value)throw Error('Hãy bật lưu PSD hoặc PDF ở phần xuất.');
-                var chosen=cfg.engine||selectedEngine();if(!cfg.streamLimit)rpc({operation:'translation_profile',project:project,profile:cfg.profile});
+                chosen=cfg.engine||selectedEngine();if(!cfg.streamLimit)rpc({operation:'translation_profile',project:project,profile:cfg.profile});
                 var sources=srcFolder?MTA.volumeSourceFiles(srcFolder,cfg.pageNames):docs.slice(0);
                 if(!sources.length)throw Error('Không có trang để xử lý.');
                 var names={};for(var ck=0;ck<sources.length;ck++){var nm=decodeURI(sources[ck].name);if(names[nm])throw Error('Tên trang bị trùng: '+nm);names[nm]=true;}
                 var order=[];if(cfg.indices){for(var oi=0;oi<cfg.indices.length;oi++)if(cfg.indices[oi]>=0&&cfg.indices[oi]<sources.length)order.push(cfg.indices[oi]);}else{for(var oj=0;oj<sources.length;oj++)order.push(oj);}
                 var chunkPageIds=[];for(var cp=0;cp<order.length;cp++)chunkPageIds.push(decodeURI(sources[order[cp]].name));
-                var scannedOrder=[],scanFailures=[],layoutWarnings={};
-                for(var ox=0;ox<order.length;ox++){
-                    var ix=order[ox];volumeProgress=cfg.label+'Trang '+(ox+1)+'/'+order.length;if(!tick('Nhận diện và đọc chữ',5+10*ox/order.length))throw Error('Đã hủy');var doc=null,own=false;
-                    try{doc=srcFolder?app.open(sources[ix]):sources[ix];own=!!srcFolder;var existing=null,data=loadProject();
+                var scanOrder=cfg.scanIndices||order,scannedOrder=[],layoutWarnings={},scanYield=false,nativeReplies={};
+                for(var ox=0;ox<scanOrder.length;ox++){
+                    var ix=scanOrder[ox];volumeProgress=cfg.label+'Trang '+(ox+1)+'/'+scanOrder.length;if(!tick('Nhận diện và đọc chữ',5+10*ox/scanOrder.length))throw Error('Đã hủy');var doc=null,own=false;
+                    var page=decodeURI(sources[ix].name);
+                    if(srcFolder && !nativeReplies['$'+page] && jpegInputs(sources,[ix]).length){
+                        var partSize=cfg.pressureFile && (new File(cfg.pressureFile)).exists?1:4;
+                        var inputs=jpegInputs(sources,scanOrder.slice(ox,ox+partSize)),pendingJpegs=[];
+                        for(var jp=0;jp<inputs.length;jp++)if(!nativeReplies['$'+inputs[jp].page_id])pendingJpegs.push(inputs[jp]);
+                        var scanResult=rpc({operation:'scan_and_ocr_batch',project:project,pages:pendingJpegs,settings:jpegScanSettings()});
+                        for(var nr=0;nr<scanResult.pages.length;nr++)nativeReplies['$'+scanResult.pages[nr].page_id]=scanResult.pages[nr];
+                    }
+                    try{measurePage(page,'scan',function(){
+                        var nativePage=nativeReplies['$'+page];
+                        if(nativePage && nativePage.status==='failed')throw Error(nativePage.error);
+                        if(nativePage && nativePage.status==='ready'){
+                            var pageTimes=pageTiming(page),nativeTimes=nativePage.timings||{};
+                            if(pageTimes.scan===undefined && typeof nativeTimes.scan==='number')addVolumeTiming(pageTimes,'scan',nativeTimes.scan);
+                            if(pageTimes.baberu===undefined && typeof nativeTimes.baberu==='number')addVolumeTiming(pageTimes,'baberu',nativeTimes.baberu);
+                            var desiredLayout=magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv');
+                            if(nativePage.layout!==desiredLayout)layoutWarnings[page]=nativePage.layout;
+                            return;
+                        }
+                        var openScanTok = (srcFolder && MTA.perf && MTA.perf.enabled()) ? MTA.perf.begin('photoshop_open', { page_id: page, stage_name: 'scan' }) : null;
+                        doc=srcFolder?app.open(sources[ix]):sources[ix];own=!!srcFolder;
+                        if (openScanTok) MTA.perf.end(openScanTok, { ok: true });
+                        var existing=null,data=loadProject();
                         for(var pi=0;pi<data.pages.length;pi++)if(data.pages[pi].page_id===decodeURI(doc.name))existing=data.pages[pi];
                         if(existing){if(existing.ordinal!==ix+1)throw Error('Thứ tự trang đã đổi; hãy tạo project mới hoặc index lại.');var tmp=MTA.mkdir(root.fsName+'/work/pages/'+MTA.unique());var snap=MTA.snapshot(doc,tmp);rpc({operation:'translation_verify_page',manifest:existing.manifest,snapshot:snap.fsName});try{snap.remove();tmp.remove();}catch(_){}
                             var oldManifest=MJSON.parse(MTA.read(new File(existing.manifest))),wantedLayout=magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv');
                             var oldLayout=oldManifest.layout_model||'opencv';
                             if(canRefreshPageLayout(data,existing,oldLayout,wantedLayout)){
-                                var rescanned=detect(doc);rpc({operation:'translation_index',project:project,manifest:rescanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});
+                                var rescanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:rescanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});
                             }else if(oldLayout!==wantedLayout)layoutWarnings[decodeURI(doc.name)]=oldLayout;
                         }
-                        else{var scanned=detect(doc);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
-                        rpc({operation:'translation_auto_ocr_page',project:project,page_id:decodeURI(doc.name)});
-                        if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off'){
-                            try{
-                                var numeric;
-                                do{numeric=rpc({operation:'translation_visual_ocr_page',project:project,page_id:decodeURI(doc.name)}).data;}while(!numeric.done);
-                            }catch(ve){if(cancelled||ve.workerUnresponsive)throw ve;addFailure({group_id:decodeURI(doc.name),stage:'visual_ocr',error:String(ve.message||ve)});}
+                        else{var scanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
+                        });
+                        if(!nativeReplies['$'+page] || nativeReplies['$'+page].status!=='ready'){
+                            measurePage(page,'baberu',function(){rpc({operation:'translation_auto_ocr_page',project:project,page_id:decodeURI(doc.name)});});
                         }
                         scannedOrder.push(ix);
                     }catch(scanError){
-                        if(cancelled||scanError.workerUnresponsive)throw scanError;
+                        if(cancelled||scanError.workerUnresponsive||paymentRequired(scanError))throw scanError;
                         var failedName=decodeURI(sources[ix].name);
                         for(var sl=log.length-1;sl>=0;sl--)if(log[sl].page===failedName)log.splice(sl,1);
                         log.push({page:failedName,status:'failed',stage:'scan',error:String(scanError.message||scanError)});
                         scanFailures.push(failedName);
+                        if(cfg.ordered)return abortVolume('Chưa chuẩn bị được trang '+failedName+'; '+String(scanError.message||scanError));
                     }finally{if(own&&doc)doc.close(SaveOptions.DONOTSAVECHANGES);if(own && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     // Finish at least one scanned page, then checkpoint it and
                     // restart before opening more pages under memory pressure.
-                    if(cfg.pressureFile && scannedOrder.length && (new File(cfg.pressureFile)).exists)break;
+                    if(cfg.pressureFile && scannedOrder.length && (new File(cfg.pressureFile)).exists){scanYield=true;break;}
                 }
-                order=scannedOrder;
+                var preparedThrough=cfg.streamLimit;
+                if(scanYield && cfg.streamLimit)cfg.streamLimit=Math.min(cfg.streamLimit,scannedOrder[scannedOrder.length-1]+1);
+                if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off'){
+                    for(var offset=0;offset<scannedOrder.length;offset+=4){
+                        var visualPages=[];
+                        for(var vp=offset;vp<Math.min(offset+4,scannedOrder.length);vp++)visualPages.push(decodeURI(sources[scannedOrder[vp]].name));
+                        var request=visualPages.length===1?
+                            {operation:'translation_visual_ocr_page',project:project,page_id:visualPages[0]}:
+                            {operation:'translation_visual_ocr_batch',project:project,page_ids:visualPages};
+                        var numeric,startedVisual;
+                        try{
+                            do{
+                                startedVisual=(new Date()).getTime();
+                                numeric=rpc(request).data;
+                                var seconds=volumeSeconds(startedVisual),counts=numeric.attempted_by_page;
+                                if(counts && numeric.attempted){
+                                    for(var name in counts)addVolumeTiming(pageTiming(name),'visual_ocr',seconds*counts[name]/numeric.attempted);
+                                }else addVolumeTiming(pageTiming(visualPages[0]),'visual_ocr',seconds);
+                            }while(!numeric.done);
+                        }catch(ve){
+                            addVolumeTiming(pageTiming(visualPages[0]),'visual_ocr',volumeSeconds(startedVisual));
+                            if(cancelled||ve.workerUnresponsive||paymentRequired(ve))throw ve;
+                            addFailure({group_id:visualPages.join(', '),stage:'visual_ocr',error:String(ve.message||ve)});
+                        }
+                    }
+                }
+                var exportOrder=[];
+                for(var ei=0;ei<order.length;ei++){
+                    for(var si=0;si<scannedOrder.length;si++)if(order[ei]===scannedOrder[si]){exportOrder.push(order[ei]);break;}
+                }
+                order=exportOrder;
                 if(!order.length){
-                    var pendingState=loadProject(),pendingRun=pendingState.runs.length?pendingState.runs[pendingState.runs.length-1].id:null;
-                    var pending=new File(outputFolder.fsName+'/draft_'+(pendingRun||'scan_pending')+'.json');
-                    MTA.writeCheckpoint(pending,MJSON.stringify({run_id:pendingRun,project:project,pages:log,translation_failures:failed}));
+                    var pendingState=loadProject(),pendingRun=pendingState.runs.length?latestRun(pendingState):null;
+                    updateGroupTimings(pendingRun);
+                    var pending=writeVolumeCheckpoint(pendingRun);
                     var failedPages=0;for(var fp=0;fp<log.length;fp++)if(log[fp].status==='failed')failedPages++;
                     var pendingReport=null;
                     if(pendingRun)try{pendingReport=rpc({operation:'translation_report',project:project,log:pending.fsName,title:cfg.title});}catch(pe){if(pe.workerUnresponsive)throw pe;}
@@ -946,28 +1246,30 @@
                 // park groups that keep failing; the bridge watches worker liveness between slices.
                 // Cast extraction is not injected automatically: its first-page
                 // lookahead can disclose future information to earlier groups.
-                var run=null,report=null,autoExcluded=0;
-                do{
-                    if(!tick(cfg.label+'Dịch tự động'+(report?': '+report.completed+'/'+report.total+' nhóm':'…'),30))throw Error('Đã hủy');
-                    var autoRequest={operation:'translation_autopilot',project:project,budget_seconds:140};
-                    if(cfg.streamLimit){autoRequest.max_page_ordinal=cfg.streamLimit;autoRequest.max_groups=1;autoRequest.max_slice_attempts=1;}
-                    if(run)autoRequest.run_id=run.id; else autoRequest.retry_parked=true;
-                    report=rpc(autoRequest);run={id:report.run_id};
-                    if(report.auto_excluded)autoExcluded=report.auto_excluded.count;
-                }while(!report.done && !report.aborted);
-                for(var pk=0;pk<report.parked.length;pk++)addFailure({group_id:report.parked[pk].group_id,error:report.parked[pk].error});
-                if(report.aborted){
-                    addFailure({stage:'autopilot',error:report.abort_reason});
-                    // Do not produce misleading PDFs with missing translations
-                    // when authentication or another systemic error stops the run.
-                    var abortedLog=new File(outputFolder.fsName+'/draft_'+run.id+'.json');
-                    var abortedRun=latestRun(loadProject()),abortedRemaining=[];
-                    for(var ag=0;ag<abortedRun.groups.length;ag++)if(abortedRun.groups[ag].status!=='completed')abortedRemaining.push(abortedRun.groups[ag].id);
-                    MTA.writeCheckpoint(abortedLog,MJSON.stringify({run_id:run.id,project:project,auto_excluded:autoExcluded,
-                        blocked_source_ids:abortedRun.blocked_ids,remaining_groups:abortedRemaining,translation_failures:failed,pages:log}));
-                    return {log:log,logFile:abortedLog,failed:failed,scanFailures:scanFailures,
-                            engine:chosen,autoExcluded:autoExcluded,aborted:true,abortReason:report.abort_reason};
+                var run=null,report=null,aheadPrepared={plan:null,scratch:null};
+                if(cfg.ordered && !scanYield && cfg.nextScanIndices && !(cfg.pressureFile && (new File(cfg.pressureFile)).exists)){
+                    aheadPrepared=buildScanAheadPlan(sources,cfg.nextScanIndices,cfg,loadProject);
                 }
+                try{
+                    do{
+                        if(!tick(cfg.label+'Dịch tự động'+(report?': '+report.completed+'/'+report.total+' nhóm':'…'),30))throw Error('Đã hủy');
+                        var autoRequest={operation:'translation_autopilot',project:project,budget_seconds:140};
+                        if(cfg.streamLimit){autoRequest.max_page_ordinal=cfg.streamLimit;autoRequest.max_groups=1;autoRequest.max_slice_attempts=1;}
+                        if(cfg.ordered){
+                            autoRequest.ordered=true;
+                            if(aheadPrepared.plan && !(cfg.pressureFile && (new File(cfg.pressureFile)).exists)){
+                                autoRequest.scan_ahead=aheadPrepared.plan;
+                            }
+                        }
+                        if(run)autoRequest.run_id=run.id; else autoRequest.retry_parked=true;
+                        report=rpc(autoRequest);run={id:report.run_id};
+                        if(report.auto_excluded)autoExcluded=report.auto_excluded.count;
+                    }while(!report.done && !report.aborted);
+                }finally{
+                    cleanupAheadScratch(aheadPrepared.scratch);
+                }
+                for(var pk=0;pk<report.parked.length;pk++)addFailure({group_id:report.parked[pk].group_id,error:report.parked[pk].error});
+                if(report.aborted)return abortVolume(report.abort_reason);
                 // Clear stale systemic failures after the provider has recovered.
                 for(var oldFailure=failed.length-1;oldFailure>=0;oldFailure--)
                     if(failed[oldFailure].stage==='autopilot')failed.splice(oldFailure,1);
@@ -977,15 +1279,17 @@
                     do{
                         if(!tick(cfg.label+'Rút gọn dòng quá dài'+(shortened?' ('+shortened+')':'…'),45))throw Error('Đã hủy');
                         sr=rpc({operation:'translation_auto_shorten',project:project,run_id:run.id,budget_seconds:140,page_ids:cfg.streamLimit?chunkPageIds:null,max_pages_per_call:cfg.streamLimit?1:null});shortened+=sr.shortened.length;
+                        if(sr.timings)for(var shortPage in sr.timings)addVolumeTiming(pageTiming(shortPage),'shorten',sr.timings[shortPage]);
+                        if(sr.abort_reason)return abortVolume(sr.abort_reason);
                     }while(!sr.done);
-                }catch(se){if(se.workerUnresponsive||/hủy/.test(String(se.message)))throw se;addFailure({stage:'auto_shorten',error:String(se.message||se)});}
+                }catch(se){if(se.workerUnresponsive||paymentRequired(se)||/hủy/.test(String(se.message)))throw se;addFailure({stage:'auto_shorten',error:String(se.message||se)});}
                 var current=latestRun(loadProject());
                 for(var qr=0;qr<current.groups.length;qr++){
                     var qg=current.groups[qr],needsQuote=false,needsSlip=false;if(qg.status!=='completed')continue;
                     if(cfg.streamLimit){var inChunk=false;for(var tq=0;tq<qg.targets.length;tq++)for(var tp=0;tp<chunkPageIds.length;tp++)if(qg.targets[tq].page_id===chunkPageIds[tp])inChunk=true;if(!inChunk)continue;}
                     // Do not rewrite any group whose output already exists: a
                     // resumed partial batch must not desynchronise earlier PDFs.
-                    var exported=false;for(var et=0;et<qg.targets.length;et++)for(var el=0;el<log.length;el++)if(log[el].page===qg.targets[et].page_id && log[el].status==='draft' && log[el].files && (log[el].files.pdf||log[el].files.psd))exported=true;
+                    var exported=false;for(var et=0;et<qg.targets.length;et++)for(var el=0;el<log.length;el++)if(log[el].page===qg.targets[et].page_id && log[el].files && (log[el].files.pdf||log[el].files.psd))exported=true;
                     if(exported)continue;
                     for(var qv=0;qv<qg.results.length;qv++){var qt=qg.results[qv].semantic_translation.toLowerCase();if(/(?:anh|em|chị|cô|chú|bác|ông|bà)\s+yêu|yêu\s+(?:anh|em|chị|cô|chú|bác|ông|bà)/.test(qt))needsQuote=true;}
                     if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off')for(var st=0;st<qg.targets.length;st++){
@@ -998,28 +1302,59 @@
                         for(var retryQuote=0;retryQuote<2;retryQuote++){
                             try{var quoteResult=rpc({operation:'translation_repair_quote',project:project,run_id:run.id,group_id:qg.id}).data;
                                 if(!quoteResult.attempted || quoteResult.changed.length)break;
-                            }catch(qe){if(qe.workerUnresponsive)throw qe;addFailure({group_id:qg.id,stage:'quote_retry',error:String(qe.message||qe)});break;}
+                            }catch(qe){if(qe.workerUnresponsive||paymentRequired(qe))throw qe;addFailure({group_id:qg.id,stage:'quote_retry',error:String(qe.message||qe)});break;}
                         }
                     }
                     if(needsSlip){if(!tick('Rà câu nói nhịu nhóm '+(qr+1)+'/'+current.groups.length,55))throw Error('Đã hủy');
                         try{rpc({operation:'translation_repair_slip',project:project,run_id:run.id,group_id:qg.id});}
-                        catch(sle){if(cancelled||sle.workerUnresponsive)throw sle;addFailure({group_id:qg.id,stage:'slip_retry',error:String(sle.message||sle)});}
+                        catch(sle){if(cancelled||sle.workerUnresponsive||paymentRequired(sle))throw sle;addFailure({group_id:qg.id,stage:'slip_retry',error:String(sle.message||sle)});}
                     }
                 }
-                current=latestRun(loadProject());var remaining=[];for(var rg=0;rg<current.groups.length;rg++)if(current.groups[rg].status!=='completed')remaining.push(current.groups[rg].id);
+                current=latestRun(loadProject());updateGroupTimings(current);
                 var maps=rpc({operation:'translation_draft_mapping',project:project,run_id:run.id,page_ids:cfg.streamLimit?chunkPageIds:null}).data.pages;
                 for(var bx=0;bx<order.length;bx++){
-                    var bi=order[bx];if(!tick(cfg.label+'Xoá chữ gốc và chèn chữ trang '+(bx+1)+'/'+order.length,65+30*bx/order.length))throw Error('Đã hủy');var d=null,owned=false;
+                    var bi=order[bx],stage=null;if(!tick(cfg.label+'Xoá chữ gốc và chèn chữ trang '+(bx+1)+'/'+order.length,65+30*bx/order.length))throw Error('Đã hủy');var d=null,owned=false;
                     for(var oldLog=log.length-1;oldLog>=0;oldLog--)if(log[oldLog].page===decodeURI(sources[bi].name))log.splice(oldLog,1);
-                    try{d=srcFolder?app.open(sources[bi]):sources[bi];owned=!!srcFolder;var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
+                    try{
+                        var openExpTok = (srcFolder && MTA.perf && MTA.perf.enabled()) ? MTA.perf.begin('photoshop_open', { run_id: run ? run.id : null, page_id: decodeURI(sources[bi].name), stage_name: 'export' }) : null;
+                        d=srcFolder?app.open(sources[bi]):sources[bi];owned=!!srcFolder;
+                        if (openExpTok) MTA.perf.end(openExpTok, { ok: true });
+                        if (MTA.perf && MTA.perf.enabled()) MTA.perf.setContext({ run_id: run ? run.id : null, page_id: decodeURI(d.name) });
+                        var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
                         if(!found)throw Error('Thiếu mapping trang');var mf=new File(found.manifest),saved=MJSON.parse(MTA.read(mf));MTA.validateManifest(saved,d.width.as('px'),d.height.as('px'));
-                        var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],allowOmitted:true,offline:false,engine:chosen,draft:true,chapterOutput:!!cfg.streamLimit,draftReview:found.review};
-                        build(s,false,true,false);var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
-                        log.push({page:found.page_id,manifest:found.manifest,status:'draft',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
+                        if(found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
+                        if(found.source_snapshot)rpc({operation:'translation_verify_snapshot',project:project,page_id:found.page_id,input:sources[bi].fsName});
+                        var receipt=null,request=null;
+                        if(cfg.chapterManaged&&!cfg.chapterPreview){
+                            var issue=chapterMappingIssue(found);
+                            if(issue)throw Error(issue);
+                            request=chapterRequest(cfg,run.id,sources[bi],cfg.chapterRender,'translation_output_inspect');
+                            receipt=rpc(request);
+                            if(receipt.state!=='ready')throw Error(receipt.reason||'Output đã tồn tại; cần đối soát');
+                            if(receipt.mapping_revision!==found.integrity_revision)
+                                throw Error('Mapping đã đổi trước khi dàn chữ');
+                            stage=MTA.mkdir(outputFolder.fsName+'/.mmt-export-'+MTA.unique());
+                            if(!found.source_jpeg&&!found.source_snapshot){
+                                var sourceSnapshot=MTA.snapshot(d,stage);
+                                rpc({operation:'translation_verify_page',project:project,manifest:found.manifest,snapshot:sourceSnapshot.fsName});
+                                sourceSnapshot.remove();
+                            }
+                        }
+                        var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],
+                            allowOmitted:!request,offline:false,engine:chosen,draft:true,chapterOutput:!!request,
+                            chapterIntegrity:!!request,chapterStage:stage,draftReview:found.review,timings:pageTiming(found.page_id)};
+                        build(s,false,true,false);
+                        if(request){
+                            request.operation='translation_output_publish';
+                            request.stage=stage.fsName;request.revision=receipt.revision;request.native_verified=s.nativeVerified;
+                            receipt=rpc(request);s.savedFiles=receipt.files;
+                        }
+                        var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
+                        log.push({page:found.page_id,manifest:found.manifest,status:'draft',integrity:receipt?receipt.state:'preview',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
                     }catch(be){if(be.workerUnresponsive)throw be;log.push({page:decodeURI(sources[bi].name),status:'failed',error:String(be.message||be)});}
-                    finally{if(owned&&d)d.close(SaveOptions.DONOTSAVECHANGES);if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
-                    var logFile=new File(outputFolder.fsName+'/draft_'+run.id+'.json');MTA.writeCheckpoint(logFile,MJSON.stringify({run_id:run.id,project:project,auto_excluded:autoExcluded,blocked_source_ids:current.blocked_ids,remaining_groups:remaining,translation_failures:failed,pages:log}));
-                    if(cfg.pressureFile && cfg.streamLimit && bi+1<cfg.streamLimit && (new File(cfg.pressureFile)).exists){
+                    finally{if(stage)cleanupChapterStage(stage);if(owned&&d){var closeExpTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{stage_name:'export_source'}):null;d.close(SaveOptions.DONOTSAVECHANGES);if(closeExpTok)MTA.perf.end(closeExpTok,{ok:true});}if(MTA.perf&&MTA.perf.enabled())MTA.perf.flush();if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
+                    logFile=writeVolumeCheckpoint(current);
+                    if(cfg.pressureFile && cfg.streamLimit && bi+1<sources.length && (new File(cfg.pressureFile)).exists){
                         return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,engine:chosen,
                                 autoExcluded:autoExcluded,aborted:report.aborted,abortReason:report.abort_reason,
                                 memoryYield:true,nextStart:bi+1};
@@ -1032,14 +1367,18 @@
                     if(cfg.openReport!==false){try{(new File(rep2.html)).execute();}catch(_){}}
                 }catch(re){if(re.workerUnresponsive)throw re;reportNote=' (Không tạo được báo cáo: '+String(re.message||re)+')';}
                 cfg.note('Đã xuất bản nháp; kiểm tra báo cáo '+logFile.fsName+'. Sự cố: '+failed.length+'; OCR/dịch chưa được tự xác nhận.'+reportNote);
-                return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,summary:rep2?rep2.summary:null,html:rep2?rep2.html:null,engine:chosen,autoExcluded:autoExcluded,aborted:report.aborted,abortReason:report.abort_reason};
+                return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,summary:rep2?rep2.summary:null,html:rep2?rep2.html:null,engine:chosen,autoExcluded:autoExcluded,aborted:report.aborted,abortReason:report.abort_reason,
+                    preparedThrough:scanYield?cfg.streamLimit:preparedThrough};
+            }catch(error){
+                if(paymentRequired(error))return abortVolume(String(error.message||error));
+                throw error;
             }finally{volumeProgress='';outputFolder=savedOutput;activeWorkerScope=oldWorkerScope;}
         }
 
         // Bounded, chronological batches; the project run grows without
         // retranslating previous groups, and each completed page is exported.
         function volumePageFinished(entry){
-            return !!(entry && entry.status==='draft' && typeof entry.mapped==='number' &&
+            return !!(entry && entry.status==='draft' && entry.integrity==='verified' && typeof entry.mapped==='number' &&
                 typeof entry.required==='number' && isFinite(entry.mapped) && isFinite(entry.required) && entry.mapped>=0 && entry.required>=0 &&
                 entry.mapped===Math.floor(entry.mapped) && entry.required===Math.floor(entry.required) &&
                 entry.mapped===entry.required && entry.files &&
@@ -1052,7 +1391,8 @@
             for(i=0;i<files.length;i++){
                 name=decodeURI(files[i].name);entry=entries[name];
                 if(volumePageFinished(entry))continue;
-                reason=!entry?'not_processed':(entry.status==='failed'?'failed':
+                reason=!entry?'not_processed':(entry.status==='integrity_pending'?'integrity_pending':entry.status==='failed'?'failed':
+                       entry.integrity==='preview'?'preview_only':
                        (entry.status==='draft' && (typeof entry.mapped!=='number' || typeof entry.required!=='number' ||
                         !isFinite(entry.mapped) || !isFinite(entry.required) || entry.mapped<0 || entry.required<0 || entry.mapped!==Math.floor(entry.mapped) ||
                         entry.required!==Math.floor(entry.required) || entry.mapped!==entry.required)?'mapping_incomplete':'output_invalid'));
@@ -1083,12 +1423,58 @@
             }
             if(previous && previous.streaming && state.profiles[state.profiles.length-1].revision!==previous.profile_revision)
                 rpc({operation:'translation_stream_profile',project:cfg.project});
-            var shared=[],sharedFailures=[],last=null,old=latestDraftLog(cfg.output,cfg.project,previous && previous.streaming?previous.id:null);
-            if(old && previous && previous.streaming){
-                try{var saved=MJSON.parse(MTA.read(old));if(saved.run_id===previous.id){shared=saved.pages||[];sharedFailures=saved.translation_failures||[];}}catch(_){}
+            var shared=[],sharedFailures=[],sharedTimings={pages:{},groups:{}},last=null;
+            var previousId=previous&&previous.streaming?previous.id:null;
+            var old=latestDraftLog(cfg.output,cfg.project,previousId);
+            if(old){
+                try{
+                    var saved=MJSON.parse(MTA.read(old));
+                    if(saved.run_id===previousId){
+                        shared=saved.pages||[];sharedFailures=saved.translation_failures||[];
+                        if(saved.timings){sharedTimings.pages=saved.timings.pages||{};sharedTimings.groups=saved.timings.groups||{};}
+                    }
+                }catch(_){}
+            }
+            cfg.chapterManaged=true;
+            cfg.chapterRender=chapterRender(cfg.engine);
+            cfg.chapterPreview=cfg.chapterRender.previewOnly===true;
+            var protectedPages={};
+            if(previousId)for(var p=0;p<files.length;p++){
+                var pageName=decodeURI(files[p].name),entry=null,at=-1;
+                for(var e=0;e<shared.length;e++)if(shared[e].page===pageName){entry=shared[e];at=e;break;}
+                // An interrupted save may have published a receipt before the checkpoint.
+                var stem=pageName.replace(/\.[^.]+$/, '').replace(/[\/:\x00-\x1f]/g, '_');
+                var hasArtifact=false,primary=false,existingFiles={},formats=['pdf','psd','png','jpg'];
+                if(entry&&entry.files&&(entry.integrity!=='preview'||cfg.chapterPreview))for(var ext in entry.files){
+                    if(entry.files[ext]&&(new File(entry.files[ext])).exists)hasArtifact=true;
+                }
+                for(var f=0;f<formats.length;f++){
+                    var outFile=cfg.output.fsName+'/'+stem+'.'+formats[f];
+                    if((new File(outFile)).exists){primary=true;existingFiles[formats[f]]=outFile;}
+                    if((new File(outFile+'.lettering.json')).exists)primary=true;
+                }
+                if(!hasArtifact&&!primary)continue;
+                if(cfg.chapterPreview&&entry&&entry.integrity==='preview'&&entry.files&&
+                   MTA.validOutput(entry.files.pdf)){
+                    protectedPages['$'+pageName]=true;
+                    continue;
+                }
+                var result=rpc(chapterRequest(cfg,previousId,files[p],cfg.chapterRender,'translation_output_inspect'));
+                if(result.state==='verified'){
+                    entry=entry||{page:pageName,review:result.review||[],manifest:result.manifest,engine:cfg.engine};
+                    entry.status='draft';entry.integrity='verified';entry.files=result.files;
+                    entry.required=entry.mapped=result.required;
+                }else{
+                    entry=entry||{page:pageName,files:existingFiles};
+                    entry.status='integrity_pending';entry.integrity='unverified';
+                    entry.error=result.reason||'Output cũ cần đối soát trước khi xuất lại';
+                    protectedPages['$'+pageName]=true;
+                }
+                if(at<0)shared.push(entry);else shared[at]=entry;
             }
             var size=(cfg.batchSize===1 || cfg.batchSize===2 || cfg.batchSize===4)?cfg.batchSize:
                 (typeof defaultVolumeBatchSize!=='undefined' && defaultVolumeBatchSize===2?2:4);
+            var preparedThrough=previous&&previous.streaming?Number(previous.max_page_ordinal||0):0;
             var count=0,batches=0;
             for(var start=cfg.startIndex||0;start<files.length;){
                 if(cfg.sourceKey && MTA.sourceProjectKey(cfg.folder.fsName,MTA.volumeSourceFiles(cfg.folder,cfg.pageNames))!==cfg.sourceKey){
@@ -1096,27 +1482,53 @@
                     var updated=cfg.reconcileSource();cfg.sourceKey=updated.sourceKey;cfg.heavyPages=updated.heavyPages;
                     files=MTA.volumeSourceFiles(cfg.folder,cfg.pageNames);
                 }
-                var end=memoryBatchEnd(files,start,size,cfg.heavyPages),indices=[];
+                // The export batch can shrink while the translation window stays aligned.
+                var windowEnd=memoryBatchEnd(files,start,size===1?1:4-start%4,cfg.heavyPages);
+                var end=Math.min(windowEnd,memoryBatchEnd(files,start,size,cfg.heavyPages)),indices=[],scanIndices=[];
                 for(var i=start;i<end;i++){
                     var name=decodeURI(files[i].name),done=false;
                     for(var j=0;j<shared.length;j++)if(shared[j].page===name && volumePageFinished(shared[j]))done=true;
-                    if(!done)indices.push(i);
+                    if(!done&&!protectedPages['$'+name])indices.push(i);
                 }
                 if(!indices.length){count+=end-start;start=end;continue;}
+                scanIndices=indices.slice(0);
+                for(var ahead=end;ahead<windowEnd;ahead++){
+                    if(ahead<preparedThrough)continue;
+                    var aheadName=decodeURI(files[ahead].name),finished=false;
+                    for(var logged=0;logged<shared.length;logged++)if(shared[logged].page===aheadName&&volumePageFinished(shared[logged])){finished=true;break;}
+                    if(!finished&&!protectedPages['$'+aheadName])scanIndices.push(ahead);
+                }
                 cfg.note('Nhóm trang '+(start+1)+'–'+end+'/'+files.length+': OCR → dịch → clean → xuất PDF…');
                 var part={};for(var key in cfg)part[key]=cfg[key];
-                part.indices=indices;part.streamLimit=end;part.sharedLog=shared;part.sharedFailures=sharedFailures;part.openReport=false;
+                part.indices=indices;part.scanIndices=scanIndices;part.streamLimit=windowEnd;part.sharedLog=shared;part.sharedFailures=sharedFailures;part.sharedTimings=sharedTimings;part.openReport=false;
+                part.ordered=true;part.nextScanIndices=[];
+                if(size>1 && windowEnd<files.length){
+                    var nextEnd=memoryBatchEnd(files,windowEnd,4-windowEnd%4,cfg.heavyPages);
+                    for(var ni=windowEnd;ni<nextEnd;ni++){
+                        var nextName=decodeURI(files[ni].name),heavy=false;
+                        for(var hp=0;hp<(cfg.heavyPages||[]).length;hp++)if(cfg.heavyPages[hp]===nextName){heavy=true;break;}
+                        if(!heavy&&!protectedPages['$'+nextName])part.nextScanIndices.push(ni);
+                    }
+                }
                 part.label='[Nhóm '+(start+1)+'–'+end+'/'+files.length+'] ';
                 last=runVolume(part);shared=last.log;sharedFailures=last.failed;count+=indices.length;
-                if(last.aborted){
-                    var authHint=/API HTTP (401|403)|Chưa có API key/.test(String(last.abortReason))?
-                        ' Hãy kiểm tra API key/quyền truy cập với nhà cung cấp; nhập key mới vào ô API key trong script rồi chạy lại cùng thư mục kết quả.': '';
-                    throw Error('Đã dừng dịch: '+last.abortReason+'. Các trang đã xuất vẫn được giữ; chạy lại để tiếp tục.'+authHint);
-                }
+                if(last.aborted)throw Error(volumeAbortMessage(last.abortReason));
                 if(last.memoryYield){last.recycle=true;return last;}
+                preparedThrough=Math.max(preparedThrough,last.preparedThrough||0);
                 batches++;
-                if(cfg.maxBatches && batches>=cfg.maxBatches && end<files.length){last.recycle=true;last.nextStart=end;return last;}
+                if(cfg.maxBatches && end<files.length && (batches>=cfg.maxBatches || end-start<size ||
+                        memoryBatchEnd(files,end,size,cfg.heavyPages)-end<size)){
+                    last.recycle=true;last.nextStart=end;return last;
+                }
                 start=end;
+            }
+            if(!last && previousId && shared.length){
+                var remaining=[];for(var g=0;g<previous.groups.length;g++)if(previous.groups[g].status!=='completed')remaining.push(previous.groups[g].id);
+                var logPath=rpc({operation:'translation_output_checkpoint',project:cfg.project,value:{
+                    run_id:previousId,project:cfg.project,pages:shared,timings:sharedTimings,
+                    translation_failures:sharedFailures,remaining_groups:remaining,blocked_source_ids:previous.blocked_ids||[]
+                }}).path;
+                old=new File(logPath);
             }
             if(!last && old){
                 var result=rpc({operation:'translation_report',project:cfg.project,log:old.fsName,title:cfg.title});
@@ -1202,18 +1614,45 @@
             var context=reviewContext(item,chosenStyleId),at=context.at,old=context.old,cfg=context.options;
             cfg.lineCount=lineCount||0;
             var cut=old.name.indexOf(item.region+' |'),prefix=cut>0?old.name.substr(0,cut):'';
+            var wasVisible=old.visible;
             var created=MTA.addBubbleText(at.doc,context.group,context.region,newText,cfg),placed=MTA.lastLayout();
             try{
-                created.name=prefix+item.region+' | '+newText.substr(0,40).replace(/[\r\n]/g,' ');created.visible=old.visible;
-                if(/AI PHỤC HỒI/.test(old.name) && !MTA.addWhiteStroke(at.doc,created,Math.max(1,Math.min(4,at.doc.width.as('px')/480))))throw Error('Không tạo được viền tương phản.');
+                created.name=prefix+item.region+' | '+newText.substr(0,40).replace(/[\r\n]/g,' ');created.visible=wasVisible;
+                if(/AI PHỤC HỒI/.test(old.name)){
+                    var editablePdf=/\.pdf$/i.test(at.doc.name)||!!MTA.artInpaintStrokeGroup(old);
+                    if(!MTA.addArtInpaintStroke(at.doc,created,Math.max(1,Math.min(4,at.doc.width.as('px')/480)),editablePdf))
+                        throw Error('Không tạo được viền tương phản.');
+                }
                 // Keep the original layer until the new one has passed placement and the file saves.
                 old.visible=false;reviewSave(at.doc);
-            }catch(e){old.visible=created.visible;created.remove();throw e;}
-            old.remove();reviewSave(at.doc);
+            }catch(e){
+                old.visible=wasVisible;
+                try{
+                    var owner=MTA.artInpaintStrokeGroup(created);
+                    created.remove();
+                    if(owner && !owner.layers.length)owner.remove();
+                }catch(_){}
+                throw Error('Chưa lưu file Photoshop (lỗi ở bước tạo layer / lưu lần 1): '+String(e.message||e));
+            }
+            try{
+                old.remove();
+            }catch(e){
+                throw Error('Đã lưu file Photoshop ở lần 1 (layer mới đã lưu, layer cũ đang ẩn), nhưng xóa layer cũ thất bại và sidecar chưa cập nhật: '+String(e.message||e));
+            }
+            try{
+                reviewSave(at.doc);
+            }catch(e){
+                throw Error('Đã lưu file Photoshop ở lần 1 (layer mới đã có trên đĩa), nhưng lưu lần 2 sau khi xóa layer cũ thất bại và sidecar chưa cập nhật. Layer mới vẫn còn trong tài liệu, có thể lưu lại hoặc thử lại an toàn: '+String(e.message||e));
+            }
             var snapshot=context.snapshot||{schema:1,options:cfg,regions:{}};
             snapshot.regions=snapshot.regions||{};snapshot.regions['$'+item.region]={styleId:placed&&placed.styleId||null,text:newText,lineCount:lineCount||0,layout:placed&&placed.selection||null,renderedText:placed&&placed.content||null};
-            MTA.writeCheckpoint(context.sidecar,MJSON.stringify(snapshot));
-            try{if(item.segment_id&&runId)rpc({operation:'translation_accept',project:project,run_id:runId,edits:[{id:item.segment_id,text:newText}]});}catch(_){}
+            try{
+                MTA.writeCheckpoint(context.sidecar,MJSON.stringify(snapshot));
+            }catch(e){
+                throw Error('Đã lưu file Photoshop thành công với layer mới, nhưng ghi sidecar (.lettering.json) thất bại. Không mất layer đã sửa; cần đối soát hoặc thử lại: '+String(e.message||e));
+            }
+            // H0: layer relayout/save only updates Photoshop + sidecar and never approves meaning or lettering in the project.
+            return {saved:true,sidecarSaved:true,styleId:placed&&placed.styleId||null,lineCount:lineCount||0,text:newText,renderedText:placed&&placed.content||null};
         }
         function openReview(expectedProject,reviewFolder){
             reviewFolder=reviewFolder||outputFolder;
@@ -1239,14 +1678,19 @@
             var srcLine=right.add('statictext',undefined,'',{multiline:true});srcLine.preferredSize=[420,38];
             var row1=right.add('group');
             var openBtn=row1.add('button',undefined,'Mở trang và chọn layer');
-            var applyBtn=row1.add('button',undefined,'Áp dụng lời sửa');
+            var applyBtn=row1.add('button',undefined,'Áp dụng lời sửa (chỉ layer)');
+            applyBtn.helpTip='Chỉ dàn lại layer chữ, lưu file Photoshop và cập nhật sidecar. Không tự đánh dấu duyệt nghĩa hay duyệt bản rút gọn trong project.';
+            var approvePanelBtn=row1.add('button',undefined,'Mở duyệt câu…');
+            approvePanelBtn.helpTip='Mở đúng câu này trong panel Duyệt bản dịch để chủ động xác nhận bản dịch nghĩa hoặc duyệt bản rút gọn (lettering).';
             var row2=right.add('group');row2.add('statictext',undefined,'Chỉnh nhanh:');
             var bLeft=row2.add('button',undefined,'Trái'),bRight=row2.add('button',undefined,'Phải'),bUp=row2.add('button',undefined,'Lên'),bDown=row2.add('button',undefined,'Xuống');
             var bBig=row2.add('button',undefined,'Chữ to hơn'),bSmall=row2.add('button',undefined,'Chữ nhỏ hơn');
             var row3=right.add('group');
             var doneBtn=row3.add('button',undefined,'Đã ổn, mục tiếp theo');
             var skipLook=row3.add('button',undefined,'Bỏ qua các mục "nên xem"');
-            var msg=d.add('statictext',undefined,'');msg.characters=88;
+            var importFeedbackBtn=row3.add('button',undefined,'Nhập sửa tay…');
+            importFeedbackBtn.helpTip='Đối soát danh sách bản sửa Photoshop / sidecar theo từng bóng, phân tách rõ Ghi nhận, Duyệt nghĩa và Duyệt lettering.';
+            var msg=d.add('statictext',undefined,'',{multiline:true});msg.preferredSize=[760,40];
             var bottom=d.add('group');bottom.alignment='right';bottom.add('button',undefined,'Đóng',{name:'ok'});
             var shown=[];
             function current(){return list.selection?shown[list.selection.index]:null;}
@@ -1286,16 +1730,400 @@
             bLeft.onClick=function(){move(-1,0);};bRight.onClick=function(){move(1,0);};bUp.onClick=function(){move(0,-1);};bDown.onClick=function(){move(0,1);};
             bBig.onClick=function(){scale(106);};bSmall.onClick=function(){scale(94);};
             openBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var at=reviewFocus(it);msg.text=at.text?'Đã mở trang và chọn layer chữ '+it.region+'.':'Đã mở trang (không thấy layer chữ riêng của vùng này).';});};
-            applyBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var t=textBox.text.replace(/^\s+|\s+$/g,'');if(!t)throw Error('Câu trống.');reviewRelayout(it,t,it.source_run_id||queue.run_id,it.source_project||project,styleChoice(),chosenProposal&&chosenProposal.text===t?chosenProposal.lines:0);it.vi=t;resetProposals();msg.text='Đã áp dụng lời sửa, style và lưu file Photoshop.';});};
+            applyBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var t=textBox.text.replace(/^\s+|\s+$/g,'');if(!t)throw Error('Câu trống.');reviewRelayout(it,t,it.source_run_id||queue.run_id,it.source_project||project,styleChoice(),chosenProposal&&chosenProposal.text===t?chosenProposal.lines:0);it.vi=t;it._layerSaved=true;resetProposals();msg.text=it.segment_id?'Đã cập nhật layer, lưu file Photoshop và sidecar. Trạng thái duyệt trong project chưa đổi — dùng "Mở duyệt câu…" nếu muốn xác nhận nghĩa hoặc bản rút gọn.':'Đã cập nhật layer, lưu file Photoshop và sidecar (không đổi project).';});};
+            approvePanelBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var targetProject=it.source_project||project,targetRunId=it.source_run_id||queue.run_id;if(!it.segment_id||!targetRunId)throw Error('Mục này chưa gắn mã câu (segment_id) hoặc lượt dịch trong project để mở duyệt.');var draft=textBox.text.replace(/^\s+|\s+$/g,'');var outcome=openTranslationReview(targetProject,{runId:targetRunId,segmentId:it.segment_id,draftText:draft,fromLayerSaved:!!it._layerSaved});if(outcome&&outcome.action==='semantic')msg.text='Đã xác nhận bản dịch nghĩa trong project.';else if(outcome&&outcome.action==='lettering')msg.text='Đã duyệt bản rút gọn (lettering) trong project; trạng thái duyệt nghĩa được giữ nguyên.';else msg.text='Đã đóng panel duyệt câu; trạng thái duyệt trong project không thay đổi.';});};
             function markDone(items){
                 var keys=[],i;for(i=0;i<items.length;i++){items[i].done=true;keys.push(items[i].key);}
                 rpc({operation:'review_mark',state:stateFile.fsName,keys:keys,status:'done'});
             }
             doneBtn.onClick=function(){guard(function(){var it=current();if(!it)return;var at=null;if(reviewDoc){try{reviewSave(reviewDoc);}catch(_){}}markDone([it]);refill();});};
             skipLook.onClick=function(){guard(function(){var rest=[],i;for(i=0;i<queue.items.length;i++)if(!queue.items[i].done&&queue.items[i].severity!=='fix')rest.push(queue.items[i]);if(!rest.length){msg.text='Không có mục "nên xem" nào.';return;}markDone(rest);refill();});};
+            importFeedbackBtn.onClick=function(){guard(function(){openFeedbackImporter({project:project,sidecarFolder:reviewFolder});});};
             refill();if(current())list.onChange();
             d.show();
             if(reviewDoc){try{reviewSave(reviewDoc);}catch(_){}}
+        }
+        function openTranslationReview(targetProject,opts){
+            opts=opts||{};
+            var data=rpc({operation:'translation_load',project:targetProject});
+            if(!data.runs||!data.runs.length)throw Error('Chưa có lượt dịch');
+            var run=null;
+            if(opts.runId){
+                for(var ri=0;ri<data.runs.length;ri++)if(data.runs[ri].id===opts.runId){run=data.runs[ri];break;}
+                if(!run)throw Error('Không tìm thấy lượt dịch '+opts.runId+' trong project.');
+            }else run=data.runs[data.runs.length-1];
+            var rows=[],source={},owners={};
+            for(var p=0;p<data.pages.length;p++)for(var s=0;s<data.pages[p].segments.length;s++)source[data.pages[p].segments[s].id]=data.pages[p].segments[s];
+            for(var g=0;g<run.groups.length;g++)for(var j=0;j<run.groups[g].results.length;j++){rows.push(run.groups[g].results[j]);owners[run.groups[g].results[j].id]=run.groups[g].id;}
+            if(!rows.length)throw Error('Chưa có bản dịch');
+            var initialIndex=0;
+            if(opts.segmentId){
+                initialIndex=-1;
+                for(var fi=0;fi<rows.length;fi++)if(rows[fi].id===opts.segmentId){initialIndex=fi;break;}
+                if(initialIndex<0)throw Error('Không tìm thấy câu '+opts.segmentId+' trong lượt dịch '+run.id+'.');
+            }
+            var r=new Window('dialog','Duyệt bản dịch');r.orientation='column';r.alignChildren='fill';
+            var list=r.add('listbox',undefined,[]);list.preferredSize=[700,180];
+            for(var n=0;n<rows.length;n++)list.add('item',rows[n].id+' | '+rows[n].status+' ['+rows[n].flags.join(', ')+'] | '+rows[n].semantic_translation.substr(0,50));
+            var jp=r.add('edittext',undefined,'',{multiline:true,readonly:true});jp.preferredSize=[700,60];
+            var layerRef=null,copyToSemantic=null,copyToLettering=null,hasDraft=opts.draftText!==undefined&&opts.draftText!=='';
+            if(hasDraft){
+                r.add('statictext',undefined,'Chữ đang hiển thị trên layer (từ Rà soát nhanh — không tự ghi đè, chọn rõ hành động bên dưới):');
+                layerRef=r.add('edittext',undefined,opts.draftText,{multiline:true,readonly:true});layerRef.preferredSize=[700,48];
+                var draftActions=r.add('group');
+                copyToSemantic=draftActions.add('button',undefined,'Chép chữ layer vào bản dịch nghĩa');
+                copyToLettering=draftActions.add('button',undefined,'Chép chữ layer vào bản rút gọn');
+            }
+            var vi=r.add('edittext',undefined,'',{multiline:true,scrolling:true});vi.preferredSize=[700,80];
+            r.add('statictext',undefined,'Bản rút gọn để chèn (chỉ dùng sau khi duyệt):');
+            var lettering=r.add('edittext',undefined,'',{multiline:true,scrolling:true});lettering.preferredSize=[700,60];
+            var buttons=r.add('group');buttons.add('statictext',undefined,'Điểm thủ công (1–5, tùy chọn):');var score=buttons.add('edittext',undefined,'');score.characters=3;var approve=buttons.add('button',undefined,'Lưu và xác nhận câu');var qa=buttons.add('button',undefined,'QA nhóm (dùng API)');buttons.add('button',undefined,'Đóng',{name:'cancel'});
+            var approveLettering=buttons.add('button',undefined,'Duyệt bản rút gọn');
+            qa.helpTip='Gợi ý độc lập cùng provider, có thể vẫn sai hoặc trùng thiên lệch; không tự sửa bản dịch.';
+            var lastAction=null,lastError=null;
+            function syncDraftButtons(row){
+                if(!hasDraft)return;
+                var sameRow=!opts.segmentId||(row&&row.id===opts.segmentId);
+                copyToSemantic.enabled=sameRow;copyToLettering.enabled=sameRow;
+            }
+            if(hasDraft){
+                copyToSemantic.onClick=function(){if(!list.selection)return;var row=rows[list.selection.index];if(opts.segmentId&&row.id!==opts.segmentId)return;vi.text=opts.draftText;};
+                copyToLettering.onClick=function(){if(!list.selection)return;var row=rows[list.selection.index];if(opts.segmentId&&row.id!==opts.segmentId)return;lettering.text=opts.draftText;};
+            }
+            list.onChange=function(){if(!list.selection)return;var row=rows[list.selection.index];jp.text=source[row.id]?source[row.id].jp:'';if(row.source_evidence)jp.text+='\nVision gợi ý (chưa xác nhận): '+row.source_evidence.main_text+'\nFurigana: '+MJSON.stringify(row.source_evidence.furigana);vi.text=row.semantic_translation;lettering.text=row.lettering_translation||'';syncDraftButtons(row);};
+            approve.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_accept',project:targetProject,run_id:run.id,edits:[{id:row.id,text:vi.text,quality_score:score.text?Number(score.text):null}]});row.semantic_translation=vi.text;row.status='human_approved';row.lettering_translation='';row.lettering_status='';lettering.text='';list.selection.text=row.id+' | đã duyệt | '+vi.text.substr(0,50);lastAction='semantic';lastError=null;}catch(e){lastError=String(e.message||e);alert((opts.fromLayerSaved?'File Photoshop vẫn giữ layer đã lưu; xác nhận bản dịch nghĩa trong project thất bại (cần đối soát): ':'')+lastError);}};
+            approveLettering.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_approve_lettering',project:targetProject,run_id:run.id,segment_id:row.id,text:lettering.text});row.lettering_translation=lettering.text;row.lettering_status='human_approved';lastAction='lettering';lastError=null;alert('Đã duyệt bản rút gọn; bản đầy đủ vẫn được giữ.');}catch(e){lastError=String(e.message||e);alert((opts.fromLayerSaved?'File Photoshop vẫn giữ layer đã lưu; duyệt bản rút gọn trong project thất bại (cần đối soát): ':'')+lastError);}};
+            qa.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];var q=rpc({operation:'translation_review_group',project:targetProject,run_id:run.id,group_id:owners[row.id]}).data;alert('QA chỉ gợi ý, hãy đối chiếu nguồn:\n'+MJSON.stringify(q.issues));}catch(e){alert(e.message);}};
+            list.selection=initialIndex;list.onChange();r.show();
+            return {action:lastAction,error:lastError,runId:run.id,segmentId:list.selection?rows[list.selection.index].id:null};
+        }
+        function openFeedbackImporter(opts){
+            opts=opts||{};
+            var discovery=null,batchPath=opts.batchPath||null,sidecars=opts.sidecars||null;
+            if(batchPath){
+                discovery=rpc({operation:'feedback_discover',batch_path:batchPath});
+            }else if(sidecars&&sidecars.length){
+                discovery=rpc({operation:'feedback_discover',project:opts.project,sidecars:sidecars,series:opts.series||'',volume:opts.volume||''});
+            }else{
+                var picked=File.openDialog('Chọn tệp danh sách đối soát (.json) — nhấn Cancel để quét sidecar thư mục hiện tại','*.json');
+                if(picked){
+                    batchPath=picked.fsName;
+                    discovery=rpc({operation:'feedback_discover',batch_path:batchPath});
+                }else if(opts.project&&opts.sidecarFolder){
+                    var sf=opts.sidecarFolder instanceof Folder?opts.sidecarFolder:new Folder(opts.sidecarFolder);
+                    var foundSc=sf.exists?sf.getFiles('*.lettering.json'):[],scPaths=[],si;
+                    for(si=0;si<foundSc.length;si++)if(foundSc[si] instanceof File)scPaths.push(foundSc[si].fsName);
+                    if(!scPaths.length)throw Error('Không tìm thấy tệp .lettering.json nào để đối soát.');
+                    discovery=rpc({operation:'feedback_discover',project:opts.project,sidecars:scPaths,series:opts.series||'',volume:opts.volume||''});
+                }else return null;
+            }
+            var allItems=[],ci,cands=discovery.candidates||[],confs=discovery.conflicts||[];
+            for(ci=0;ci<cands.length;ci++)allItems.push(cands[ci]);
+            for(ci=0;ci<confs.length;ci++)allItems.push(confs[ci]);
+            if(!allItems.length)throw Error('Danh sách đối soát trống.');
+
+            var receiptDir=opts.receiptDir||(outputFolder?outputFolder.fsName+'/feedback_receipts':(root.fsName+'/work/feedback_receipts'));
+            var pendingReceipts=[],localState={},lockedTexts={jp:'',current:'',tech:''},techExpanded=false;
+            var d=new Window('dialog','Đối soát phản hồi Photoshop (P2) — '+MTA.uiVersion);d.orientation='column';d.alignChildren='fill';d.spacing=8;d.margins=12;
+            function applyTextStyle(ctrl,fgRgba,bgRgba,ptSize,bold){
+                try{
+                    if(!ctrl||!ctrl.graphics)return;
+                    var g=ctrl.graphics;
+                    if(fgRgba&&g.newPen)g.foregroundColor=g.newPen(g.PenType.SOLID_COLOR,fgRgba,1);
+                    if(bgRgba&&g.newBrush)g.backgroundColor=g.newBrush(g.BrushType.SOLID_COLOR,bgRgba);
+                    if(ptSize&&typeof ScriptUI!=='undefined'&&ScriptUI.newFont){
+                        var styleConst=bold&&ScriptUI.FontStyle?ScriptUI.FontStyle.BOLD:(ScriptUI.FontStyle?ScriptUI.FontStyle.REGULAR:'REGULAR');
+                        g.font=ScriptUI.newFont('dialog',styleConst,ptSize);
+                    }
+                }catch(_){}
+            }
+            function lockEditText(box,key){
+                box.onChanging=function(){if(box.text!==lockedTexts[key])box.text=lockedTexts[key];};
+            }
+            function summarizeDiff(beforeStr,afterStr){
+                var a=String(beforeStr||'').replace(/^\s+|\s+$/g,''),b=String(afterStr||'').replace(/^\s+|\s+$/g,'');
+                if(!a&&!b)return 'Khác biệt: (cả hai đều trống)';
+                if(a===b)return 'Khác biệt: Nội dung trùng khớp hoàn toàn (chỉ đối chiếu trạng thái duyệt).';
+                var ta=a?a.split(/\s+/):[],tb=b?b.split(/\s+/):[];
+                var pre=0;while(pre<ta.length&&pre<tb.length&&ta[pre]===tb[pre])pre++;
+                var suf=0;while(suf<(ta.length-pre)&&suf<(tb.length-pre)&&ta[ta.length-1-suf]===tb[tb.length-1-suf])suf++;
+                var rem=ta.slice(pre,ta.length-suf).join(' '),add=tb.slice(pre,tb.length-suf).join(' ');
+                return 'Thay đổi:  [− '+(rem||'(trống)')+']   →   [+ '+(add||'(trống)')+']';
+            }
+
+            var topBar=d.add('group');topBar.orientation='row';topBar.alignChildren='center';topBar.spacing=10;
+            topBar.add('statictext',undefined,'Lọc:');
+            var filterDrop=topBar.add('dropdownlist',undefined,['Tất cả ('+allItems.length+')','Candidate ('+cands.length+')','Conflict ('+confs.length+')']);
+            filterDrop.selection=0;filterDrop.preferredSize.width=170;
+            topBar.add('statictext',undefined,'Người duyệt:');
+            var reviewerBox=topBar.add('edittext',undefined,opts.reviewer||'editor');reviewerBox.characters=14;
+            applyTextStyle(reviewerBox,[0.96,0.96,0.96,1],[0.18,0.18,0.22,1],12,false);
+            var reconcileBtn=topBar.add('button',undefined,'Đối soát biên nhận (Reconcile)');
+            reconcileBtn.helpTip='Khớp lại các biên nhận đang pending với quyết định đã lưu trong project sau khi gặp lỗi hoặc crash.';
+
+            var progRow=d.add('group');progRow.orientation='row';progRow.alignChildren='center';progRow.spacing=10;
+            var progBar=progRow.add('progressbar',undefined,0,allItems.length);progBar.preferredSize=[260,12];
+            var headStats=progRow.add('statictext',undefined,'');headStats.preferredSize=[680,18];
+            applyTextStyle(headStats,[0.94,0.96,1.0,1],null,12,true);
+
+            var body=d.add('group');body.orientation='row';body.alignChildren='top';body.spacing=12;
+            var list=body.add('listbox',undefined,[],{multiselect:false});list.preferredSize=[275,560];
+            applyTextStyle(list,[0.95,0.95,0.95,1],null,12,false);
+
+            var right=body.add('group');right.orientation='column';right.alignChildren='fill';right.spacing=6;right.preferredSize=[680,560];
+            var metaLine=right.add('statictext',undefined,'',{multiline:true});metaLine.preferredSize=[670,22];
+            applyTextStyle(metaLine,[0.95,0.97,1.0,1],null,12,true);
+
+            var cropRow=right.add('group');cropRow.orientation='row';cropRow.alignChildren='top';cropRow.spacing=10;
+            var cropWrap=cropRow.add('panel',undefined,'Ảnh crop tiếng Nhật');cropWrap.orientation='column';cropWrap.alignChildren='center';cropWrap.preferredSize=[350,210];cropWrap.margins=6;
+            var cropPic=cropWrap.add('image',undefined);cropPic.preferredSize=[330,185];
+            var cropInfo=cropRow.add('group');cropInfo.orientation='column';cropInfo.alignChildren='fill';cropInfo.spacing=6;
+            var jpLabel=cropInfo.add('statictext',undefined,'Nguồn tiếng Nhật (chỉ đọc):');
+            applyTextStyle(jpLabel,[0.9,0.92,0.96,1],null,11,true);
+            var jpBox=cropInfo.add('edittext',undefined,'',{multiline:true,scrolling:true});jpBox.preferredSize=[315,126];
+            applyTextStyle(jpBox,[0.97,0.97,0.97,1],[0.13,0.14,0.17,1],13,false);
+            lockEditText(jpBox,'jp');
+            var reasonLine=cropInfo.add('statictext',undefined,'',{multiline:true});reasonLine.preferredSize=[315,38];
+            applyTextStyle(reasonLine,[0.86,0.94,1.0,1],null,11,false);
+            var openSourceBtn=cropInfo.add('button',undefined,'Mở vùng nguồn trong Photoshop');
+            openSourceBtn.helpTip='Mở đúng file PDF/PSD nguồn trong Photoshop và chọn đúng layer bóng thoại này.';
+
+            var curLabel=right.add('statictext',undefined,'Bản dịch hiện tại trong project (chỉ đọc):');
+            applyTextStyle(curLabel,[0.92,0.94,0.98,1],null,12,true);
+            var currentBox=right.add('edittext',undefined,'',{multiline:true,scrolling:true});currentBox.preferredSize=[670,74];
+            applyTextStyle(currentBox,[0.98,0.98,0.98,1],[0.13,0.14,0.17,1],14,false);
+            lockEditText(currentBox,'current');
+
+            var diffLine=right.add('statictext',undefined,'',{multiline:true});diffLine.preferredSize=[670,34];
+            applyTextStyle(diffLine,[1.0,0.88,0.45,1],null,12,true);
+
+            var afterLabel=right.add('statictext',undefined,'Bản dịch sau khi sửa Photoshop (có thể tinh chỉnh rồi chọn nút duyệt bên dưới):');
+            applyTextStyle(afterLabel,[0.92,0.94,0.98,1],null,12,true);
+            var afterBox=right.add('edittext',undefined,'',{multiline:true,scrolling:true});afterBox.preferredSize=[670,84];
+            applyTextStyle(afterBox,[1.0,1.0,1.0,1],[0.17,0.19,0.23,1],14,false);
+
+            var conflictBox=right.add('statictext',undefined,'',{multiline:true});conflictBox.preferredSize=[670,24];
+            applyTextStyle(conflictBox,[1.0,0.68,0.58,1],null,12,true);
+
+            var techHeader=right.add('group');techHeader.orientation='row';techHeader.alignChildren='center';
+            var techToggle=techHeader.add('button',undefined,'▸ Thông tin kỹ thuật (revision / hash)');
+            techToggle.preferredSize=[260,22];
+            var heldBadge=techHeader.add('statictext',undefined,'');heldBadge.preferredSize=[390,20];
+            applyTextStyle(heldBadge,[0.82,0.88,0.96,1],null,11,false);
+            var evidenceBox=right.add('edittext',undefined,'',{multiline:true,scrolling:true});evidenceBox.preferredSize=[670,64];
+            applyTextStyle(evidenceBox,[0.92,0.94,0.96,1],[0.12,0.13,0.15,1],11,false);
+            lockEditText(evidenceBox,'tech');
+            evidenceBox.visible=false;evidenceBox.maximumSize=[1000,0];
+
+            var actRow1=right.add('group');actRow1.orientation='row';actRow1.spacing=8;
+            var recordBtn=actRow1.add('button',undefined,'Chỉ ghi nhận');
+            recordBtn.helpTip='Lưu biên bản đối soát vào project; KHÔNG đổi bản dịch hay trạng thái human_approved.';
+            var approveSemBtn=actRow1.add('button',undefined,'Duyệt nghĩa');
+            approveSemBtn.helpTip='Cập nhật bản dịch nghĩa trong project, ghi lịch sử và đánh dấu human_approved (xóa lettering cũ nếu có).';
+            var approveLetBtn=actRow1.add('button',undefined,'Duyệt lettering');
+            approveLetBtn.helpTip='Chỉ duyệt câu hiển thị/rút gọn để chèn chữ; giữ nguyên bản dịch nghĩa và trạng thái duyệt nghĩa.';
+            var skipBtn=actRow1.add('button',undefined,'Bỏ qua');
+            skipBtn.helpTip='Chuyển sang câu tiếp theo mà không ghi gì vào project.';
+            var prevBtn=actRow1.add('button',undefined,'← Câu trước');
+            var nextBtn=actRow1.add('button',undefined,'Câu tiếp →');
+
+            var helpLegend=right.add('statictext',undefined,'• Chỉ ghi nhận: lưu biên bản, không đổi dịch   |   • Duyệt nghĩa: chốt bản dịch & human_approved   |   • Duyệt lettering: chỉ chốt chữ chèn, giữ nguyên nghĩa   |   • Bỏ qua: không ghi project',{multiline:true});
+            helpLegend.preferredSize=[670,28];
+            applyTextStyle(helpLegend,[0.82,0.86,0.92,1],null,11,false);
+
+            var statusLine=d.add('statictext',undefined,'Sẵn sàng đối soát. Chọn rõ nút hành động cho từng bóng.',{multiline:true});statusLine.preferredSize=[955,34];
+            applyTextStyle(statusLine,[0.74,0.98,0.78,1],null,12,true);
+            var bottom=d.add('group');bottom.alignment='right';bottom.add('button',undefined,'Đóng',{name:'ok'});
+
+            var shown=[];
+            function listIndex(arr,val){for(var li=0;li<arr.length;li++)if(arr[li]===val)return li;return -1;}
+            function isNonApprovable(it){
+                var cs=it.conflicts||[],k;
+                for(k=0;k<cs.length;k++)if(cs[k]==='ambiguous_metadata'||cs[k]==='layer_mismatch'||cs[k]==='deletion'||cs[k]==='missing_result')return true;
+                return !it.segment_id||!it.run_id||!it.source_revision;
+            }
+            function itemTag(it){
+                var st=localState[it.candidate_id];
+                var q=(it.queue==='conflict')?'[XUNG ĐỘT] ':'[ỨNG VIÊN] ';
+                var suffix=st?(' ['+st.label+']'):'';
+                if(it.held_out)suffix+=' [HELD-OUT]';
+                return q+'V'+(it.volume||'?')+' · '+it.page+' · '+it.region_id+suffix;
+            }
+            function currentItem(){return list.selection?shown[list.selection.index]:null;}
+            function targetProjectFor(it){return it.project||opts.project;}
+            function refreshHeader(){
+                var doneCount=0,skippedCount=0,savedCount=0,reconcileCount=pendingReceipts.length,k;
+                for(k in localState){
+                    if(!localState[k])continue;
+                    if(localState[k].done)doneCount++;
+                    if(localState[k].label==='BỎ QUA')skippedCount++;
+                    else if(localState[k].done)savedCount++;
+                }
+                var pct=allItems.length?Math.round(doneCount*100/allItems.length):0;
+                try{progBar.value=doneCount;}catch(_){}
+                headStats.text='Tiến độ: '+doneCount+'/'+allItems.length+' ('+pct+'%) · Đã ghi: '+savedCount+' · Bỏ qua: '+skippedCount+' · Pending reconcile: '+reconcileCount+' · Đang lọc: '+shown.length+' (Cand '+cands.length+' / Conf '+confs.length+')';
+            }
+            function rebuildList(keepId){
+                var mode=filterDrop.selection?filterDrop.selection.index:0,i,it,sel=0;
+                list.removeAll();shown=[];
+                for(i=0;i<allItems.length;i++){
+                    it=allItems[i];
+                    if(mode===1&&it.queue!=='candidate')continue;
+                    if(mode===2&&it.queue!=='conflict')continue;
+                    if(keepId&&it.candidate_id===keepId)sel=shown.length;
+                    shown.push(it);
+                    list.add('item',itemTag(it));
+                }
+                refreshHeader();
+                if(shown.length){list.selection=Math.min(sel,shown.length-1);list.onChange();}
+                else{metaLine.text='';lockedTexts.jp='';jpBox.text='';lockedTexts.current='';currentBox.text='';afterBox.text='';diffLine.text='';lockedTexts.tech='';evidenceBox.text='';conflictBox.text='';}
+            }
+            function loadCrop(it){
+                try{
+                    var proj=targetProjectFor(it);
+                    if(proj&&it.segment_id&&typeof ScriptUI!=='undefined'&&ScriptUI.newImage){
+                        var info=rpc({operation:'translation_ocr_crop',project:proj,segment_id:it.segment_id}).data;
+                        if(info&&info.crop&&(new File(info.crop)).exists){
+                            var img=ScriptUI.newImage(new File(info.crop));
+                            cropPic.image=img;
+                            if(img&&img.size&&img.size[0]>0&&img.size[1]>0){
+                                var iw=Number(img.size[0]),ih=Number(img.size[1]),maxW=330,maxH=185;
+                                var sc=Math.min(maxW/iw,maxH/ih,1.5);
+                                var nw=Math.max(24,Math.round(iw*sc)),nh=Math.max(24,Math.round(ih*sc));
+                                cropPic.preferredSize=[nw,nh];
+                                try{cropPic.size=[nw,nh];}catch(_){}
+                                try{d.layout.layout(true);}catch(_){}
+                            }
+                            return;
+                        }
+                    }
+                }catch(_){}
+            }
+            function setTechExpanded(expanded){
+                techExpanded=!!expanded;
+                techToggle.text=(techExpanded?'▾ ':'▸ ')+'Thông tin kỹ thuật (revision / hash)';
+                evidenceBox.visible=techExpanded;
+                evidenceBox.maximumSize=techExpanded?[1000,120]:[1000,0];
+                evidenceBox.preferredSize=techExpanded?[670,64]:[670,0];
+                try{d.layout.layout(true);}catch(_){}
+            }
+            function renderItem(it){
+                if(!it)return;
+                metaLine.text='Vol '+(it.volume||'?')+'  ·  Trang '+it.page+'  ·  Vùng '+it.region_id+'  ·  Segment: '+(it.segment_id||'thiếu')+'  ·  Nguồn: '+(it.origin_id||it.origin_kind||'');
+                lockedTexts.jp='JP: '+(it.jp||'(chưa có)')+(it.raw_ocr?('\nOCR gốc: '+it.raw_ocr):'');
+                jpBox.text=lockedTexts.jp;
+                reasonLine.text=it.reason?('Lý do sửa: '+it.reason):'Lý do sửa: (không ghi lý do)';
+                var curInfo='['+(it.project_status||'chưa rõ')+'] '+(it.project_semantic||'(trống)');
+                if(it.project_lettering)curInfo+='\nLettering ['+(it.project_lettering_status||'')+']: '+it.project_lettering;
+                lockedTexts.current=curInfo;
+                currentBox.text=curInfo;
+                afterBox.text=it.after!==undefined&&it.after!==null?String(it.after):'';
+                diffLine.text=summarizeDiff(it.project_semantic||it.old||'',afterBox.text);
+                heldBadge.text='Bucket: '+(it.status_bucket||'')+'  |  Held-out: '+(it.held_out?'CÓ (không vào corpus)':'không');
+                lockedTexts.tech='Run: '+(it.run_id||'thiếu')+' | Source rev: '+(it.source_revision||'thiếu')+' | Profile rev: '+(it.profile_revision!==undefined?it.profile_revision:'?')+
+                    '\nEvidence hash: '+(it.evidence_hash||'')+' | Candidate: '+(it.candidate_id||'')+
+                    (it.font?('\nFont/Size: '+it.font+' ('+(it.old_size||'?')+' → '+(it.new_size||'?')+')'):'')+
+                    (it.manifest?('\nManifest: '+it.manifest):'');
+                evidenceBox.text=lockedTexts.tech;
+                var cs=it.conflicts||[];
+                if(cs.length){
+                    conflictBox.text='⚠ Xung đột: '+cs.join(', ')+(it.ambiguity_reasons&&it.ambiguity_reasons.length?' ('+it.ambiguity_reasons.join(', ')+')':'');
+                    applyTextStyle(conflictBox,[1.0,0.62,0.52,1],null,12,true);
+                }else{
+                    conflictBox.text='✓ Không có xung đột chặn — sẵn sàng chọn hành động duyệt.';
+                    applyTextStyle(conflictBox,[0.64,0.95,0.72,1],null,12,true);
+                }
+                var blocked=isNonApprovable(it);
+                approveSemBtn.enabled=!blocked;
+                approveLetBtn.enabled=!blocked;
+                recordBtn.enabled=!!(it.segment_id&&it.run_id&&targetProjectFor(it));
+                openSourceBtn.enabled=!!(it.output_pdf||it.source_pdf);
+                loadCrop(it);
+            }
+            afterBox.onChanging=function(){var it=currentItem();if(it)diffLine.text=summarizeDiff(it.project_semantic||it.old||'',afterBox.text);};
+            techToggle.onClick=function(){setTechExpanded(!techExpanded);};
+            function safeGuard(fn){try{fn();}catch(e){statusLine.text='Lỗi / cần đối soát: '+String(e.message||e);}}
+            function stepBy(delta){
+                if(!shown.length||!list.selection)return;
+                var nextIdx=list.selection.index+delta;
+                if(nextIdx>=0&&nextIdx<shown.length){list.selection=nextIdx;list.onChange();}
+            }
+            function commitIntent(intent){
+                var it=currentItem();if(!it)return;
+                var proj=targetProjectFor(it);
+                if(!proj)throw Error('Thiếu đường dẫn project cho ứng viên này.');
+                var rev=reviewerBox.text.replace(/^\s+|\s+$/g,'');
+                if(!rev)throw Error('Hãy nhập tên người duyệt trước khi ghi quyết định.');
+                var edited=afterBox.text;
+                if((intent==='approve_semantic'||intent==='approve_lettering')&&!edited.replace(/^\s+|\s+$/g,''))throw Error('Không thể duyệt câu rỗng hoặc thao tác xóa.');
+                var receiptFile=receiptDir+'/'+it.candidate_id+'_'+intent+'.json';
+                var payload={
+                    operation:'feedback_apply_decision',
+                    project:proj,
+                    receipt_path:receiptFile,
+                    decision:{
+                        candidate_id:it.candidate_id,
+                        run_id:it.run_id,
+                        segment_id:it.segment_id,
+                        region_id:it.region_id,
+                        volume:it.volume,
+                        intent:intent,
+                        reviewer:rev,
+                        evidence_hash:it.evidence_hash,
+                        text:edited,
+                        expected_source_revision:it.source_revision,
+                        expected_profile_revision:it.profile_revision,
+                        expected_manifest:it.manifest,
+                        expected_semantic:it.project_semantic,
+                        expected_status:it.project_status,
+                        expected_lettering:it.project_lettering||'',
+                        expected_lettering_status:it.project_lettering_status||'',
+                        conflicts:it.conflicts||[]
+                    }
+                };
+                if(listIndex(pendingReceipts,receiptFile)<0)pendingReceipts.push(receiptFile);
+                try{
+                    var res=rpc(payload);
+                    if(intent==='approve_semantic'){it.project_semantic=edited;it.project_status='human_approved';it.project_lettering=null;it.project_lettering_status=null;}
+                    else if(intent==='approve_lettering'){it.project_lettering=edited;it.project_lettering_status='human_approved';}
+                    localState[it.candidate_id]={done:true,label:intent==='approve_semantic'?'DUYỆT NGHĨA':(intent==='approve_lettering'?'DUYỆT LETTERING':'ĐÃ GHI NHẬN'),decision_id:res.decision_id};
+                    var rmIdx=listIndex(pendingReceipts,receiptFile);if(rmIdx>=0)pendingReceipts.splice(rmIdx,1);
+                    list.selection.text=itemTag(it);
+                    renderItem(it);
+                    refreshHeader();
+                    statusLine.text='Đã ghi thành công ('+intent+(res.idempotent?' · idempotent, không trùng history':'')+', decision='+res.decision_id+(res.held_out?' · HELD-OUT, corpus_eligible=false':'')+').';
+                }catch(applyErr){
+                    localState[it.candidate_id]={done:false,label:'CẦN RECONCILE'};
+                    list.selection.text=itemTag(it);
+                    refreshHeader();
+                    statusLine.text='Cần reconcile / ghi thất bại: '+String(applyErr.message||applyErr)+' — Biên nhận: '+receiptFile+'. Bấm "Đối soát biên nhận (Reconcile)" hoặc thử lại.';
+                }
+            }
+            list.onChange=function(){renderItem(currentItem());};
+            filterDrop.onChange=function(){var cur=currentItem();rebuildList(cur?cur.candidate_id:null);};
+            prevBtn.onClick=function(){stepBy(-1);};
+            nextBtn.onClick=function(){stepBy(1);};
+            skipBtn.onClick=function(){var it=currentItem();if(!it)return;localState[it.candidate_id]={done:true,label:'BỎ QUA'};list.selection.text=itemTag(it);refreshHeader();statusLine.text='Đã bỏ qua '+it.region_id+' (không thay đổi project).';stepBy(1);};
+            recordBtn.onClick=function(){safeGuard(function(){commitIntent('record_only');});};
+            approveSemBtn.onClick=function(){safeGuard(function(){commitIntent('approve_semantic');});};
+            approveLetBtn.onClick=function(){safeGuard(function(){commitIntent('approve_lettering');});};
+            openSourceBtn.onClick=function(){safeGuard(function(){var it=currentItem();if(!it)return;var srcFile=it.output_pdf||it.source_pdf;if(!srcFile)throw Error('Không có đường dẫn file PDF/PSD nguồn.');reviewFocus({file:srcFile,region:it.region_id});statusLine.text='Đã mở '+srcFile+' và chọn vùng '+it.region_id+'.';});};
+            reconcileBtn.onClick=function(){safeGuard(function(){
+                var it=currentItem();var proj=(it&&targetProjectFor(it))||opts.project;
+                if(!proj)throw Error('Chưa xác định được project để đối soát biên nhận.');
+                var recList=pendingReceipts.slice(0);
+                var rf=new Folder(receiptDir);
+                if(rf.exists){var files=rf.getFiles('*.json'),ri;for(ri=0;ri<files.length;ri++)if(files[ri] instanceof File&&listIndex(recList,files[ri].fsName)<0)recList.push(files[ri].fsName);}
+                if(!recList.length){statusLine.text='Không có biên nhận nào cần đối soát.';return;}
+                var out=rpc({operation:'feedback_reconcile',project:proj,receipts:recList});
+                pendingReceipts=[];
+                for(var sp=0;sp<(out.still_pending||[]).length;sp++)pendingReceipts.push(out.still_pending[sp].receipt);
+                refreshHeader();
+                statusLine.text='Đối soát biên nhận xong: đã khớp='+(out.reconciled||[]).length+', còn pending='+(out.still_pending||[]).length+', lệch='+(out.mismatched||[]).length+'.';
+            });};
+            rebuildList(null);
+            d.show();
+            return {localState:localState,pendingReceipts:pendingReceipts};
         }
         function currentLines() { var parsed = translations(); return parsed.pages[MTA.translationKey(parsed,selectedDoc().name,page.selection.index)] || []; }
         page.onChange = function () { state = null; };
@@ -1358,8 +2186,10 @@
             var series=field('Tên bộ truyện',prior.series_name,false);
             var general=field('Prompt chung / bối cảnh bộ truyện',prior.general_prompt,true);
             var style=field('Văn phong tiếng Việt',prior.style_prompt || 'Tự nhiên, sát nghĩa.',true);
+            var examples=field('Mẫu thoại trước → sau (tối đa 1500 ký tự)',prior.style_examples,true);
             var localization=field('Quy tắc Việt hóa',prior.localization_policy,true);
             var glossary=field('Glossary / nhân vật',prior.glossary,true);
+            var forbidden=field('Từ cấm (phân cách bằng dấu phẩy)',(prior.forbidden_terms||[]).join(', '),false);
             var addressPolicy=field('Quy tắc xưng hô theo cặp nhân vật (chỉ quan hệ đã xác nhận)',prior.address_policy,true);
             var dialogueReview=dlg.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');dialogueReview.value=prior.dialogue_review!==false;
             var stripJapaneseSuffixes=dlg.add('checkbox',undefined,'Tự bỏ hậu tố Nhật -san/-kun/-chan… trong bản dịch mới');stripJapaneseSuffixes.value=prior.strip_honorifics!==false;
@@ -1387,24 +2217,31 @@
             var action=dlg.add('group');
             var saveProfile=action.add('button',undefined,'Lưu profile');var previewPrompt=action.add('button',undefined,'Xem prompt');var previewGroup=action.add('button',undefined,'Xem nhóm');var sampleProfile=action.add('button',undefined,'Mẫu Mayonaka');
             var indexPages=action.add('button',undefined,'Scan / index trang');var newRun=action.add('button',undefined,'Tạo lượt mới');var runTranslation=action.add('button',undefined,'Dịch / tiếp tục');
-            var editOcr=action.add('button',undefined,'Sửa OCR');var reviewTranslation=action.add('button',undefined,'Duyệt câu');var applyPage=action.add('button',undefined,'Dùng trang đang mở');
+            var editOcr=action.add('button',undefined,'Sửa OCR');var reviewTranslation=action.add('button',undefined,'Duyệt câu');var importFeedback=action.add('button',undefined,'Nhập sửa tay…');var applyPage=action.add('button',undefined,'Dùng trang đang mở');
             var draftReview=dlg.add('button',undefined,'Xem bản dịch nháp trang đang mở (chưa duyệt)');
             var oneClick=dlg.add('button',undefined,'Chạy volume: scan → OCR → dịch → PSD nháp');
             oneClick.helpTip='Xử lý các trang đã mở hoặc thư mục ảnh; tự lưu checkpoint, không tự xác nhận OCR hay bản dịch. Chữ chưa clean được giữ dạng layer ẩn; chữ không vừa có layer dự phòng và cảnh báo.';
             var stopVolume=dlg.add('button',undefined,'Dừng tại điểm an toàn');stopVolume.enabled=false;
             action.add('button',undefined,'Đóng',{name:'cancel'});
             var note=dlg.add('statictext',undefined,'',{multiline:true});note.preferredSize=[700,44];
-            function profile(){return {series_name:series.text,general_prompt:general.text,style_prompt:style.text,localization_policy:localization.text,glossary:glossary.text,address_policy:addressPolicy.text,dialogue_review:dialogueReview.value,base_url:url.text,model:model.text,key_env:keyEnv.text,max_tokens:Number(tokens.text),group_size:Number(groupSize.text),max_input_chars:Number(inputLimit.text),context_segments:Number(contextLimit.text),timeout:Number(timeout.text),retries:Number(retries.text),input_price_per_million:priceIn.text?Number(priceIn.text):null,output_price_per_million:priceOut.text?Number(priceOut.text):null,json_mode:jsonMode.value,thinking:thinking.selection.text,vision_mode:vision.selection.text,auto_accept:autoAccept.value,strip_honorifics:stripJapaneseSuffixes.value===true};}
+            function profile(){
+                var value={series_name:series.text,general_prompt:general.text,style_prompt:style.text,localization_policy:localization.text,glossary:glossary.text,address_policy:addressPolicy.text,dialogue_review:dialogueReview.value,base_url:url.text,model:model.text,key_env:keyEnv.text,max_tokens:Number(tokens.text),group_size:Number(groupSize.text),max_input_chars:Number(inputLimit.text),context_segments:Number(contextLimit.text),timeout:Number(timeout.text),retries:Number(retries.text),input_price_per_million:priceIn.text?Number(priceIn.text):null,output_price_per_million:priceOut.text?Number(priceOut.text):null,json_mode:jsonMode.value,thinking:thinking.selection.text,vision_mode:vision.selection.text,auto_accept:autoAccept.value,strip_honorifics:stripJapaneseSuffixes.value===true};
+                var terms=MTADialogue.parseTerms(forbidden.text);
+                if(terms.length||prior.forbidden_terms!==undefined)value.forbidden_terms=terms;
+                if(examples.text||prior.style_examples!==undefined)value.style_examples=examples.text;
+                return value;
+            }
             function loadProject(){return rpc({operation:'translation_load',project:project});}
             function latestRun(data){if(!data.runs.length)throw Error('Chưa có lượt dịch');return data.runs[data.runs.length-1];}
             var volumeRunning=false;
             stopVolume.onClick=function(){cancelled=true;note.text='Đang dừng tại điểm an toàn…';};
             dlg.onClose=function(){if(volumeRunning){cancelled=true;return false;}return true;};
             oneClick.onClick=function(){if(volumeRunning)return;volumeRunning=true;cancelled=false;activeTaskDialog=dlg;oneClick.enabled=false;draftReview.enabled=false;action.enabled=false;stopVolume.enabled=true;try{
-                runVolume({project:project,profile:profile(),title:'Báo cáo: '+(series.text||'bộ truyện'),note:function(t){note.text=t;}});
+                var result=runVolume({project:project,profile:profile(),title:'Báo cáo: '+(series.text||'bộ truyện'),note:function(t){note.text=t;}});
+                if(result.aborted)throw Error(volumeAbortMessage(result.abortReason));
             }catch(e){alert(e.message);}finally{volumeRunning=false;activeTaskDialog=null;oneClick.enabled=true;draftReview.enabled=true;action.enabled=true;stopVolume.enabled=false;cancelled=false;dlg.update();}};
             saveProfile.onClick=function(){try{rpc({operation:'translation_profile',project:project,profile:profile()});note.text='Đã lưu profile theo revision.';}catch(e){alert(e.message);}};
-            sampleProfile.onClick=function(){try{var p=rpc({operation:'translation_preset',name:'mayonaka_sample'});series.text=p.series_name;general.text=p.general_prompt;style.text=p.style_prompt;localization.text=p.localization_policy;glossary.text=p.glossary;addressPolicy.text=p.address_policy||'';dialogueReview.value=p.dialogue_review!==false;note.text='Đã điền mẫu từ trang 04–07; kiểm tra rồi bấm Lưu profile. Không tự tạo canon.';}catch(e){alert(e.message);}};
+            sampleProfile.onClick=function(){try{var p=rpc({operation:'translation_preset',name:'mayonaka_sample'});series.text=p.series_name;general.text=p.general_prompt;style.text=p.style_prompt;examples.text=p.style_examples||'';localization.text=p.localization_policy;glossary.text=p.glossary;forbidden.text=(p.forbidden_terms||[]).join(', ');addressPolicy.text=p.address_policy||'';dialogueReview.value=p.dialogue_review!==false;note.text='Đã điền mẫu từ trang 04–07; kiểm tra rồi bấm Lưu profile. Không tự tạo canon.';}catch(e){alert(e.message);}};
             previewPrompt.onClick=function(){try{
                 var p=rpc({operation:'translation_preview_prompt',project:project,profile:profile()});
                 var d=new Window('dialog','Prompt đã ghép');var t=d.add('edittext',undefined,p.prompt,{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];d.add('button',undefined,'Đóng',{name:'ok'});d.show();
@@ -1472,27 +2309,8 @@
                 useSuggestion.onClick=function(){if(candidate.text){edit.text=candidate.text;basedOn='baberu';}};
                 list.selection=0;list.onChange();d.show();
             }catch(e){alert(e.message);}};
-            reviewTranslation.onClick=function(){try{
-                var data=loadProject(),run=latestRun(data),rows=[],source={},owners={};
-                for(var p=0;p<data.pages.length;p++)for(var s=0;s<data.pages[p].segments.length;s++)source[data.pages[p].segments[s].id]=data.pages[p].segments[s];
-                for(var g=0;g<run.groups.length;g++)for(var j=0;j<run.groups[g].results.length;j++){rows.push(run.groups[g].results[j]);owners[run.groups[g].results[j].id]=run.groups[g].id;}
-                if(!rows.length)throw Error('Chưa có bản dịch');
-                var r=new Window('dialog','Duyệt bản dịch');r.orientation='column';r.alignChildren='fill';
-                var list=r.add('listbox',undefined,[]);list.preferredSize=[700,180];
-                for(var n=0;n<rows.length;n++)list.add('item',rows[n].id+' | '+rows[n].status+' ['+rows[n].flags.join(', ')+'] | '+rows[n].semantic_translation.substr(0,50));
-                var jp=r.add('edittext',undefined,'',{multiline:true,readonly:true});jp.preferredSize=[700,60];
-                var vi=r.add('edittext',undefined,'',{multiline:true,scrolling:true});vi.preferredSize=[700,80];
-                r.add('statictext',undefined,'Bản rút gọn để chèn (chỉ dùng sau khi duyệt):');
-                var lettering=r.add('edittext',undefined,'',{multiline:true,scrolling:true});lettering.preferredSize=[700,60];
-                var buttons=r.add('group');buttons.add('statictext',undefined,'Điểm thủ công (1–5, tùy chọn):');var score=buttons.add('edittext',undefined,'');score.characters=3;var approve=buttons.add('button',undefined,'Lưu và xác nhận câu');var qa=buttons.add('button',undefined,'QA nhóm (dùng API)');buttons.add('button',undefined,'Đóng',{name:'cancel'});
-                var approveLettering=buttons.add('button',undefined,'Duyệt bản rút gọn');
-                qa.helpTip='Gợi ý độc lập cùng provider, có thể vẫn sai hoặc trùng thiên lệch; không tự sửa bản dịch.';
-                list.onChange=function(){if(!list.selection)return;var row=rows[list.selection.index];jp.text=source[row.id]?source[row.id].jp:'';if(row.source_evidence)jp.text+='\nVision gợi ý (chưa xác nhận): '+row.source_evidence.main_text+'\nFurigana: '+MJSON.stringify(row.source_evidence.furigana);vi.text=row.semantic_translation;lettering.text=row.lettering_translation||'';};
-                approve.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_accept',project:project,run_id:run.id,edits:[{id:row.id,text:vi.text,quality_score:score.text?Number(score.text):null}]});row.semantic_translation=vi.text;row.status='human_approved';row.lettering_translation='';lettering.text='';list.selection.text=row.id+' | đã duyệt | '+vi.text.substr(0,50);}catch(e){alert(e.message);}};
-                approveLettering.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];rpc({operation:'translation_approve_lettering',project:project,run_id:run.id,segment_id:row.id,text:lettering.text});row.lettering_translation=lettering.text;row.lettering_status='human_approved';alert('Đã duyệt bản rút gọn; bản đầy đủ vẫn được giữ.');}catch(e){alert(e.message);}};
-                qa.onClick=function(){try{if(!list.selection)return;var row=rows[list.selection.index];var q=rpc({operation:'translation_review_group',project:project,run_id:run.id,group_id:owners[row.id]}).data;alert('QA chỉ gợi ý, hãy đối chiếu nguồn:\n'+MJSON.stringify(q.issues));}catch(e){alert(e.message);}};
-                list.selection=0;list.onChange();r.show();
-            }catch(e){alert(e.message);}};
+            reviewTranslation.onClick=function(){try{openTranslationReview(project);}catch(e){alert(e.message);}};
+            importFeedback.onClick=function(){try{openFeedbackImporter({project:project,sidecarFolder:outputFolder});}catch(e){alert(e.message);}};
             draftReview.onClick=function(){try{
                 var run=latestRun(loadProject()),doc=selectedDoc(),pages=rpc({operation:'translation_draft_mapping',project:project,run_id:run.id}).data.pages,found=null;
                 for(var q=0;q<pages.length;q++)if(pages[q].page_id===decodeURI(doc.name))found=pages[q];
@@ -1517,13 +2335,16 @@
             dlg.center();dlg.show();
         }); };
         openText.onClick = function () {
-            var file = File.openDialog('Chọn TXT hoặc DOCX'); if (!file) return;
+            var filters = /windows/i.test($.os)
+                ? 'Bản dịch TXT/DOCX/XLSX:*.txt;*.docx;*.xlsx'
+                : function (entry) { return entry instanceof Folder || /\.(txt|docx|xlsx)$/i.test(entry.name); };
+            var file = File.openDialog('Chọn bản dịch TXT/DOCX/XLSX', filters); if (!file) return;
             run(function () {
                 translation.text = rpc({operation: 'import', path: file.fsName}).text;
             });
         };
         openTranslations.onClick = function () {
-            var folder = Folder.selectDialog('Thư mục TXT/DOCX; ưu tiên bản _polished'); if (!folder) return;
+            var folder = Folder.selectDialog('Thư mục TXT/DOCX/XLSX (ưu tiên bản _polished)'); if (!folder) return;
             run(function () {
                 var imported = rpc({operation:'import', path:folder.fsName}); translation.text=imported.text;
                 tick('Đã nhập '+imported.files.length+' bản dịch; ghép theo số tên file ảnh.');
@@ -1673,7 +2494,7 @@
                         rows[r].psd = s.savedFiles.psd || null; rows[r].pdf = s.savedFiles.pdf || null; rows[r].review_action = action;
                         rows[r].unmapped_translation_indexes = s.omittedTranslations;
                         rows[r].manual_text_ids = s.manualText; rows[r].clean_skipped = s.cleanResult.skipped;
-                        rows[r].visible_over_uncleaned = (s.visibleFallback || s.experimentalClean) ? s.manualText : [];
+                        rows[r].visible_over_uncleaned = [];
                         rows[r].layout_fallback = s.layoutFallback;
                         rows[r].clean_error = s.cleanError || null;
                         rows[r].experimental_clean = s.experimentalClean || null; rows[r].clean_quality = s.cleanResult.quality || null;
@@ -1861,6 +2682,8 @@
         var easyAfter=easyTab.add('group');
         var easyReport=easyAfter.add('button',undefined,'Mở báo cáo gần nhất');easyReport.enabled=false;
         var easyReview=easyAfter.add('button',undefined,'3. Rà soát nhanh trong Photoshop');
+        var easyFeedbackImport=easyAfter.add('button',undefined,'Nhập sửa tay (P2)…');
+        easyFeedbackImport.helpTip='Mở hộp thoại đối soát danh sách bản sửa Photoshop (.json) hoặc sidecar (.lettering.json) để duyệt nghĩa, duyệt lettering hoặc chỉ ghi nhận.';
         var easyPdfRow=easyTab.add('group');easyPdfRow.add('statictext',undefined,'Kiểu PDF:');
         var easyPdfKind=easyPdfRow.add('dropdownlist',undefined,['Giữ layer (nặng, sửa lại được)','Phẳng (nhẹ, chỉ xem hoặc in)']);easyPdfKind.selection=0;
         easyPdfKind.helpTip='PDF giữ layer nhúng cả PSD nên nặng (một trang lớn có thể hơn 40 MB). PDF phẳng chỉ khoảng vài MB nhưng không sửa lại được.';
@@ -2148,6 +2971,7 @@
                     var sub=MTA.mkdir(out.fsName+'/chay_thu_'+(attempt===0?'1':'2_AI')+'/'+MTA.unique());
                     var pf=new File(sub.fsName+'/project.json');
                     trial=runVolume({project:pf.fsName,profile:easyProfile(pf.fsName,mode),title:'Báo cáo chạy thử',note:easySay,label:'[Chạy thử '+(attempt+1)+'] ',engine:engine,folder:easyFolder,pageNames:easyPageNames,indices:pick,output:sub,openReport:false});
+                    if(trial.aborted)throw Error(volumeAbortMessage(trial.abortReason));
                     decision=rpc({operation:'translation_preflight_decide',pages:trial.log,engine:engine.id,escalated:escalated});
                     if(trial.html)lastReportHtml=trial.html;
                     if(decision.action==='escalate'){
@@ -2184,6 +3008,13 @@
             var key=MTA.sourceProjectKey(easyFolder.fsName,easyFiles()),folder=easyOutFolder(key);
             openReview((new File(folder.fsName+'/project_'+key+'.json')).fsName,folder);
         }catch(e){alert('Không mở được rà soát: '+(e.message||e));}};
+        easyFeedbackImport.onClick=function(){try{
+            var opts={};
+            if(easyFolder){
+                try{var key=MTA.sourceProjectKey(easyFolder.fsName,easyFiles()),folder=easyOutFolder(key);opts.project=(new File(folder.fsName+'/project_'+key+'.json')).fsName;opts.sidecarFolder=folder;}catch(_){}
+            }
+            openFeedbackImporter(opts);
+        }catch(e){alert('Không mở được đối soát sửa tay: '+(e.message||e));}};
         easyStart.onClick=function(){easyRun('preflight');};
         easyTry.onClick=function(){easyRun('sample');};
         easyDirect.onClick=function(){easyRun('direct');};
@@ -2285,7 +3116,7 @@
                     var res=runStreamingVolume({project:supervisedJob.project,profile:supervisedJob.profile,title:supervisedJob.title,
                         note:easySay,engine:supervisedJob.engine,folder:folder,pageNames:supervisedJob.pageNames,output:out,sourceKey:supervisedJob.sourceKey,
                         startIndex:supervisedCursor,batchSize:supervisedBatchSize,pressureFile:supervisedPressure,heavyPages:supervisedJob.heavyPages||[],resumeSavedProfile:true,
-                        reconcileSource:function(){return reconcileSupervisedSource(supervisedJob,supervisedPath,folder,out);},maxBatches:1,openFinalReport:false});
+                        reconcileSource:function(){return reconcileSupervisedSource(supervisedJob,supervisedPath,folder,out);},maxBatches:supervisedMaxBatches,openFinalReport:false});
                     response=res.recycle?{state:'recycle',next_cursor:res.nextStart}:{state:res.pendingPages.length?'needs_attention':'complete',
                         message:res.pendingPages.length?'Còn '+res.pendingPages.length+' trang chưa hoàn tất; xem báo cáo và chạy lại để tiếp tục.':'Đã chạy hết các nhóm. Xem báo cáo trong '+out.fsName,
                         pending_pages:res.pendingPages,summary:res.summary,report:res.html};

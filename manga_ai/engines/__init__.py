@@ -34,8 +34,12 @@ def list_engines():
             'default_batch_size': default_volume_batch_size()}
 
 
-def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version=None):
+def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version=None, *, experimental_p5=False):
     if engine_id not in _ENGINES:raise ValueError('Engine không tồn tại: '+str(engine_id))
+    if not isinstance(experimental_p5, bool):
+        raise ValueError('experimental_p5 phải là boolean.')
+    if experimental_p5 and (engine_id != 'art_draft' or preview):
+        raise ValueError('experimental_p5 chỉ hỗ trợ clean art_draft với preview=false.')
     d=_ENGINES[engine_id]
     if version is not None and version!=d.version:raise ValueError('Phiên bản engine không khớp: '+str(version)+'; cần '+d.version)
     missing=[p for p in d.required_models if not (ROOT/p).is_file()]
@@ -47,7 +51,9 @@ def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version
     if not preview:
         # One Photoshop layer per cleaned bubble instead of a single page-wide layer.
         from ..clean_layers import attach_from_manifest
-        attach_from_manifest(result,manifest)
+        attach_from_manifest(result, manifest, experimental_p5=experimental_p5)
+        if experimental_p5:
+            result['experimental_p5'] = True
     if preview:
         from .preview import preview_images
         result['images']=preview_images(result,manifest)
