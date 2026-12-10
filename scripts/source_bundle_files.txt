@@ -160,6 +160,7 @@ scripts/address_review.jsxinc
 scripts/audit_fill_color.py
 scripts/batch_editor.jsxinc
 scripts/benchmark_ocr.py
+scripts/benchmark_series_memory.py
 scripts/bubble_crop_compare.py
 scripts/bubble_decision_trace.py
 scripts/build_source_bundle.py

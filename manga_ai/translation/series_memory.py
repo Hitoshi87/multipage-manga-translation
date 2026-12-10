@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import os
 import sqlite3
 import uuid
 
@@ -93,8 +94,7 @@ class SeriesMemory:
     def __init__(self, path, *, create=False):
         self.path = Path(path).resolve()
         if create:
-            with self.path.open('xb'):
-                pass
+            _create_private(self.path)
         self.db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, timeout=2,
                                  isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -266,8 +266,7 @@ class SeriesMemory:
 
     def backup(self, destination):
         destination = Path(destination).resolve()
-        with destination.open('xb'):
-            pass
+        _create_private(destination)
         target = sqlite3.connect(destination)
         try:
             self.db.backup(target)
@@ -299,21 +298,13 @@ class SeriesMemory:
             revision = self.revision
             matches = {}
             if not any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
-                rows = self.db.execute(
-                    """SELECT f.*,e.source_revision,e.source_ref,e.page_id,e.position AS evidence_position
-                       FROM facts f JOIN evidence e ON e.id=f.evidence_id
-                       WHERE e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
-                         AND f.status='approved' AND f.known_from<? AND f.valid_from<=?
-                         AND (f.valid_until IS NULL OR f.valid_until>?)
-                       ORDER BY f.known_from DESC,f.confidence DESC,f.id""",
-                    (scope.series, scope.edition, scope.order_revision, earliest, earliest, latest),
-                )
+                rows = self._eligible(scope, earliest, latest, evidence_revisions, protected)
                 for row in rows:
-                    if (evidence_revisions.get(row['source_ref']) != row['source_revision']
-                            or is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id'])):
-                        continue
                     for target in targets:
-                        if target.matches(row):
+                        position = target.position.key()
+                        if (row['valid_from'] <= position
+                                and (row['valid_until'] is None or row['valid_until'] > position)
+                                and target.matches(row)):
                             key = target.id, row['kind'], row['subject'], row['object']
                             matches.setdefault(key, {}).setdefault(row['value'], row)
             selected = {}
@@ -330,6 +321,36 @@ class SeriesMemory:
             if audit_id is not None:
                 self._record_retrieval(audit_id, scope, earliest, latest, snapshot)
             return snapshot
+
+    def _eligible(self, scope, earliest, latest, revisions, protected):
+        rows = self.db.execute(
+            """SELECT f.*,e.source_revision,e.source_ref,e.page_id,e.position AS evidence_position
+               FROM facts f JOIN evidence e ON e.id=f.evidence_id
+               WHERE e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
+                 AND f.status='approved' AND f.known_from<? AND f.valid_from<=?
+                 AND (f.valid_until IS NULL OR f.valid_until>?)
+               ORDER BY f.known_from DESC,f.confidence DESC,f.id""",
+            (scope.series, scope.edition, scope.order_revision, earliest, latest, earliest),
+        )
+        for row in rows:
+            if (revisions.get(row['source_ref']) == row['source_revision']
+                    and not is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id'])):
+                yield row
+
+    def candidate_terms(self, scope, target, evidence_revisions, *, limit=64):
+        """Give an offline ranker only causally eligible, nonconflicting terms."""
+        if not 1 <= limit <= 128:
+            raise ValueError('Invalid memory candidate limit')
+        protected = protected_pages()
+        if is_held_out(protected, target.position.volume, target.page_id):
+            return []
+        when = target.position.key()
+        by_subject = {}
+        with self.transaction():
+            for row in self._eligible(scope, when, when, evidence_revisions, protected):
+                if row['kind'] in {'term', 'glossary'}:
+                    by_subject.setdefault(row['subject'], {}).setdefault(row['value'], row)
+        return [dict(next(iter(values.values()))) for values in by_subject.values() if len(values) == 1][:limit]
 
     def _record_retrieval(self, audit_id, scope, earliest, latest, snapshot):
         """Explicit offline audit. Record IDs and time interval without dialogue text."""
@@ -381,3 +402,8 @@ class Target:
             return subject in self.source
         # Narrative facts need an explicit reference. No broad chapter summaries.
         return bool(object_id and object_id in self.source)
+
+
+def _create_private(path):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(descriptor)

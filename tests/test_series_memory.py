@@ -86,7 +86,7 @@ class SeriesMemoryTest(unittest.TestCase):
         self.approve('forward', page, 'address', 'p1', 'p2', 'anh')
         self.approve('reverse', page, 'address', 'p2', 'p1', 'em')
         self.approve('future', page, 'event', 'secret', '星図', 'spoiler', known=Position(2, 1, 6))
-        self.approve('expires', page, 'address', 'p1', 'p2', 'chị', until=Position(2, 1, 6))
+        self.approve('expires', page, 'address', 'p1', 'p2', 'chị', until=Position(2, 1, 5))
         other = evidence(evidence_id='e2', edition='en')
         self.memory.add_evidence(other, **self.change('other-source'))
         self.approve('edition', other, 'term', '星図', '', 'other edition')
@@ -117,3 +117,29 @@ class SeriesMemoryTest(unittest.TestCase):
                                       [Target('t', Position(1, 1, 2), '002', '星図')],
                                       {page.source_ref: page.source_revision})
         self.assertEqual(result['facts'], [])
+
+
+    def test_explicit_interval_and_interrupted_write(self):
+        from manga_ai.translation.series_memory import Scope, Target
+        page = evidence()
+        self.memory.add_evidence(page, **self.change('source'))
+        self.approve('older', page, 'address', 'p1', 'p2', 'chú', until=Position(2, 1, 2))
+        fact = Fact('newer', page.id, 'address', 'p1', 'p2', 'anh', page.position, Position(2, 1, 2))
+        self.memory.propose(fact, **self.change('new-proposal'))
+        self.memory.decide(fact.id, 'approved', **self.change('new-approval'))
+        before = self.memory.revision
+        with self.assertRaisesRegex(OSError, 'simulated'):
+            with self.memory.transaction(write=True):
+                self.memory.db.execute("UPDATE facts SET status='revoked'")
+                self.memory.db.execute("UPDATE memory_state SET revision='partial'")
+                raise OSError('simulated crash before commit')
+        with SeriesMemory(self.path) as recovered:
+            snapshot = recovered.retrieve(
+                Scope('fixture', 'ja', 'order-r1'),
+                [Target('first', Position(2, 1, 1), '001', '会話', 'p1', 'p2'),
+                 Target('second', Position(2, 1, 2), '002', '会話', 'p1', 'p2')],
+                {page.source_ref: page.source_revision},
+            )
+        self.assertEqual(snapshot['revision'], before)
+        self.assertEqual({row['id']: row['target_ids'] for row in snapshot['facts']},
+                         {'older': ['first'], 'newer': ['second']})
