@@ -28,6 +28,20 @@ def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Ambiguous replay JSON')
+        result[key] = value
+    return result
+
+
+def _contains_credentials(text, credentials):
+    return (bool(_SECRET.search(text)) or redact_diagnostic(text) != text
+            or any(key and key in text for key in credentials))
+
+
 @dataclass(frozen=True)
 class RequestIdentity:
     stage: str
@@ -47,8 +61,8 @@ class RequestIdentity:
         if self.stage not in _STAGES or not re.fullmatch(r'[a-f0-9]{64}', self.request_digest):
             raise ValueError('Invalid replay request identity')
         for value in (self.provider, self.model_revision, self.prompt_revision, self.source_revision):
-            if (not isinstance(value, str) or not value.strip() or len(value) > 128 or _SECRET.search(value)
-                    or redact_diagnostic(value) != value or value.startswith('/') or '://' in value
+            if (not isinstance(value, str) or not value.strip() or len(value) > 128
+                    or _contains_credentials(value, ()) or value.startswith('/') or '://' in value
                     or not re.fullmatch(r'[a-zA-Z0-9_.:/@-]+', value)):
                 raise ValueError('Invalid replay identity metadata')
 
@@ -56,10 +70,10 @@ class RequestIdentity:
 def _payload(raw, credentials, allowed_ids):
     if not isinstance(raw, str) or len(raw.encode()) > 512_000:
         return None
-    if _SECRET.search(raw) or redact_diagnostic(raw) != raw or any(key and key in raw for key in credentials):
+    if _contains_credentials(raw, credentials):
         return None
     try:
-        result = json.loads(raw)
+        result = json.loads(raw, object_pairs_hook=_unique_object)
         if not isinstance(result, dict) or set(result) != {'translations'}:
             return None
         rows = result['translations']
@@ -74,9 +88,7 @@ def _payload(raw, credentials, allowed_ids):
             return None
         # Scan decoded values too, so escaped credential strings cannot enter the fixture.
         decoded = _canonical(result).decode()
-        if _SECRET.search(decoded) or redact_diagnostic(decoded) != decoded:
-            return None
-        if any(key and key in decoded for key in credentials):
+        if _contains_credentials(decoded, credentials):
             return None
     except (TypeError, ValueError):
         return None
@@ -111,6 +123,11 @@ class ReplayFixtures:
     def record(self, identity, *, origin, raw=None, target_ids=(), credentials=(), usage=None, error=None):
         if origin not in {'synthetic', 'provider_capture'}:
             raise ValueError('Replay origin must be explicit')
+        credentials = tuple(credentials)
+        if any(_contains_credentials(value, credentials)
+               for value in (identity.provider, identity.model_revision,
+                             identity.prompt_revision, identity.source_revision)):
+            raise ValueError('Credential detected in replay identity')
         if error is not None and error not in {'http_402', 'timeout', 'http_error', 'invalid_response', 'cancelled'}:
             raise ValueError('Invalid replay error classification')
         allowed_usage = ('prompt_tokens', 'completion_tokens', 'total_tokens', 'latency_ms')

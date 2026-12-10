@@ -54,3 +54,19 @@ class ReplayFixtureTest(unittest.TestCase):
                                 raw=self.response.replace('Xin chào.', 'x' * 4096))
         with patch('manga_ai.translation.replay_fixture.time.time', return_value=10 + 86_400):
             self.assertIsNone(recorder.replay(self.request, origin='synthetic'))
+
+
+    def test_duplicate_response_keys_and_secrets_in_identity_are_not_recorded(self):
+        marker = 'fixture-private-tag'
+        escaped = ''.join('\\u%04x' % ord(character) for character in marker)
+        raw = ('{"translations":[{"id":"r1","vi":"' + escaped +
+               '","vi":"Visible.","flags":[]}]}')
+        recorder = ReplayFixtures(self.path, keep_dialogue=True)
+        recorder.record(self.request, origin='synthetic', raw=raw,
+                        target_ids=('r1',), credentials=(marker,))
+        self.assertIsNone(recorder.replay(self.request, origin='synthetic'))
+        self.assertNotIn(escaped.encode(), self.path.read_bytes())
+        identity = RequestIdentity.from_request('draft', 'offline', marker, 'p1', 's1', {})
+        with self.assertRaisesRegex(ValueError, 'Credential detected'):
+            ReplayFixtures(self.path).record(identity, origin='synthetic', credentials=(marker,))
+        self.assertNotIn(marker.encode(), self.path.read_bytes())
