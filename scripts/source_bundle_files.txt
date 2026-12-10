@@ -128,6 +128,7 @@ manga_ai/translation/output_integrity.py
 manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
+manga_ai/translation/series_memory.py
 manga_ai/translation/service.py
 manga_ai/translation/shorten.py
 manga_ai/translation/textnorm.py
@@ -280,6 +281,7 @@ tests/test_review_style_ui.js
 tests/test_role_guard.py
 tests/test_save_integrity.js
 tests/test_separator_split.py
+tests/test_series_memory.py
 tests/test_series_styles.js
 tests/test_shadow_color_audit.py
 tests/test_shadow_small_bubble.py
