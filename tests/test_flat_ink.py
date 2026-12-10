@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ from PIL import Image
 
 from manga_ai.clean_layers import protect_opaque_balloons
 from manga_ai.engine_art_draft import render
-from manga_ai.flat_ink import flat_ink_mask
+from manga_ai.flat_ink import flat_ink_mask, refine_clipped_ink
 from manga_ai.io import write_json
 
 
@@ -130,3 +131,122 @@ class FlatInkTests(unittest.TestCase):
             self.assertEqual(result['skipped'], [])
             with Image.open(result['overlay']) as cleaned:
                 self.assertEqual(cleaned.getpixel((117, 160))[3], 255)
+
+    def test_adaptive_proof_recovers_whole_crossing_at_two_resolutions(self):
+        self.draw([(109, 128), (122, 137), (109, 147)], seeded=True)
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                result = self.adaptive_probe(scale)
+                self.assertIsNotNone(result)
+                mask, paper = result
+                self.assertTrue(mask[(137-30)*scale, (122-40)*scale])
+                self.assertFalse(mask[(155-30)*scale, (43-40)*scale])
+                self.assertTrue(np.all(paper == 255))
+
+    def test_p5_is_opt_in_for_each_clean_request(self):
+        from manga_ai.cli import dispatch
+        from manga_ai.engines import _ENGINES
+
+        self.draw([(109, 128), (122, 137), (109, 147)], seeded=True)
+        self.region.update(id='B001', auto_clean=True, clean_method='model_supported_text',
+                           safe=[50, 85, 65, 130])
+        rgba = np.zeros((*self.image.shape[:2], 4), np.uint8)
+        rgba[30:280, 40:200][self.seed > 0] = 255
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'masks').mkdir()
+            Image.fromarray(self.seed).save(root/'masks/B001.png')
+            Image.fromarray(self.image).save(root/'original.png')
+            write_json(root/'manifest.json', {'regions': [self.region]})
+            overlay = root/'overlay.png'
+
+            def render_seed(*args):
+                Image.fromarray(rgba).save(overlay)
+                return {'overlay': str(overlay), 'applied': ['B001'], 'skipped': [], 'blocked': {}}
+
+            request = {'operation': 'run_engine', 'engine_id': 'art_draft',
+                       'manifest': str(root/'manifest.json'),
+                       'mapping': [{'id': 'B001', 'translation': 'Test', 'clean': True}]}
+            engine = replace(_ENGINES['art_draft'], required_models=())
+            with (patch.dict(_ENGINES, art_draft=engine),
+                  patch('manga_ai.engine_art_draft.render', side_effect=render_seed),
+                  patch('manga_ai.flat_ink.detect_heads', return_value=[]) as detect,
+                  patch('manga_ai.flat_ink.refine_clipped_ink', wraps=refine_clipped_ink) as refine):
+                outputs = []
+                for flag in ({}, {'experimental_p5': True}, {}, {'experimental_p5': False}):
+                    detect.reset_mock()
+                    refine.reset_mock()
+                    result = dispatch({**request, **flag})
+                    with Image.open(overlay) as image:
+                        outputs.append((result, image.tobytes()))
+                        alpha = image.getpixel((122, 137))[3]
+                    if flag.get('experimental_p5'):
+                        detect.assert_called_once()
+                        refine.assert_called_once()
+                        self.assertIs(result['experimental_p5'], True)
+                        self.assertNotIn('ink_clipped_ids', result)
+                        self.assertEqual(alpha, 255)
+                    else:
+                        detect.assert_not_called()
+                        refine.assert_not_called()
+                        self.assertNotIn('experimental_p5', result)
+                        self.assertEqual(result['ink_clipped_ids'], ['B001'])
+                        self.assertEqual(result['review_ids'], ['B001'])
+                        self.assertEqual(alpha, 0)
+                self.assertEqual(outputs[0], outputs[2])
+                self.assertEqual(outputs[0], outputs[3])
+                for probe in (refine, detect):
+                    with self.subTest(failing_probe=probe):
+                        probe.side_effect = RuntimeError('unavailable')
+                        result = dispatch({**request, 'experimental_p5': True})
+                        self.assertEqual(result.pop('p5_refinement_errors'), {'B001': 'RuntimeError'})
+                        self.assertTrue(result.pop('experimental_p5'))
+                        with Image.open(overlay) as image:
+                            self.assertEqual((result, image.tobytes()), outputs[0])
+                        probe.side_effect = None
+
+    def test_invalid_p5_requests_fail_before_render(self):
+        from manga_ai.cli import dispatch
+
+        request = {'operation': 'run_engine', 'engine_id': 'art_draft', 'mapping': [],
+                   'manifest': 'unused', 'experimental_p5': True}
+        variants = [{'experimental_p5': value} for value in ('true', 'false', 1, 0, None)]
+        variants.extend([{'engine_id': 'baseline'}, {'engine_id': '1107'}, {'preview': True}])
+        for overrides in variants:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, 'experimental_p5'):
+                dispatch({**request, **overrides})
+
+    def adaptive_probe(self, scale=1, heads=()):
+        from manga_ai.shape_refine import refine_shape
+
+        rgb = cv2.resize(self.image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        region = {**self.region, 'box': [v*scale for v in self.region['box']],
+                  'outline': (np.asarray(self.region['outline'])*scale).tolist()}
+        seed = cv2.resize(self.seed, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST) > 0
+        allowed = np.zeros_like(seed)
+        allowed[(85-30)*scale:(215-30)*scale, (90-40)*scale:(117-40)*scale] = True
+        target = np.zeros((*seed.shape, 4), np.uint8)
+        target[seed] = 255
+        x, y, w, h = region['box']
+        lost = seed & ~allowed & (gray[y:y+h, x:x+w] < 210)
+        measured = refine_shape(gray, region, None, inset=2)
+        return refine_clipped_ink(rgb, gray, region, seed, target, allowed, lost, measured, heads)
+
+    def test_adaptive_proof_rejects_ambiguous_ink_as_a_whole(self):
+        for scenario in ('detached', 'border', 'screentone', 'head', 'unseeded'):
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                self.draw([(109, 128), (122, 137), (109, 147)], seeded=True)
+                heads = ()
+                if scenario == 'detached':
+                    self.draw([(134, 135), (140, 150)], seeded=True)
+                elif scenario == 'border':
+                    self.draw([(122, 137), (195, 155)], seeded=True)
+                elif scenario == 'screentone':
+                    self.image[124:153:2, 104:127] = np.minimum(self.image[124:153:2, 104:127], 230)
+                elif scenario == 'head':
+                    heads = [[119, 130, 35, 40]]
+                elif scenario == 'unseeded':
+                    self.draw([(122, 137), (133, 150)])
+                self.assertIsNone(self.adaptive_probe(heads=heads))

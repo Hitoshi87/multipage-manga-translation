@@ -410,7 +410,10 @@ def _dispatch(request):
         return list_engines()
     if operation == 'run_engine':
         from .engines import run_engine
-        return run_engine(request['engine_id'],request['manifest'],request['mapping'],request.get('cancel'),request.get('preview',False),request.get('engine_version'))
+        return run_engine(
+            request['engine_id'], request['manifest'], request['mapping'], request.get('cancel'),
+            request.get('preview', False), request.get('engine_version'),
+            experimental_p5=request.get('experimental_p5', False))
     if operation == "clean":
         from .engine import render_clean
         return render_clean(request["manifest"], request["mapping"], request.get("cancel"), request.get("preview", False))
