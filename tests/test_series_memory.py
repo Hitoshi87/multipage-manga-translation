@@ -169,3 +169,29 @@ os._exit(27)
             self.assertEqual(recovered.db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
             recovered.invalidate_evidence('e1', 'ocr-r1', **self.change('after-recovery'))
         self.assertNotEqual(self.memory.revision, revision)
+
+
+    def test_legacy_backup_migrates_only_destination(self):
+        old_path = self.path.with_name('legacy-backup.db')
+        with sqlite3.connect(old_path) as legacy:
+            original = SeriesMemory.__new__(SeriesMemory)
+            original.db = legacy
+            original._initialize()
+            old_revision = original.revision
+            self.assertEqual(legacy.execute('PRAGMA user_version').fetchone()[0], 1)
+        original_bytes = old_path.read_bytes()
+        restored_path = old_path.with_name('migrated.db')
+        SeriesMemory.restore(old_path, restored_path)
+        self.assertEqual(old_path.read_bytes(), original_bytes)
+        with SeriesMemory(restored_path) as restored:
+            self.assertNotEqual(restored.revision, old_revision)
+            self.assertEqual(restored.db.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(restored.db.execute('SELECT COUNT(*) FROM retrievals').fetchone()[0], 0)
+
+    def test_corrupt_backup_does_not_create_recovery_destination(self):
+        corrupt = self.path.with_name('damaged.db')
+        corrupt.write_bytes(b'not a sqlite backup')
+        destination = self.path.with_name('discarded.db')
+        with self.assertRaises(sqlite3.DatabaseError):
+            SeriesMemory.restore(corrupt, destination)
+        self.assertFalse(destination.exists())

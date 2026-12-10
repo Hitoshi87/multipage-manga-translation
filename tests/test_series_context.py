@@ -1,8 +1,8 @@
 import unittest
 from unittest.mock import patch
 
-from manga_ai.io import write_json
-from manga_ai.translation import service
+from manga_ai.io import read_json, write_json
+from manga_ai.translation import series_context, service
 from manga_ai.translation.series_memory import Evidence, Fact, MemoryConflict, Position, SeriesMemory
 from tests import test_translation_continuity as fixtures
 
@@ -16,11 +16,14 @@ class SeriesContextTest(unittest.TestCase):
         self.source = service.load(self.project)['pages'][0]['segments'][0]
         self.database = self.root / 'memory.db'
         self.binding = self.root / 'memory-binding.json'
+        position = Position(2, 1, 1)
+        self.reference = series_context.source_reference('project.json', 'page1', first['id'], 1, position, '001')
         write_json(self.binding, {
-            'schema': 1, 'series': 'example', 'edition': 'ja', 'order_revision': 'r1',
-            'sources': {'synthetic-source': {'project': 'project.json', 'segment_id': first['id'], 'page_id': 'page1'}},
+            'schema': 2, 'series': 'example', 'edition': 'ja', 'order_revision': 'r1',
+            'sources': {self.reference: {'project': 'project.json', 'segment_id': first['id'], 'page_id': 'page1',
+                                        'source_page': '001', 'position': [2, 1, 1], 'ordinal': 1}},
             'pages': {
-                page['page_id']: {'position': [2, 1, index], 'source_page': f'{index:03d}',
+                page['page_id']: {'position': [2, 1, index], 'source_page': f'{index:03d}', 'ordinal': index,
                                   'revisions': {row['id']: row['source_revision'] for row in page['segments']}}
                 for index, page in enumerate(pages, 1)
             },
@@ -30,7 +33,7 @@ class SeriesContextTest(unittest.TestCase):
                 return {'operation_id': identifier, 'actor': 'fixture-editor',
                         'expected_revision': store.revision}
             evidence = Evidence('e', 'example', 'ja', Position(2, 1, 1), '001',
-                                self.source['source_revision'], 'r1', 'synthetic-source')
+                                self.source['source_revision'], 'r1', self.reference)
             store.add_evidence(evidence, **operation('evidence'))
             store.propose(Fact('f', 'e', 'term', 'こんにちは', '', 'Xin chào',
                                evidence.position, evidence.position), **operation('propose'))
@@ -107,3 +110,32 @@ class SeriesContextTest(unittest.TestCase):
             service.run_group(self.project, run, group_id)
         self.assertEqual(len(retried), 2)
         self.assertTrue(all('series_memory' not in payload for payload in retried))
+
+
+    def test_binding_fallback_rejects_malformed_and_future_same_text(self):
+        original = read_json(self.binding)
+        malformed = {**original, 'sources': []}
+        later = service.load(self.project)['pages'][2]['segments'][0]
+        service.edit_source(self.project, later['id'], self.source['jp'], verified=True)
+        original['sources'][self.reference].update(page_id='page3', segment_id=later['id'], ordinal=3,
+                                                   source_page='003', position=[2, 1, 3])
+        for binding, status in ((malformed, 'fallback'), (original, 'resolved')):
+            with self.subTest(status=status):
+                write_json(self.binding, binding)
+                run, group = self.prepare()
+                requests = []
+
+                def provider(profile, system, payload):
+                    requests.append(payload)
+                    return fixtures.ContinuityTests.answer(payload)
+                with patch.object(service, 'call_provider', side_effect=provider):
+                    result = service.run_group(self.project, run, group)['data']
+                self.assertTrue(requests)
+                self.assertTrue(all('series_memory' not in payload for payload in requests))
+                self.assertEqual(result['attempts'][-1]['series_memory']['status'], status)
+
+    def test_explicit_off_reuses_existing_profile_revision(self):
+        self.prepare(enabled=False)
+        profile = service.load(self.project)['profiles'][-1]
+        service.save_profile(self.project, {**profile['values'], 'series_memory': False})
+        self.assertEqual(service.load(self.project)['profiles'][-1], profile)

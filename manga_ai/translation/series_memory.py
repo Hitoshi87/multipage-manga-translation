@@ -1,6 +1,6 @@
 """Optional series knowledge store. Project JSON owns translations and editor state."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -8,7 +8,7 @@ import os
 import sqlite3
 import uuid
 
-from ..held_out import is_held_out, protected_pages
+from ..held_out import is_held_out, page_key, protected_pages
 
 
 FACT_TYPES = frozenset({
@@ -118,7 +118,9 @@ class SeriesMemory:
     def _check_schema(connection):
         if connection.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
             raise ValueError('Unsupported Series Memory schema')
-        connection.execute('SELECT revision FROM memory_state WHERE id=1').fetchone()
+        row = connection.execute('SELECT revision FROM memory_state WHERE id=1').fetchone()
+        if not row or not isinstance(row[0], str) or not row[0]:
+            raise ValueError('Invalid Series Memory state')
 
     def _initialize(self):
         self.db.executescript("""
@@ -264,26 +266,37 @@ class SeriesMemory:
 
         return self._change('invalidate', (evidence_id, source_revision), apply=apply, **change)
 
-    def backup(self, destination):
-        destination = Path(destination).resolve()
+    @staticmethod
+    def _copy(source, destination):
         _create_private(destination)
-        target = sqlite3.connect(destination)
         try:
-            self.db.backup(target)
-            self._check_schema(target)
-        finally:
-            target.close()
+            with closing(sqlite3.connect(destination)) as target:
+                source.backup(target)
+        except BaseException:
+            destination.unlink()
+            raise
+
+    def backup(self, destination):
+        self._copy(self.db, Path(destination).resolve())
 
     @classmethod
     def restore(cls, backup, destination):
-        """Recover to a separate file and assign a new cache identity."""
-        with cls(backup) as previous:
-            if previous.db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+        """Validate a read-only backup and recover to a separate cache identity."""
+        destination = Path(destination).resolve()
+        uri = Path(backup).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as previous:
+            if previous.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                 raise ValueError('Series Memory backup failed integrity check')
-            previous.backup(destination)
-        with cls(destination) as restored:
-            with restored.transaction(write=True):
-                restored.db.execute('UPDATE memory_state SET revision=? WHERE id=1', (uuid.uuid4().hex,))
+            if previous.execute('PRAGMA user_version').fetchone()[0] not in (1, SCHEMA_VERSION):
+                raise ValueError('Unsupported Series Memory backup schema')
+            cls._copy(previous, destination)
+        try:
+            with cls(destination) as restored:
+                with restored.transaction(write=True):
+                    restored.db.execute('UPDATE memory_state SET revision=? WHERE id=1', (uuid.uuid4().hex,))
+        except BaseException:
+            destination.unlink()
+            raise
 
     def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None):
         """Return approved exact matches enforceable across the entire target group."""
@@ -333,8 +346,13 @@ class SeriesMemory:
             (scope.series, scope.edition, scope.order_revision, earliest, latest, earliest),
         )
         for row in rows:
-            if (revisions.get(row['source_ref']) == row['source_revision']
-                    and not is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id'])):
+            current = revisions.get(row['source_ref'])
+            if isinstance(current, dict):
+                matches = current == {'revision': row['source_revision'], 'position': row['evidence_position'],
+                                      'page_id': page_key(row['page_id'])}
+            else:
+                matches = current == row['source_revision']
+            if matches and not is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id']):
                 yield row
 
     def candidate_terms(self, scope, target, evidence_revisions, *, limit=64):

@@ -139,6 +139,8 @@ def save_profile(path, profile):
     if 'series_memory' in defaults:
         from .series_context import validate_setting
         validate_setting(defaults['series_memory'])
+        if defaults['series_memory'] is False:
+            defaults.pop('series_memory')
     if 'forbidden_terms' in defaults:
         from .dialogue import is_latin_name
         terms = defaults['forbidden_terms']

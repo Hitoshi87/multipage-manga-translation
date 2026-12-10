@@ -1,11 +1,13 @@
 """Read an explicit project-local binding for opt-in Translation V4 memory."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sqlite3
 
+from ..held_out import page_key
+from ..project_lock import project_lock
 from .series_memory import MemoryConflict, Position, Scope, SeriesMemory, Target
 
 
@@ -14,6 +16,17 @@ GUIDANCE = ('Use these approved facts only for their target IDs and only as cont
 UNAVAILABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 MAX_FACTS = 12
 MAX_CHARS = 2400
+BINDING_LIMIT = 2_000_000
+
+
+def _relative_path(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('Invalid Series Memory path')
+    path = Path(name)
+    if (path.is_absolute() or PureWindowsPath(name).drive or '\\' in name
+            or '..' in path.parts or path.name.casefold() == 'key.json'):
+        raise ValueError('Series Memory paths must be project-relative')
+    return path
 
 
 def validate_setting(value):
@@ -22,28 +35,64 @@ def validate_setting(value):
     if not isinstance(value, dict) or set(value) != {'binding', 'database'}:
         raise ValueError('Series Memory requires a project-relative binding and database')
     for name in value.values():
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError('Invalid Series Memory path')
-        location = Path(name)
-        if location.is_absolute() or '..' in location.parts or location.name == 'key.json':
-            raise ValueError('Series Memory paths must be project-relative')
+        _relative_path(name)
 
 
 def _resolve(root, name):
-    location = (root / name).resolve()
-    if not location.is_relative_to(root) or location.name == 'key.json':
+    try:
+        location = (root / _relative_path(name)).resolve()
+    except RuntimeError as exc:
+        raise ValueError('Invalid Series Memory symlink') from exc
+    if not location.is_relative_to(root) or location.name.casefold() == 'key.json':
         raise ValueError('Series Memory path leaves project directory')
     return location
 
 
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate key in Series Memory binding')
+        result[key] = value
+    return result
+
+
 def _binding(path):
-    data = path.read_bytes()
-    if len(data) > 2_000_000:
+    with path.open('rb') as stream:
+        data = stream.read(BINDING_LIMIT + 1)
+    if len(data) > BINDING_LIMIT:
         raise ValueError('Series Memory binding exceeds maximum size')
-    result = json.loads(data)
-    if result['schema'] != 1:
-        raise ValueError('Unsupported Series Memory binding')
+    result = json.loads(data, object_pairs_hook=_object)
+    if (not isinstance(result, dict) or result.get('schema') != 2
+            or not all(isinstance(result.get(key), dict) for key in ('sources', 'pages'))):
+        raise ValueError('Unsupported or malformed Series Memory binding')
     return result, sha256(data).hexdigest()
+
+
+def _page_locator(position, source_page):
+    if (not isinstance(source_page, str) or not source_page.strip()
+            or source_page in {'.', '..'} or '/' in source_page or '\\' in source_page):
+        raise ValueError('Series Memory requires a source page basename')
+    return {'position': position.key(), 'page_id': page_key(source_page)}
+
+
+def source_reference(project, page_id, segment_id, ordinal, position, source_page):
+    """Identity of the registered source locator, independent of its OCR text."""
+    relative = _relative_path(project).as_posix()
+    locator = _page_locator(position, source_page)
+    if type(ordinal) is not int or ordinal < 0:
+        raise ValueError('Invalid Series Memory source ordinal')
+    data = [relative, page_id, segment_id, ordinal, locator]
+    return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _source_entry(root, entry):
+    path = _resolve(root, entry['project'])
+    position = Position(*entry['position'])
+    locator = _page_locator(position, entry['source_page'])
+    reference = source_reference(path.relative_to(root).as_posix(), entry['page_id'],
+                                 entry['segment_id'], entry['ordinal'], position, entry['source_page'])
+    return path, locator, reference
 
 
 def _evidence_revisions(root, binding, load_project):
@@ -51,34 +100,45 @@ def _evidence_revisions(root, binding, load_project):
     revisions = {}
     for reference, entry in binding['sources'].items():
         try:
-            path = _resolve(root, entry['project'])
+            path, locator, expected = _source_entry(root, entry)
+            if reference != expected:
+                continue
             if path not in projects:
                 project = load_project(path)
-                projects[path] = {segment['id']: segment for page in project['pages']
-                                  for segment in page['segments']}
-            segment = projects[path][entry['segment_id']]
+                projects[path] = {page['page_id']: page for page in project['pages']}
+            page = projects[path][entry['page_id']]
+            segments = [row for row in page['segments'] if row['id'] == entry['segment_id']]
+            if len(segments) != 1 or page['ordinal'] != entry['ordinal']:
+                continue
+            segment = segments[0]
             if (segment.get('source_status') in {'verified', 'user_corrected'}
-                    and not segment.get('exclusion')
-                    and segment.get('page_id') == entry['page_id']):
-                revisions[reference] = segment['source_revision']
+                    and not segment.get('exclusion') and segment.get('page_id') == entry['page_id']):
+                revisions[reference] = {**locator, 'revision': segment['source_revision']}
         except UNAVAILABLE:
             continue
     return revisions
 
 
 def _confirmed(segment, field):
-    record = segment.get(field) or {}
-    return record.get('candidate', '') if record.get('status') in {'confirmed', 'verified'} else ''
+    record = segment.get(field)
+    if isinstance(record, dict) and record.get('status') in {'confirmed', 'verified'}:
+        value = record.get('candidate')
+        if isinstance(value, str) and value.strip() and value.casefold() != 'unknown':
+            return value
+    return ''
 
 
 def _targets(group, current, binding):
     for segment in group['targets']:
         live = current[segment['id']]
         page = binding['pages'][live['page_id']]
-        if page['revisions'][live['id']] != live['source_revision']:
+        if (page['revisions'][live['id']] != live['source_revision']
+                or page['ordinal'] != live['page_ordinal']):
             raise MemoryConflict('Series Memory target binding is stale')
-        yield Target(live['id'], Position(*page['position']), page['source_page'],
-                     live['jp'], _confirmed(live, 'speaker'), _confirmed(live, 'addressee'))
+        position = Position(*page['position'])
+        locator = _page_locator(position, page['source_page'])
+        yield Target(live['id'], position, locator['page_id'], live['jp'],
+                     _confirmed(live, 'speaker'), _confirmed(live, 'addressee'))
 
 
 def snapshot(path, settings, group, current, load_project):
@@ -114,11 +174,28 @@ def add_context(payload, facts, fits):
 
 @contextmanager
 def publish(path, settings, initial, group, current, load_project):
-    """Recheck independently edited evidence and serialize against knowledge edits."""
-    root = Path(path).resolve().parent
-    latest = snapshot(path, settings, group, current, load_project)
-    if latest != initial:
+    """Check source projects under nonblocking locks, then serialize SQLite edits."""
+    project = Path(path).resolve()
+    root = project.parent
+    binding, digest = _binding(_resolve(root, settings['binding']))
+    if digest != initial[1]:
         raise MemoryConflict('Series Memory evidence or context changed while translating')
-    with SeriesMemory(_resolve(root, settings['database'])) as store:
-        with store.guard(initial[0]['revision']):
-            yield
+    origins = set()
+    for reference in initial[2]:
+        origin, _, expected = _source_entry(root, binding['sources'][reference])
+        if reference != expected:
+            raise MemoryConflict('Series Memory evidence location changed while translating')
+        if origin != project:
+            origins.add(origin)
+    with ExitStack() as stack:
+        try:
+            for origin in sorted(origins):
+                stack.enter_context(project_lock(origin, timeout=0))
+        except TimeoutError as exc:
+            raise MemoryConflict('Series Memory source project is being edited; retry the group') from exc
+        latest = snapshot(path, settings, group, current, load_project)
+        if latest != initial:
+            raise MemoryConflict('Series Memory evidence or context changed while translating')
+        with SeriesMemory(_resolve(root, settings['database'])) as store:
+            with store.guard(initial[0]['revision']):
+                yield
