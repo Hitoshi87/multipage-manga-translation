@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from ..io import read_json, write_json, validate_manifest
 from ..runtime.resources import sha256_file
 from .contracts import envelope
-from .evidence import normalize, revision, SENTINELS
+from .evidence import classify_ocr_diff, is_sentinel, normalize, revision, SENTINELS, valid_visual_ocr, visual_ocr_status
 from .prompts import compose
 from .qa import validate_response
 
@@ -392,24 +392,235 @@ def visual_ocr_batch(path, page_ids, cancel=None):
     return _visual_ocr(path, page_ids, cancel)
 
 
-def _needs_visual_ocr(segment):
+_VISION_NUM_OR_NAME_RE = re.compile(
+    r'[0-9]|[一二三四五六七八九十百千万億〇零]+(?:円|年|月|日|分|時|人|個|割)|'
+    r'[\u3400-\u9fff]{4,}|[\u3400-\u9fff]{2,4}(?:さん|さま|様|君|ちゃん|先生)'
+)
+_VISION_OCR_ARTIFACT_RE = re.compile(r'[\ufffd@#$%^*_=\\|<>{}\[\]]')
+_VISION_KANJI_RE = re.compile(r'[\u3400-\u9fff]')
+
+
+def visual_ocr_reason(segment):
+    """Return the principled local OCR risk reason for visual crop inspection, or None.
+
+    Never retries human-verified, user-corrected or excluded sources, and never
+    blindly flags every Baberu segment when SP1 skips Tesseract (raw_ocr sentinel).
+    """
     if segment.get('source_status') in ('verified', 'user_corrected', 'excluded'):
-        return False
+        return None
     jp = unicodedata.normalize('NFKC', segment.get('jp') or '').strip()
     raw = unicodedata.normalize('NFKC', segment.get('raw_ocr') or '').strip()
-    if not jp or jp in SENTINELS:
-        return True
-    if re.search(r'[0-9]|[一二三四五六七八九十百千万億〇零]+(?:円|年|月|日|分|時|人|個|割)|'
-                 r'[\u3400-\u9fff]{4,}|[\u3400-\u9fff]{2,4}(?:さん|さま|様|君|ちゃん|先生)', jp):
-        return True
-    if raw and raw not in SENTINELS:
-        raw = ''.join(c for c in raw if c.isalnum())
-        text = ''.join(c for c in jp if c.isalnum())
+    if is_sentinel(jp):
+        return 'empty_or_sentinel'
+    if _VISION_NUM_OR_NAME_RE.search(jp):
+        return 'num_kanji_or_name'
+    if _VISION_OCR_ARTIFACT_RE.search(jp):
+        return 'ocr_artifact_char'
+    alnum = ''.join(c for c in jp if c.isalnum())
+    if len(alnum) >= 36 and len(_VISION_KANJI_RE.findall(alnum)) >= 8:
+        return 'long_dense_kanji'
+    if not is_sentinel(raw):
+        raw_clean = ''.join(c for c in raw if c.isalnum())
         prefix = re.match(r'^[ァ-ヺー]{2,}', jp)
-        if raw and prefix and prefix.group() not in raw:
-            return True
-        return min(len(raw), len(text)) >= 3 and SequenceMatcher(None, raw, text).ratio() < .65
-    return (segment.get('source_provenance') or {}).get('based_on') == 'baberu'
+        if raw_clean and prefix and prefix.group() not in raw_clean:
+            return 'raw_katakana_prefix'
+        if min(len(raw_clean), len(alnum)) >= 3 and SequenceMatcher(None, raw_clean, alnum).ratio() < .65:
+            return 'raw_disagreement'
+    return None
+
+
+def _needs_visual_ocr(segment):
+    return visual_ocr_reason(segment) is not None
+
+
+def audit_ocr_sources(path, page_ids=None):
+    """Read-only OCR audit across manifest -> segment.jp/provenance -> visual_ocr -> prompt payload.
+
+    Reports vision eligibility, actual uncached Vision batch requests, and
+    prompt OCR payload size as three strictly separate metrics (0 API calls).
+    """
+    from collections import Counter
+    import math
+    from .grouping import payload_for_group, snapshot
+    from .vision import MAX_DETAIL_CROPS, MAX_PAGES
+
+    state = load(path)
+    profile_rev = state['profiles'][-1]['revision'] if state.get('profiles') else None
+    pages = state.get('pages', [])
+    if page_ids is not None:
+        wanted = set(page_ids)
+        pages = [p for p in pages if p['page_id'] in wanted]
+
+    referenced = {
+        target['id']
+        for run in state.get('runs', [])
+        for group in run.get('groups', [])
+        for target in group.get('targets', []) + group.get('context', [])
+    }
+
+    reasons_counter = Counter()
+    diff_counter = Counter()
+    issue_counter = Counter()
+    items = []
+
+    total_segments = 0
+    eligible_segments = 0
+    skipped_verified_or_edited = 0
+    skipped_excluded = 0
+    uncached_eligible = 0
+    uncached_by_page = []
+
+    ready_for_prompt = 0
+    prompt_with_alt = 0
+    prompt_sentinel_alt = 0
+    prompt_with_valid_vis = 0
+    prompt_stale_vis_blocked = 0
+    prompt_ocr_chars = 0
+
+    for page in pages:
+        page_id = page['page_id']
+        manifest_path = Path(page['manifest'])
+        image_path = manifest_path.parent / 'original.png'
+        image_ok = bool(page.get('image_digest') and image_path.is_file() and sha256_file(image_path) == page.get('image_digest'))
+        manifest_regions = {}
+        manifest_ok = manifest_path.is_file()
+        if manifest_ok:
+            try:
+                m_data = read_json(manifest_path)
+                manifest_regions = {r['id']: r for r in m_data.get('regions', [])}
+            except (OSError, ValueError):
+                manifest_ok = False
+
+        page_referenced = any(s['id'] in referenced for s in page['segments'])
+        page_uncached = 0
+
+        for seg in page['segments']:
+            total_segments += 1
+            issues = []
+            if not manifest_ok:
+                issues.append('missing_manifest')
+            if not image_ok:
+                issues.append('image_digest_mismatch')
+
+            m_reg = manifest_regions.get(seg['region_id'])
+            m_box = m_reg.get('box') if isinstance(m_reg, dict) else None
+            if manifest_ok and m_reg is None:
+                issues.append('missing_manifest_region')
+            if m_box is not None and isinstance(seg.get('box'), list) and list(m_box) != list(seg['box']):
+                issues.append('crop_geometry_mismatch')
+
+            prov = seg.get('source_provenance')
+            if not isinstance(prov, dict) or not prov.get('based_on'):
+                issues.append('missing_source_provenance')
+
+            jp = seg.get('jp')
+            if isinstance(jp, str) and seg.get('source_revision') != revision(jp):
+                issues.append('source_revision_mismatch')
+
+            status = seg.get('source_status', 'unreviewed')
+            if status in ('verified', 'user_corrected'):
+                skipped_verified_or_edited += 1
+            elif status == 'excluded':
+                skipped_excluded += 1
+
+            v_reason = visual_ocr_reason(seg)
+            if v_reason is not None:
+                eligible_segments += 1
+                reasons_counter[v_reason] += 1
+
+            v_check = visual_ocr_status(seg, page=page, manifest_box=m_box)
+            if v_check['present']:
+                if v_check['diff_kind']:
+                    diff_counter[v_check['diff_kind']] += 1
+                if not v_check['valid']:
+                    issues.extend(v_check['reasons'])
+
+            cached_profile_match = (
+                v_check['valid']
+                and (seg.get('visual_ocr') or {}).get('profile_revision') == profile_rev
+            )
+            if v_reason is not None and not page_referenced and not cached_profile_match:
+                uncached_eligible += 1
+                page_uncached += 1
+
+            # Inspect what actually enters the translation prompt payload
+            in_prompt_alt = False
+            in_prompt_vis = False
+            if jp and status != 'excluded':
+                ready_for_prompt += 1
+                snap = snapshot(seg, segment_version, page=page)
+                pl = payload_for_group({'targets': [snap], 'context': []})['segments'][0]
+                prompt_ocr_chars += len(json.dumps(pl, ensure_ascii=False))
+                if 'ocr_alternative' in pl:
+                    prompt_with_alt += 1
+                    in_prompt_alt = True
+                    if is_sentinel(pl['ocr_alternative'].get('text')):
+                        prompt_sentinel_alt += 1
+                if 'independent_visual_transcription' in pl:
+                    prompt_with_valid_vis += 1
+                    in_prompt_vis = True
+                elif v_check['present'] and not v_check['valid']:
+                    prompt_stale_vis_blocked += 1
+
+            for iss in issues:
+                issue_counter[iss] += 1
+
+            items.append({
+                'page_id': page_id,
+                'region_id': seg['region_id'],
+                'segment_id': seg['id'],
+                'source_status': status,
+                'source_provenance': prov,
+                'jp': jp,
+                'manifest_source': m_reg.get('source') if isinstance(m_reg, dict) else None,
+                'vision_eligible': v_reason is not None,
+                'vision_reason': v_reason,
+                'visual_ocr_present': v_check['present'],
+                'visual_ocr_valid': v_check['valid'],
+                'visual_ocr_diff_kind': v_check['diff_kind'],
+                'prompt_has_ocr_alternative': in_prompt_alt,
+                'prompt_has_visual_ocr': in_prompt_vis,
+                'issues': issues,
+            })
+
+        if page_uncached > 0:
+            uncached_by_page.append(page_uncached)
+
+    # Estimate actual Vision API requests using the 4-page window / 8-crop batch cap
+    estimated_requests = 0
+    for idx in range(0, len(uncached_by_page), MAX_PAGES):
+        window_crops = sum(uncached_by_page[idx:idx + MAX_PAGES])
+        if window_crops > 0:
+            estimated_requests += math.ceil(window_crops / MAX_DETAIL_CROPS)
+
+    return envelope('ocr_audit', 'completed', {
+        'pages_audited': len(pages),
+        'vision_eligibility': {
+            'total_segments': total_segments,
+            'eligible_segments': eligible_segments,
+            'eligible_rate': round(eligible_segments / total_segments, 4) if total_segments else 0.0,
+            'by_reason': dict(reasons_counter),
+            'skipped_verified_or_edited': skipped_verified_or_edited,
+            'skipped_excluded': skipped_excluded,
+        },
+        'vision_requests': {
+            'uncached_eligible_segments': uncached_eligible,
+            'estimated_batch_requests': estimated_requests,
+            'max_crops_per_request': MAX_DETAIL_CROPS,
+            'max_pages_per_window': MAX_PAGES,
+        },
+        'prompt_payload_ocr': {
+            'segments_ready_for_prompt': ready_for_prompt,
+            'with_ocr_alternative': prompt_with_alt,
+            'sentinel_ocr_alternatives': prompt_sentinel_alt,
+            'with_valid_visual_ocr': prompt_with_valid_vis,
+            'stale_visual_ocr_blocked': prompt_stale_vis_blocked,
+            'total_prompt_ocr_chars': prompt_ocr_chars,
+        },
+        'visual_diff_kinds': dict(diff_counter),
+        'issues_summary': dict(issue_counter),
+        'items': items,
+    })
 
 
 def _visual_ocr_rows(raw, targets):
@@ -455,18 +666,27 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
     referenced = {target['id'] for run in state['runs'] for group in run.get('groups', [])
                   for target in group.get('targets', []) + group.get('context', [])}
     eligible = []
+    manifest_boxes_by_page = {}
     for name in page_ids:
         page = pages[name]
         if any(segment['id'] in referenced for segment in page['segments']):
             if page_id is not None:
                 return result('completed', done=True, skipped='run_already_references_page')
             continue
+        manifest_path = Path(page['manifest'])
+        if manifest_path.is_file():
+            m = validate_manifest(read_json(manifest_path))
+            manifest_boxes_by_page[name] = {r['id']: r['box'] for r in m.get('regions', [])}
+        m_boxes = manifest_boxes_by_page.get(name, {})
         for segment in page['segments']:
             if not _needs_visual_ocr(segment):
                 continue
+            m_box = m_boxes.get(segment['region_id'])
+            if m_box is not None and segment.get('box') is not None and list(m_box) != list(segment['box']):
+                raise ValueError('Vùng crop trong manifest đã thay đổi; cần index lại')
             cached = segment.get('visual_ocr') or {}
-            if (cached.get('based_on_revision') == segment.get('source_revision') and
-                    cached.get('image_digest') == page.get('image_digest') and cached.get('profile_revision') == profile['revision']):
+            v_check = visual_ocr_status(segment, page=page, manifest_box=m_box)
+            if v_check['valid'] and cached.get('profile_revision') == profile['revision']:
                 continue
             eligible.append(segment)
     if not eligible:
@@ -523,7 +743,8 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
         text = row['main_text'].strip()
         segment['visual_ocr'] = {'main_text':text,'uncertain':row['uncertain'] or not text or len(valid)!=len(readings),
             'furigana':valid,'status':'proposed','origin':'independent_vision_crop','based_on_revision':segment['source_revision'],
-            'image_digest':page['image_digest'],'profile_revision':profile['revision']}
+            'image_digest':page['image_digest'],'profile_revision':profile['revision'],
+            **({'box': list(segment['box'])} if isinstance(segment.get('box'), list) and len(segment['box']) == 4 else {})}
     save(path,latest)
     return result('review_required', done=len(eligible)==len(targets), attempted=len(targets),
                   attempted_by_page=dict(Counter(item['page_id'] for item in plan)), verified=False, metadata=meta)
@@ -555,9 +776,10 @@ def prepare(path):
     settings=profile['values'];system=compose(settings)
     # Blocked segments retain their place, but never become model input.
     ready = [s for s in segments if s['jp'] and s.get('source_status') != 'excluded']
+    pages_by_id = {p['page_id']: p for p in state['pages']}
     groups=build_groups(ready,version=segment_version,system=system,group_size=int(settings['group_size']),
                         context_segments=int(settings.get('context_segments',2)),max_input_chars=int(settings.get('max_input_chars',24000)),
-                        max_pages=4)
+                        max_pages=4,pages_by_id=pages_by_id)
     run = {'id':'run_'+uuid.uuid4().hex, 'profile_revision':profile['revision'], 'created_at':now(),
            'translation_quality_version':4,
            'compiled_system':system, 'compiled_system_revision':digest(system), 'grouping_version':'quote_links_v1',
@@ -645,13 +867,14 @@ def prepare_stream(path, max_page_ordinal):
         while index<len(ready) and ready[index]['id'] not in known:
             index+=1
         new=ready[start:index]
+        pages_by_id = {p['page_id']: p for p in state['pages']}
         run['groups'].extend(build_groups(new,version=segment_version,system=run['compiled_system'],
             group_size=int(settings['group_size']),context_segments=int(settings.get('context_segments',2)),
             max_input_chars=int(settings.get('max_input_chars',24000)),
             max_pages=MAX_PAGES,
             # Quote detection reaches farther back than the ordinary context
             # window, but selected context remains bounded by input limits.
-            prior_context=ready[max(0,start-16):start]))
+            prior_context=ready[max(0,start-16):start],pages_by_id=pages_by_id))
     run['blocked_ids']=blocked;run['max_page_ordinal']=max_page_ordinal
     save(path,state)
     return envelope('prepare','review_required' if blocked else 'completed',run,job_id=run['id'])
@@ -936,9 +1159,10 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             if target.get('source_status') not in ('verified','user_corrected') and re.search(r'[0-9０-９]',target['jp']):
                 row.setdefault('_qa_warnings',[]).append('numeric_source_unverified')
                 if 'needs_review' not in row['flags']:row['flags'].append('needs_review')
-            alternative=target.get('visual_ocr') or {}
+            pages_by_id = {p['page_id']: p for p in state['pages']}
+            alternative = valid_visual_ocr(target, page=pages_by_id.get(target.get('page_id')))
             if alternative and (alternative.get('uncertain') or
-                                alternative.get('main_text') and content(alternative['main_text'])!=content(target['jp'])):
+                                (alternative.get('main_text') and classify_ocr_diff(target['jp'], alternative['main_text']) == 'substantive')):
                 for flag in ('ocr_suspect','needs_review'):
                     if flag not in row['flags']:row['flags'].append(flag)
         unresolved={key for link in group.get('unresolved_quote_links',[]) for key in (link['source_id'],link['quote_id'])}
@@ -951,7 +1175,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         if mode!='off':
             for target,row in zip(group['targets'],rows):
                 evidence=row.get('source_evidence')
-                if evidence and content(evidence['main_text'])!=content(target['jp']):
+                if evidence and classify_ocr_diff(target['jp'], evidence['main_text']) == 'substantive':
                     for flag in ('ocr_suspect','needs_review'):
                         if flag not in row['flags']:row['flags'].append(flag)
         if mode!='off' and any(sha256_file(item['image_path'])!=item['image_sha256'] for item in plan):

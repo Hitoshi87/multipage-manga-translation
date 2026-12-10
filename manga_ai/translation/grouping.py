@@ -4,16 +4,22 @@ import re
 import unicodedata
 import uuid
 
+from .evidence import is_sentinel, valid_visual_ocr
 
-def snapshot(segment, version):
+
+def snapshot(segment, version, *, page=None):
     result={'id':segment['id'], 'jp':segment['jp'], 'source_revision':segment['source_revision'],
             'segment_version':version(segment), 'source_status':segment.get('source_status','unreviewed'),
             'source_provenance':segment.get('source_provenance'), 'ocr_evidence':segment.get('ocr_evidence'), 'page_id':segment['page_id'],
             'panel_id':segment.get('panel_id'), 'panel_status':segment.get('panel_status','unknown')}
+    if segment.get('box') is not None:
+        result['box'] = list(segment['box'])
     if segment.get('ruby'):result['ruby']=segment['ruby']
-    if segment.get('visual_ocr'):result['visual_ocr']=segment['visual_ocr']
+    visual = valid_visual_ocr(segment, page=page)
+    if visual:result['visual_ocr']=visual
     raw=segment.get('raw_ocr')
-    if isinstance(raw,str) and raw.strip() and raw.strip()!=segment['jp'].strip():
+    if (segment.get('source_status') not in ('verified', 'user_corrected')
+            and not is_sentinel(raw) and raw.strip()!=segment['jp'].strip()):
         result['ocr_alternative']={'text':raw, 'status':'unverified',
                                    'origin':(segment.get('ocr_evidence') or {}).get('origin','unknown')}
     return result
@@ -25,9 +31,13 @@ def payload_for_group(group):
                 'raw_ocr_evidence':t.get('ocr_evidence'), 'source_provenance':t.get('source_provenance'), 'page_id':t.get('page_id'),
                 'panel_id':t.get('panel_id'), 'panel_status':t.get('panel_status','unknown')}
         if t.get('ruby'):result['furigana']=t['ruby']
-        if t.get('visual_ocr',{}).get('main_text'):
-            result['independent_visual_transcription']=t['visual_ocr']
-        if t.get('ocr_alternative'):result['ocr_alternative']=t['ocr_alternative']
+        visual = valid_visual_ocr(t)
+        if visual and visual.get('main_text'):
+            result['independent_visual_transcription']=visual
+        alt = t.get('ocr_alternative')
+        if (isinstance(alt, dict) and not is_sentinel(alt.get('text'))
+                and t.get('source_status') not in ('verified', 'user_corrected')):
+            result['ocr_alternative']=alt
         return result
     result={'task':{'source_language':'ja','target_language':'vi','target_ids':[t['id'] for t in group['targets']]},
             'context_only':[semantic(t) for t in group['context']],
@@ -121,7 +131,10 @@ def _quote_links(ready):
     return links
 
 
-def build_groups(ready, *, version, system, group_size, context_segments, max_input_chars, max_pages=None, prior_context=()):
+def build_groups(ready, *, version, system, group_size, context_segments, max_input_chars, max_pages=None, prior_context=(), pages_by_id=None):
+    def snap(item):
+        page = pages_by_id.get(item.get('page_id')) if pages_by_id else None
+        return snapshot(item, version, page=page)
     links=_quote_links(ready)
     cross_links=[]
     if prior_context:
@@ -132,7 +145,7 @@ def build_groups(ready, *, version, system, group_size, context_segments, max_in
     groups=[];offset=0
     while offset < len(ready):
         before=(list(prior_context)+ready[max(0,offset-context_segments):offset])[-context_segments:] if context_segments else []
-        context=[snapshot(s,version) for s in before]
+        context=[snap(s) for s in before]
         targets=[];chosen=None
         end=min(len(ready),offset+group_size)
         # Keep a local quoted phrase and its source together if the bounded
@@ -141,7 +154,7 @@ def build_groups(ready, *, version, system, group_size, context_segments, max_in
             if offset<=start<end<=finish and finish-offset<group_size+12:end=finish+1
         for item in ready[offset:end]:
             if max_pages and len({s['page_id'] for s in targets}|{item['page_id']})>max_pages:break
-            trial=targets+[snapshot(item,version)];remaining=context[:]
+            trial=targets+[snap(item)];remaining=context[:]
             while remaining and input_chars(system,{'targets':trial,'context':remaining})>max_input_chars:
                 remaining.pop(0)
             length=input_chars(system,{'targets':trial,'context':remaining})
@@ -165,7 +178,7 @@ def build_groups(ready, *, version, system, group_size, context_segments, max_in
             original=next((s for s in prior_context if s['id']==source_id),None)
             if original is None:
                 continue
-            candidate=[snapshot(original,version)]+chosen['context']
+            candidate=[snap(original)]+chosen['context']
             trial={**chosen,'context':candidate}
             if input_chars(system,trial)<=max_input_chars:
                 chosen['context']=candidate

@@ -1,5 +1,7 @@
 """Normalize OCR without inventing speaker attribution or OCR confidence."""
 import hashlib
+import re
+import unicodedata
 import uuid
 
 SENTINELS = frozenset(('[OCR chưa đọc được]', '[AI tìm thấy chữ — cần kiểm tra]', 'Vùng thủ công'))
@@ -7,6 +9,80 @@ SENTINELS = frozenset(('[OCR chưa đọc được]', '[AI tìm thấy chữ —
 
 def revision(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def is_sentinel(text):
+    return not isinstance(text, str) or not text.strip() or text.strip() in SENTINELS
+
+
+def classify_ocr_diff(primary_text, alternative_text):
+    """Distinguish formatting/punctuation differences from substantive OCR disagreement.
+
+    Never mutates either input; raw texts remain intact for audit.
+    """
+    a = primary_text if isinstance(primary_text, str) else ''
+    b = alternative_text if isinstance(alternative_text, str) else ''
+    if a == b:
+        return 'exact'
+    norm_a = re.sub(r'[\s\u3000]+', '', unicodedata.normalize('NFKC', a))
+    norm_b = re.sub(r'[\s\u3000]+', '', unicodedata.normalize('NFKC', b))
+    if norm_a == norm_b:
+        return 'formatting_only'
+    alnum_a = ''.join(c for c in norm_a if c.isalnum())
+    alnum_b = ''.join(c for c in norm_b if c.isalnum())
+    if alnum_a == alnum_b:
+        return 'punctuation_only'
+    return 'substantive'
+
+
+def visual_ocr_status(segment, *, page=None, manifest_box=None, require_crop_geometry=False):
+    """Verify source_revision, image_digest, crop geometry and provenance for visual_ocr."""
+    visual = segment.get('visual_ocr') if isinstance(segment, dict) else None
+    if not isinstance(visual, dict):
+        return {'present': False, 'valid': False, 'reasons': [], 'diff_kind': None}
+    reasons = []
+    if visual.get('status') != 'proposed':
+        reasons.append('invalid_visual_status')
+    if not isinstance(visual.get('origin'), str) or not visual.get('origin').strip():
+        reasons.append('missing_visual_provenance')
+    if visual.get('based_on_revision') != segment.get('source_revision'):
+        reasons.append('stale_source_revision')
+    if page is not None:
+        page_digest = page.get('image_digest')
+        if not page_digest or visual.get('image_digest') != page_digest:
+            reasons.append('stale_image_digest')
+    elif not visual.get('image_digest'):
+        reasons.append('missing_image_digest')
+
+    seg_box = segment.get('box')
+    vis_box = visual.get('box')
+    if vis_box is not None:
+        if (not isinstance(vis_box, list) or len(vis_box) != 4
+                or (isinstance(seg_box, list) and list(vis_box) != list(seg_box))):
+            reasons.append('stale_crop_geometry')
+    elif require_crop_geometry:
+        reasons.append('missing_crop_geometry')
+
+    if manifest_box is not None and isinstance(seg_box, list) and list(manifest_box) != list(seg_box):
+        reasons.append('manifest_crop_mismatch')
+
+    diff_kind = None
+    main_text = visual.get('main_text')
+    if isinstance(main_text, str) and isinstance(segment.get('jp'), str):
+        diff_kind = classify_ocr_diff(segment['jp'], main_text)
+    return {'present': True, 'valid': not reasons, 'reasons': reasons, 'diff_kind': diff_kind}
+
+
+def valid_visual_ocr(segment, *, page=None, manifest_box=None, require_crop_geometry=False):
+    check = visual_ocr_status(
+        segment,
+        page=page,
+        manifest_box=manifest_box,
+        require_crop_geometry=require_crop_geometry,
+    )
+    if check['present'] and check['valid']:
+        return segment['visual_ocr']
+    return None
 
 
 def normalize(manifest, page_id):

@@ -251,6 +251,8 @@ def _dispatch(request):
             return service.visual_ocr_page(request['project'],request['page_id'],request.get('cancel'))
         if action == 'visual_ocr_batch':
             return service.visual_ocr_batch(request['project'], request['page_ids'], request.get('cancel'))
+        if action == 'audit_ocr':
+            return service.audit_ocr_sources(request['project'], request.get('page_ids'))
         if action == 'verify_page':
             return service.verify_page(request['manifest'], request['snapshot'])
         if action == 'verify_jpeg':
