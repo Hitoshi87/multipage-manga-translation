@@ -156,7 +156,20 @@ class PostOvernightIntegrationTest(unittest.TestCase):
             result = self.bridge('run_group', run_id=run['id'], group_id=group['id'])['data']
             self.assertEqual(result['status'], 'completed')
             self.assertEqual(service.dialogue_review_status(result), 'completed')
-            self.assertEqual(self.bridge('output_inspect', **fields)['state'], 'ready')
+            ready = self.bridge('output_inspect', **fields)
+            self.assertEqual(ready['state'], 'ready')
+            with SeriesMemory(self.database) as store:
+                memory_revision = store.revision
+            page = next(page for page in service.load(self.project)['pages'] if page['page_id'] == target['page_id'])
+            region = next(row['region_id'] for row in page['segments'] if row['id'] == target['id'])
+            decision = dispatch({'operation': 'feedback_apply_decision', 'project': str(self.project),
+                                 'decision': {'intent': 'record_only', 'reviewer': 'test-fixture',
+                                              'candidate_id': 'wire-check', 'run_id': run['id'],
+                                              'segment_id': target['id'], 'region_id': region}})
+            self.assertTrue(decision['applied'])
+            self.assertEqual(self.bridge('output_inspect', **fields)['revision'], ready['revision'])
+            with SeriesMemory(self.database) as store:
+                self.assertEqual(store.revision, memory_revision)
             # Completed group resumes without dispatching another provider call.
             self.bridge('run_group', run_id=run['id'], group_id=group['id'])
         self.assertEqual(len(requests), 2)

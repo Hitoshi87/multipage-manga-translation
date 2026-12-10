@@ -93,3 +93,22 @@ class LocalProviderTest(unittest.TestCase):
             group = service.run_group(self.project, run['id'], run['groups'][0]['id'])['data']
             self.assertEqual(group['status'], 'completed')
             self.assertEqual(group['attempts'][-1]['backend'], 'local_openai_compatible')
+
+
+    def test_timeout_and_invalid_response_do_not_use_cloud(self):
+        with patch('manga_ai.translation.local_provider.HTTPConnection') as connect, \
+                patch.object(providers, 'urlopen', side_effect=AssertionError('Unexpected cloud request')):
+            timed_out = self.response()
+            timed_out.read1.side_effect = TimeoutError
+            connect.return_value.getresponse.side_effect = [timed_out, self.response(b'{"choices":')]
+            with self.assertRaises(providers.ProviderTimeoutError):
+                providers.call(self.profile, 'system', {'segments': []})
+            with self.assertRaises(providers.ProviderJSONError):
+                providers.call(self.profile, 'system', {'segments': []})
+            self.assertEqual(connect.call_count, 2)
+
+    def test_character_budget_rejects_before_opening_connection(self):
+        with patch('manga_ai.translation.local_provider.HTTPConnection') as connect:
+            with self.assertRaisesRegex(ValueError, 'character budget'):
+                providers.call({**self.profile, 'max_input_chars': 20}, 's' * 21, {})
+            connect.assert_not_called()
