@@ -1,5 +1,7 @@
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -143,3 +145,27 @@ class SeriesMemoryTest(unittest.TestCase):
         self.assertEqual(snapshot['revision'], before)
         self.assertEqual({row['id']: row['target_ids'] for row in snapshot['facts']},
                          {'older': ['first'], 'newer': ['second']})
+
+
+    def test_worker_exit_before_commit_preserves_last_verified_revision(self):
+        self.memory.add_evidence(evidence(), **self.change('source'))
+        revision = self.memory.revision
+        worker = """
+import os
+import sqlite3
+import sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute('BEGIN IMMEDIATE')
+db.execute("UPDATE memory_state SET revision='not-committed'")
+db.execute("UPDATE evidence SET active=0")
+os._exit(27)
+"""
+        exited = subprocess.run([sys.executable, '-I', '-c', worker, str(self.path)],
+                                timeout=10, check=False)
+        self.assertEqual(exited.returncode, 27)
+        with SeriesMemory(self.path) as recovered:
+            self.assertEqual(recovered.revision, revision)
+            self.assertEqual(recovered.db.execute('SELECT active FROM evidence').fetchone()[0], 1)
+            self.assertEqual(recovered.db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+            recovered.invalidate_evidence('e1', 'ocr-r1', **self.change('after-recovery'))
+        self.assertNotEqual(self.memory.revision, revision)
