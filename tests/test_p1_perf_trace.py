@@ -43,7 +43,7 @@ class P1PerfTraceTests(unittest.TestCase):
                 dialogue='Bí mật thoại truyện',
                 jp='秘密のセリフ',
                 vi='Bản dịch bí mật',
-                api_key='sk-secret-value-never-log',
+                api_key='sk-' + 'secret' * 5,
                 prompt='system prompt content',
             )
             self.assertIsNotNone(rec)

@@ -139,16 +139,16 @@ def _dispatch(request):
     if isinstance(operation, str) and operation.startswith('feedback_'):
         from . import feedback_importer
         if operation == 'feedback_discover':
-            held_out = feedback_importer.load_held_out_pages(
-                request.get('held_out_path') or feedback_importer.DEFAULT_EVAL_PAGES_PATH
-            )
+            held_out = feedback_importer.protected_pages(path=request.get('held_out_path'))
             if request.get('batch_path'):
                 batch = read_json(request['batch_path'])
                 return {
                     'schema': 1,
                     'source': str(request['batch_path']),
-                    'candidates': list(batch.get('candidates') or []),
-                    'conflicts': list(batch.get('conflicts') or []),
+                    'candidates': [feedback_importer.classify_cached_item(item, held_out)
+                                  for item in batch.get('candidates') or []],
+                    'conflicts': [feedback_importer.classify_cached_item(item, held_out)
+                                  for item in batch.get('conflicts') or []],
                     'summary': batch.get('summary') or {
                         'candidate_queue': len(batch.get('candidates') or []),
                         'conflict_queue': len(batch.get('conflicts') or []),

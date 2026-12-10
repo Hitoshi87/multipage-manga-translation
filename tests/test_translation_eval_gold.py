@@ -81,7 +81,7 @@ class GoldBenchmarkTest(unittest.TestCase):
             service.index_page(project, manifest, "050.jpg", 50)
             write_json(repo / "tools/eval_pages.json", {"31": ["050"]})
             write_json(repo / "tools/verified_names.json", {"verified_names": [
-                {"jp": "京", "furigana": "みやこ", "name": "Miyako"}
+                {"jp": "京", "furigana": "みやこ", "name": "Miyako", "vol": 31, "page": "005", "id": "B002"}
             ]})
             write_json(repo / "tools/out/style_bank.json", {"choppy": [
                 {"old": "Tôi, cũng, không biết.", "new": "Tôi cũng không biết."}
@@ -92,6 +92,12 @@ class GoldBenchmarkTest(unittest.TestCase):
                 ]}] if vol == 31 else []
                 write_json(repo / f"work/chef{vol}_image_compare_20261209/job-edit.json", edits)
 
+            write_json(repo / "work/chef31_dialogue_polish_20261209/job-edit.json", [
+                {"page":"005", "edits":[{"id":"B001","old":"Tôi, cũng, không biết.",
+                                         "after":"Tôi cũng không biết.","reason":"phẩy vụn"}]}])
+            path = repo / "work/chef31_image_compare_20261209/job-edit.json"
+            write_json(path, read_json(path) + [{"page":"005", "manifest":"unused", "edits":[
+                {"id":"B002","old":"X","after":"Miyako","reason":"tên riêng"}]}])
             payloads = []
 
             def respond(request, timeout):

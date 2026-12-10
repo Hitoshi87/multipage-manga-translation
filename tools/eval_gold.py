@@ -4,7 +4,7 @@ The default reads saved project results. Use --live on each pipeline version for
 a controlled rerun of the same sample with the normal translation service.
 Compare live reports with matching sample source digests and models. Archived
 timings and token counts include whole groups that may span unsampled pages.
-Build tools/out/style_bank.json with tools/build_style_bank.py before --live.
+Live profiles derive examples and names from the local edit jobs outside the evaluation split.
 """
 
 import argparse
@@ -19,13 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
+from manga_ai.held_out import load_held_out_pages
 from manga_ai.io import read_json, write_json
 from manga_ai.runtime.resources import sha256_file
 from manga_ai.translation import service
 from manga_ai.translation.dialogue import strip_honorifics
 from manga_ai.translation.prompts import STYLE_EXAMPLES_LIMIT
 from manga_ai.translation.qa import qa_warnings
-from tools.build_style_bank import glossary_name_lines
+from tools.build_style_bank import checked_names, glossary_name_lines, read_edits, style_bank as build_style_bank
 
 PROJECT_FILES = {
     31: "project_f0ff74fc1153db8a.json",
@@ -210,11 +211,14 @@ def score(gold, rows, groups):
 
 
 def evaluate(variant, chef_root, repo=ROOT, live=False):
-    selection = {int(vol): pages for vol, pages in read_json(repo / "tools/eval_pages.json").items()}
+    selection = {int(vol): sorted(pages) for vol, pages in load_held_out_pages(repo / "tools/eval_pages.json").items()}
     gold, manifests = load_gold(repo)
     if live:
-        verified_names = read_json(repo / "tools/verified_names.json")["verified_names"]
-        style_bank = read_json(repo / "tools/out/style_bank.json")
+        # Rebuild examples from provenance-bearing edits; legacy banks contain only text pairs.
+        edits = list(read_edits(repo))
+        excluded = {str(vol): pages for vol, pages in selection.items()}
+        verified_names = checked_names(edits, read_json(repo / "tools/verified_names.json"), excluded)
+        style_bank = build_style_bank(edits, excluded)
     datasets = []
     for vol, names in selection.items():
         filename = PROJECT_FILES[vol]

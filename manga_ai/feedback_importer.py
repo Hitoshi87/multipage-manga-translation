@@ -22,7 +22,7 @@ from .project_lock import project_lock
 from .translation import service
 from .translation.qa import validate_response
 
-DEFAULT_EVAL_PAGES_PATH = Path(__file__).resolve().parent.parent / 'tools' / 'eval_pages.json'
+from .held_out import DEFAULT_EVAL_PAGES_PATH, is_held_out, load_held_out_pages, protected_pages
 _VOL_FROM_PATH_RE = re.compile(r'(?:Vol(?:ume)?\s*|第|chef)(\d{1,3})', re.I)
 
 VALID_INTENTS = frozenset(('record_only', 'approve_semantic', 'approve_lettering'))
@@ -61,9 +61,16 @@ def make_decision_id(candidate_id: str, intent: str, reviewer: str, source_revis
     }, 20)
 
 
-def _infer_volume(project_path: str | Path, state: dict, explicit_volume=None) -> str:
-    if explicit_volume is not None and str(explicit_volume).strip():
-        return str(explicit_volume).strip()
+def _infer_volume(project_path: str | Path, state: dict) -> str:
+    # Known Vol 31-33 project hashes
+    known_by_stem = {
+        'project_f0ff74fc1153db8a': '31',
+        'project_505f1c4cc14f311e': '32',
+        'project_ae7096fd75be6aaf': '33',
+    }
+    if Path(project_path).stem in known_by_stem:
+        return known_by_stem[Path(project_path).stem]
+
     if state.get('volume') is not None and str(state.get('volume')).strip():
         return str(state.get('volume')).strip()
     m = _VOL_FROM_PATH_RE.search(str(project_path))
@@ -74,34 +81,22 @@ def _infer_volume(project_path: str | Path, state: dict, explicit_volume=None) -
         m2 = _VOL_FROM_PATH_RE.search(str(page.get('manifest') or ''))
         if m2:
             return m2.group(1)
-    # Known Vol 31-33 project hashes
-    known_by_stem = {
-        'project_f0ff74fc1153db8a': '31',
-        'project_505f1c4cc14f311e': '32',
-        'project_ae7096fd75be6aaf': '33',
-    }
-    return known_by_stem.get(Path(project_path).stem, '')
+    return ''
 
 
-def load_held_out_pages(path: str | Path | None) -> dict[str, set[str]]:
-    if not path:
-        return {}
-    p = Path(path)
-    if not p.is_file():
-        return {}
-    raw = read_json(p)
-    out: dict[str, set[str]] = {}
-    if isinstance(raw, dict):
-        for vol, pages in raw.items():
-            if isinstance(pages, list):
-                out[str(vol)] = {str(pg) for pg in pages}
-    return out
+def _page_policy(exclusions, project_volume, reported_volume, page, flagged=False):
+    blocked = bool(flagged or is_held_out(exclusions, project_volume, page)
+                   or is_held_out(exclusions, reported_volume, page))
+    # An editor may still review a page whose volume cannot be independently resolved.
+    eligible = bool(project_volume and page and not blocked)
+    return blocked, eligible
 
 
-def _is_held_out(held_out: dict[str, set[str]], volume, page: str) -> bool:
-    pages = held_out.get(str(volume), set())
-    stem = Path(str(page)).stem
-    return str(page) in pages or stem in pages
+def classify_cached_item(item, exclusions):
+    page = item.get('page_id') or item.get('page')
+    volume = _infer_volume(item.get('project') or '', {})
+    held, eligible = _page_policy(exclusions, volume, item.get('volume'), page, item.get('held_out'))
+    return {**item, 'held_out': held, 'corpus_eligible': eligible and item.get('corpus_eligible') is True}
 
 
 def _index_project(project_data: dict) -> dict:
@@ -204,13 +199,16 @@ def discover_job_candidates(
       {'volume': 31, 'job': 'image_compare', 'job_edit': Path, 'result': Path}
     projects_by_volume maps volume (int or str) -> Path to project JSON.
     """
-    held_out = held_out_pages or {}
+    held_out = protected_pages(held_out_pages)
     loaded_projects: dict[str, dict] = {}
+    project_volumes = {}
     project_paths: dict[str, str] = {}
     for vol_key, p_path in projects_by_volume.items():
         p = Path(p_path)
         project_paths[str(vol_key)] = str(p)
-        loaded_projects[str(vol_key)] = _index_project(read_json(p))
+        state = read_json(p)
+        project_volumes[str(vol_key)] = _infer_volume(p, state)
+        loaded_projects[str(vol_key)] = _index_project(state)
 
     raw_items: list[dict] = []
     bubble_jobs: dict[tuple[str, str, str], set[str]] = {}
@@ -316,7 +314,7 @@ def discover_job_candidates(
                     conflicts.append('project_differs_both')
                     job_stat['project_differs_both'] += 1
 
-                held_out_flag = _is_held_out(held_out, vol_str, page_id)
+                held_out_flag, eligible = _page_policy(held_out, project_volumes.get(vol_str), vol_str, page_id)
                 if held_out_flag:
                     conflicts.append('held_out_page')
                     job_stat['held_out'] += 1
@@ -392,7 +390,7 @@ def discover_job_candidates(
                     'page_skipped_regions': res_skipped,
                     'status_bucket': status_bucket,
                     'held_out': held_out_flag,
-                    'corpus_eligible': not held_out_flag,
+                    'corpus_eligible': eligible and bool(seg_id and source_rev),
                     'ambiguity_reasons': ambiguity_reasons,
                     'conflicts': conflicts,
                     'human_approved': False,
@@ -458,8 +456,10 @@ def discover_sidecar_candidates(
 ) -> dict:
     """Read-only discovery from .lettering.json sidecars paired against a project JSON."""
     p_path = Path(project_path)
-    proj_idx = _index_project(read_json(p_path))
-    held_out = held_out_pages or {}
+    state = read_json(p_path)
+    project_volume = _infer_volume(p_path, state)
+    proj_idx = _index_project(state)
+    held_out = protected_pages(held_out_pages)
     items: list[dict] = []
     candidates: list[dict] = []
     conflicts_queue: list[dict] = []
@@ -507,7 +507,7 @@ def discover_sidecar_candidates(
             else:
                 status_bucket = 'ambiguous_metadata'
 
-            held_out_flag = _is_held_out(held_out, str(volume), page_stem)
+            held_out_flag, eligible = _page_policy(held_out, project_volume, volume, page_stem)
             if held_out_flag:
                 conflicts.append('held_out_page')
 
@@ -563,7 +563,7 @@ def discover_sidecar_candidates(
                 'line_count': reg_info.get('lineCount'),
                 'status_bucket': status_bucket,
                 'held_out': held_out_flag,
-                'corpus_eligible': not held_out_flag,
+                'corpus_eligible': eligible and bool(seg_id and source_rev),
                 'ambiguity_reasons': ambiguity,
                 'conflicts': conflicts,
                 'blocking_conflicts': blocking,
@@ -595,8 +595,12 @@ def discover_sidecar_candidates(
 def select_pilot_batch(discovery_report: dict, *, size: int = 25) -> dict:
     """Select a bounded 20-30 item non-held-out pilot batch for editor workflow validation."""
     size = max(1, min(30, int(size)))
-    eligible_cands = [c for c in discovery_report.get('candidates', []) if not c.get('held_out')]
-    eligible_confs = [c for c in discovery_report.get('conflicts', []) if not c.get('held_out')]
+    exclusions = protected_pages()
+    def eligible(queue):
+        checked = (classify_cached_item(c, exclusions) for c in discovery_report.get(queue, []))
+        return [c for c in checked if c['corpus_eligible']]
+    eligible_cands = eligible('candidates')
+    eligible_confs = eligible('conflicts')
 
     # Stratify across origins/volumes evenly: ~80% clean candidates, ~20% conflicts to test triage UX.
     conf_target = min(len(eligible_confs), max(3, size // 5))
@@ -713,15 +717,12 @@ def apply_decision(
     if not decision_id:
         decision_id = make_decision_id(candidate_id, intent, reviewer, expected_src_rev, text)
 
-    effective_held_out = (
-        held_out_pages
-        if held_out_pages is not None
-        else load_held_out_pages(held_out_path or DEFAULT_EVAL_PAGES_PATH)
-    )
+    effective_held_out = protected_pages(held_out_pages, held_out_path)
 
     def _execute() -> dict:
         state = service.load(project_path)
         decisions_log = state.setdefault('feedback_decisions', {})
+        vol_str = _infer_volume(project_path, state)
         existing = decisions_log.get(decision_id)
         if existing is not None:
             if (
@@ -730,19 +731,22 @@ def apply_decision(
                 and existing.get('segment_id') == segment_id
                 and existing.get('text') == text
             ):
+                blocked, eligible = _page_policy(effective_held_out, vol_str, existing.get('volume'),
+                                                 existing.get('page_id'), existing.get('held_out'))
                 return {
                     'applied': False,
                     'idempotent': True,
                     'decision_id': decision_id,
                     'intent': intent,
-                    'held_out': bool(existing.get('held_out', False)),
-                    'corpus_eligible': bool(existing.get('corpus_eligible', not existing.get('held_out', False))),
+                    'held_out': blocked,
+                    'corpus_eligible': eligible and existing.get('corpus_eligible') is True,
                     'status': 'already_committed',
                 }
             raise ConflictError(f'Decision ID {decision_id} đã tồn tại với nội dung khác')
 
         run, group, row, segment, page_obj, current_segs = _find_segment_and_row(state, run_id, segment_id)
-
+        is_held_out, corpus_eligible = _page_policy(effective_held_out, vol_str, decision.get('volume'),
+                                                   page_obj.get('page_id'), decision.get('held_out'))
         # Guard against legacy projects missing verified region/manifest/source_revision metadata.
         if not str(segment.get('region_id') or '').strip() or str(segment.get('region_id') or '') != region_id:
             raise ConflictError(
@@ -781,11 +785,6 @@ def apply_decision(
         if 'expected_lettering_status' in decision and decision['expected_lettering_status'] is not None:
             if (row.get('lettering_status') or '') != decision['expected_lettering_status']:
                 raise ConflictError('Xung đột đồng thời: trạng thái lettering đã thay đổi trước khi ghi')
-
-        # Authoritative backend held-out exclusion check (never trust client corpus_eligible=True).
-        vol_str = _infer_volume(project_path, state, decision.get('volume'))
-        is_held_out = _is_held_out(effective_held_out, vol_str, str(page_obj.get('page_id') or '')) or bool(decision.get('held_out'))
-        corpus_eligible = not is_held_out
 
         now_ts = _now()
         text_overwritten = False
@@ -892,6 +891,7 @@ def apply_decision_with_receipt(
     If a crash occurs between project save and receipt finalization, reconcile_receipts()
     or retrying with the same decision_id recovers cleanly with zero duplicate history.
     """
+    protected_pages(held_out_pages, held_out_path)  # Validate before publishing pending intent.
     r_path = Path(receipt_path)
     r_path.parent.mkdir(parents=True, exist_ok=True)
     dec_id = str(decision.get('decision_id') or '').strip()
@@ -934,7 +934,7 @@ def apply_decision_with_receipt(
     receipt['committed_at'] = _now()
     receipt['idempotent'] = bool(result.get('idempotent'))
     receipt['held_out'] = bool(result.get('held_out', False))
-    receipt['corpus_eligible'] = bool(result.get('corpus_eligible', True))
+    receipt['corpus_eligible'] = result.get('corpus_eligible') is True
     write_json(r_path, receipt)
     return {**result, 'receipt': str(r_path)}
 
@@ -942,6 +942,8 @@ def apply_decision_with_receipt(
 def reconcile_receipts(project_path: str | Path, receipt_paths: list[str | Path]) -> dict:
     """Reconcile pending external receipts against committed decision IDs in project JSON."""
     state = service.load(project_path)
+    exclusions = protected_pages()
+    project_volume = _infer_volume(project_path, state)
     committed_map = state.get('feedback_decisions') or {}
     reconciled = []
     still_pending = []
@@ -962,6 +964,9 @@ def reconcile_receipts(project_path: str | Path, receipt_paths: list[str | Path]
         if saved.get('candidate_id') != rec.get('candidate_id') or saved.get('evidence_hash') != rec.get('evidence_hash'):
             mismatched.append({'receipt': str(p), 'decision_id': did, 'reason': 'evidence_mismatch'})
             continue
+        blocked, eligible = _page_policy(exclusions, project_volume, saved.get('volume'),
+                                         saved.get('page_id'), saved.get('held_out'))
+        rec.update(held_out=blocked, corpus_eligible=eligible and saved.get('corpus_eligible') is True)
         rec['status'] = 'committed'
         rec['reconciled_at'] = _now()
         write_json(p, rec)

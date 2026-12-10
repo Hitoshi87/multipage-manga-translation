@@ -27,6 +27,13 @@ class TranslationStyleBankTests(unittest.TestCase):
         self.assertNotIn("Tôi chẳng rõ.", [pair["new"] for pair in bank["choppy"]])
         self.assertTrue(all(len(pairs) <= 3 for pairs in bank.values()))
 
+    def test_frozen_pages_never_enter_style_examples_or_name_catalog(self):
+        held = {"vol":33, "page":"8.jpg", "id":"B001", "job":"image_compare",
+                "old":"A", "after":"Demo", "reason":"tên riêng"}
+        name = {"vol":33, "page":"008", "id":"B001", "name":"Demo"}
+        self.assertEqual(checked_names([held], {"verified_names":[name]}), [])
+        self.assertTrue(all(not examples for examples in style_bank([held], {}).values()))
+
     def test_names_append_only_to_the_selected_profile_and_are_idempotent(self):
         name = {"name": "Demo", "jp": "出茂", "furigana": "でも", "vol": 32, "page": "007", "id": "B001"}
         catalog = {"verified_names": [name], "series": "Test Chef"}

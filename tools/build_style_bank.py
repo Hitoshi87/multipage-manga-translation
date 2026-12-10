@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
+from manga_ai.held_out import is_held_out, protected_pages
 from manga_ai.io import read_json, write_json
 from manga_ai.translation.dialogue import ADDRESS
 from manga_ai.translation.qa import qa_warnings
@@ -41,9 +42,10 @@ def read_edits(repo):
 
 def style_bank(edits, benchmark_pages):
     """Keep WP0's fixed evaluation pages out of the example bank."""
+    exclusions = protected_pages(benchmark_pages)
     candidates = {key: {} for key in REASONS}
     for edit in edits:
-        if edit["page"] in benchmark_pages.get(str(edit["vol"]), []):
+        if is_held_out(exclusions, edit["vol"], edit["page"]):
             continue
         old, new = (" ".join(edit[key].split()) for key in ("old", "after"))
         if old == new or max(len(old), len(new)) > 150 or not all(LETTER.search(text) for text in (old, new)):
@@ -76,14 +78,19 @@ def style_bank(edits, benchmark_pages):
     return bank
 
 
-def checked_names(edits, catalog):
+def checked_names(edits, catalog, benchmark_pages=None):
+    exclusions = protected_pages(benchmark_pages)
+    names = []
     corrections = {(edit["vol"], edit["page"], edit["id"]): edit["after"]
                    for edit in edits if edit["job"] == "image_compare"}
     for item in catalog["verified_names"]:
+        if is_held_out(exclusions, item["vol"], item["page"]):
+            continue
         key = (item["vol"], item["page"], item["id"])
         if item["name"] not in corrections.get(key, ""):
             raise ValueError(f"Tên đã đối chiếu không khớp bản sửa Vol {key[0]} {key[1]} {key[2]}: {item['name']}")
-    return catalog["verified_names"]
+        names.append(item)
+    return names
 
 
 def glossary_name_lines(names):
