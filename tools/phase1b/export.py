@@ -201,7 +201,7 @@ def export(folder, chef, seed):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chef", type=Path, default=Path("/Volumes/Disk/The Chef"))
+    parser.add_argument("--chef", type=Path, required=True, help="Thư mục nguồn The Chef được phép dùng cho benchmark.")
     parser.add_argument("--seed", type=int, default=20261210)
     parser.add_argument("--output", type=Path, default=WORK / "translation_v4_phase1b_dev")
     args = parser.parse_args()

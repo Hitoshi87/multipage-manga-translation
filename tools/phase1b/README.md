@@ -17,7 +17,7 @@ Mở `work/translation_v4_phase1b_dev/editor/index.html` bằng Edge trên máy.
 Chạy từ thư mục gốc bằng Python trong môi trường hiện có (Pillow dùng để xuất ảnh).
 
 ```sh
-.venv/bin/python tools/phase1b/export.py --seed 20261210 --output work/phase1b_reproduction
+.venv/bin/python tools/phase1b/export.py --chef "/path/to/authorized/source" --seed 20261210 --output work/phase1b_reproduction
 .venv/bin/python tools/phase1b/summarize.py work/translation_v4_phase1b_dev
 .venv/bin/python tools/phase1b/summarize.py work/translation_v4_phase1b_dev ~/Downloads/phase1b-progress.json
 ```

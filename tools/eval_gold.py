@@ -298,7 +298,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", required=True, help="Nhãn kết quả, ví dụ baseline hoặc integrated_v2.")
     parser.add_argument("--live", action="store_true", help="Dịch lại trên bản sao project, có gọi API thật.")
-    parser.add_argument("--project-root", type=Path, default=Path("/Volumes/Disk/The Chef"))
+    parser.add_argument("--project-root", type=Path, required=True, help="Thư mục dữ liệu benchmark được phép sử dụng.")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args.variant):
         parser.error("--variant chỉ nhận chữ cái, chữ số, gạch nối hoặc gạch dưới")
