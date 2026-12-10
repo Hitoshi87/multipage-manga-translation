@@ -129,6 +129,7 @@ manga_ai/translation/output_integrity.py
 manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
+manga_ai/translation/replay_fixture.py
 manga_ai/translation/series_context.py
 manga_ai/translation/series_memory.py
 manga_ai/translation/service.py
@@ -278,6 +279,7 @@ tests/test_report.py
 tests/test_result_contracts.py
 tests/test_resume_checkpoint.js
 tests/test_resume_inventory.py
+tests/test_replay_fixture.py
 tests/test_review_lettering.js
 tests/test_review_preview.py
 tests/test_review_style_ui.js
