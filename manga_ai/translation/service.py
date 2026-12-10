@@ -1559,9 +1559,22 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
         for row,shown in zip(mapping,normalize_page([m['translation'] for m in mapping],'keep')):
             row['display']=shown
         excluded=[s['region_id'] for s in page['segments'] if s.get('source_status') == 'excluded']
+        required=[s['region_id'] for s in page['segments'] if s.get('source_status') != 'excluded']
+        geometry_current = (
+            len(manifest['regions']) == len(regions) == len(page['segments'])
+            and {s['region_id'] for s in page['segments']} == regions.keys()
+            and all(regions[s['region_id']]['box'] == s['box'] for s in page['segments'])
+        )
+        integrity_revision=digest({
+            'page': page['page_id'], 'image': page['image_digest'], 'manifest': digest(manifest),
+            'profile': run['profile_revision'], 'prompt': run.get('compiled_system_revision'),
+            'sources': [segment_version(s) for s in page['segments']],
+            'required': required, 'excluded': excluded, 'mapping': mapping,
+        }) if geometry_current else None
         pages.append({'page_id':page['page_id'],'manifest':page['manifest'],'mapping':mapping,
                       **({'source_jpeg':True} if page.get('source_jpeg') else {}),
                       **({'source_snapshot':True} if page.get('source_snapshot') else {}),
-                      'excluded_regions':excluded,'required_count':len(page['segments'])-len(excluded),
+                      'excluded_regions':excluded,'required_count':len(required),
+                      'required_regions':required,'integrity_revision':integrity_revision,
                       **({'review':review+held} if draft else {})})
     return envelope('mapping','review_required' if draft else 'completed',{'pages':pages,'draft':draft},job_id=run_id)

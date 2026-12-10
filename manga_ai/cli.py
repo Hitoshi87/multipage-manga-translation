@@ -354,6 +354,13 @@ def _dispatch(request):
             return service.approve_lettering(request['project'],request['run_id'],request['segment_id'],request['text'])
         if action == 'mapping':
             return service.export_mapping(request['project'], request['run_id'])
+        if action in ('output_inspect', 'output_publish', 'output_checkpoint'):
+            from .translation import output_integrity
+            return {
+                'output_inspect': output_integrity.inspect,
+                'output_publish': output_integrity.publish,
+                'output_checkpoint': output_integrity.checkpoint,
+            }[action](request)
         if action == 'draft_mapping':
             return service.export_mapping(request['project'], request['run_id'], draft=True, page_ids=request.get('page_ids'))
         raise ValueError('Thao tác dịch không được hỗ trợ: ' + action)

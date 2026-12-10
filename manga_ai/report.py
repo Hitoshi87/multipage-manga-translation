@@ -18,6 +18,7 @@ from .translation import service
 FIX, LOOK, NOTE = 'fix', 'look', 'note'
 REASONS = {
     'page_failed': (FIX, 'Trang này chưa làm xong (lỗi khi xử lý)'),
+    'output_integrity': (FIX, 'File đã lưu cần đối soát trước khi tiếp tục'),
     'clean_skipped': (FIX, 'Chưa xoá được chữ gốc ở bong bóng này'),
     'manual_text': (FIX, 'Chữ đang ẩn, cần xoá chữ gốc bằng tay'),
     'layout_fallback': (FIX, 'Chữ chưa vừa khung; cần dàn lại (layer có thể đang ẩn)'),
@@ -76,9 +77,12 @@ def collect_items(log, texts):
     items, pages = [], []
     for page in log.get('pages', []):
         pid = page['page']
-        if page.get('status') == 'failed':
-            pages.append({'page': pid, 'status': FIX, 'reasons': ['page_failed'], 'detail': page.get('error', '')})
-            items.append({'page': pid, 'region': None, 'codes': ['page_failed'], 'severity': FIX, 'detail': page.get('error', '')})
+        if page.get('status') in ('failed', 'integrity_pending'):
+            reason = 'output_integrity' if page['status'] == 'integrity_pending' else 'page_failed'
+            detail = page.get('error', '')
+            pages.append({'page': pid, 'status': FIX, 'reasons': [reason], 'detail': detail})
+            items.append({'page': pid, 'region': None, 'codes': [reason], 'severity': FIX,
+                          'detail': detail, 'files': page.get('files', {})})
             continue
         per = {}
 

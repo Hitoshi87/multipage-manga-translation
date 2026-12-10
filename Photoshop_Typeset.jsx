@@ -732,6 +732,48 @@
             for(var i=0;i<copy.length;i++) if(!copy[i].translation.replace(/\s/g,'')) copy[i].translation='Clean không typeset';
             return copy;
         }
+        function chapterRender(engine) {
+            var formats=[];
+            if(savePdf.value)formats.push('pdf');
+            if(savePsd.value)formats.push('psd');
+            if(png.value)formats.push('png');
+            if(jpg.value)formats.push('jpg');
+            return {version:1,formats:formats,pdfLayers:pdfLayers.value,engine:engine,
+                    typography:options(null),color:colorModeIndex(),alreadyClean:alreadyClean.value,
+                    previewOnly:savePdf.value&&!pdfLayers.value&&!savePsd.value};
+        }
+        function chapterRequest(cfg, runId, file, render, operation) {
+            return {operation:operation,project:cfg.project,run_id:runId,
+                    page_id:decodeURI(file.name),input:file.fsName,render:render};
+        }
+        function chapterMappingIssue(found) {
+            if(!found || !found.integrity_revision || !(found.required_regions instanceof Array) ||
+               !(found.mapping instanceof Array))return 'mapping_unverified';
+            var required={},seen={},i,key,row;
+            for(i=0;i<found.required_regions.length;i++){
+                key='$'+found.required_regions[i];
+                if(required[key])return 'mapping_duplicate_required';
+                required[key]=true;
+            }
+            for(i=0;i<found.mapping.length;i++){
+                row=found.mapping[i];key='$'+row.id;
+                if(!required[key])return 'mapping_unexpected_region';
+                if(seen[key])return 'mapping_duplicate_region';
+                if(typeof row.translation!=='string'||!row.translation.replace(/\s/g,'')||
+                   typeof row.display!=='string'||!row.display.replace(/\s/g,''))return 'mapping_empty_text';
+                seen[key]=true;
+            }
+            for(key in required)if(required.hasOwnProperty(key)&&!seen[key])return 'mapping_incomplete';
+            return null;
+        }
+        function cleanupChapterStage(stage) {
+            if(!stage || !stage.exists)return;
+            try{
+                var files=stage.getFiles();
+                for(var i=0;i<files.length;i++)if(files[i] instanceof File)files[i].remove();
+                stage.remove();
+            }catch(_){}
+        }
         function build(s, onlyClean, save, keepOpen) {
             if (save && !savePsd.value && !savePdf.value) throw Error('Chọn ít nhất một định dạng lưu: PSD hoặc Photoshop PDF.');
             s.omittedTranslations=onlyClean?[]:MTA.unmappedTranslations(s.reviewLines||[],s.mapping);
@@ -751,7 +793,7 @@
                 if(s.timings)addVolumeTiming(s.timings,'clean',volumeSeconds(cleanStarted));
             }
             s.cleanResult=result;
-            s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[];
+            s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[],expectedLayers=[];
             var typesetStarted = s.timings ? (new Date()).getTime() : 0;
             var perfOn = MTA.perf && MTA.perf.enabled();
             if (perfOn) MTA.perf.setContext({ page_id: s.doc ? decodeURI(s.doc.name) : null });
@@ -834,6 +876,7 @@
                             s.manualText.push(region.id);
                         }
                         if(layoutFailed)textLayer.visible=false;
+                        if(s.chapterIntegrity)expectedLayers.push({id:region.id,layer:textLayer});
                     }
                     // Flag cramped or sparse lettering so review starts there.
                     var flagged=MTA.layoutFlags(layoutInfos,{min:config.min,max:config.max});
@@ -870,8 +913,20 @@
                 if (!tick('Chuẩn bị lưu…', 95)) throw Error('Đã hủy trước khi lưu');
                 MTA.hideUncleanedText(copy, hiddenCleanLayers);
                 s.savedFiles = {};
+                if(s.chapterIntegrity){
+                    if(expectedLayers.length!==s.mapping.length || s.layoutFallback.length || s.manualText.length)
+                        throw Error('Vùng bắt buộc còn chữ ẩn hoặc cần sửa tay; chưa xuất bản chương.');
+                    if(expectedLayers.length && savePdf.value && !pdfLayers.value && !savePsd.value)
+                        throw Error('Cần PDF có layer hoặc kèm PSD để xác minh chữ native.');
+                    for(var vi=0;vi<expectedLayers.length;vi++){
+                        var record=expectedLayers[vi],layer=record.layer;
+                        layer.name='[MMT '+record.id+'] '+layer.name;
+                        expectedLayers[vi]={name:layer.name,visible:layer.visible,
+                            text:String(layer.textItem.contents).replace(/\r\n?/g,'\n')};
+                    }
+                }
                 var saveTok = perfOn ? MTA.perf.begin('pdf_save_copy') : null;
-                var saved = save ? MTA.saveCopy(copy, outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
+                var saved = save ? MTA.saveCopy(copy, s.chapterStage || outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
                 if (saveTok) MTA.perf.end(saveTok, { ok: true });
                 if(saved && !onlyClean){
                     var scTok = perfOn ? MTA.perf.begin('sidecar') : null;
@@ -881,6 +936,19 @@
                     var scBody = null;
                     for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format])){if(scBody===null)scBody=MJSON.stringify(lettering);MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),scBody);scBytes+=scBody.length;}
                     if (scTok) MTA.perf.end(scTok, { ok: true, bytes: scBytes });
+                }
+                if(s.chapterIntegrity){
+                    s.nativeVerified=[];
+                    var w=copy.width.as('px'),h=copy.height.as('px');
+                    for(var fi=0;fi<2;fi++){
+                        var format=fi?'psd':'pdf',artifact=s.savedFiles[format];
+                        if(!artifact)continue;
+                        var verifyTok=perfOn?MTA.perf.begin('export_reopen',{format:format}):null,verified=false;
+                        try{
+                            MTA.verifyChapterOutput(artifact,expectedLayers,w,h,format==='psd'||pdfLayers.value);
+                            verified=true;s.nativeVerified.push(format);
+                        }finally{if(verifyTok)MTA.perf.end(verifyTok,{ok:verified});}
+                    }
                 }
                 if (!keepOpen) {
                     var closeTok = perfOn ? MTA.perf.begin('photoshop_close') : null;
@@ -1045,9 +1113,11 @@
                 var pending=[],runId=current?current.id:null;
                 if(current)for(var i=0;i<current.groups.length;i++)if(current.groups[i].status!=='completed')pending.push(current.groups[i].id);
                 var file=new File(outputFolder.fsName+'/draft_'+(runId||'scan_pending')+'.json');
-                MTA.writeCheckpoint(file,MJSON.stringify({run_id:runId,project:project,auto_excluded:autoExcluded,
+                var body={run_id:runId,project:project,auto_excluded:autoExcluded,
                     blocked_source_ids:current?current.blocked_ids:[],remaining_groups:pending,
-                    translation_failures:failed,pages:log,timings:timings}));
+                    translation_failures:failed,pages:log,timings:timings};
+                if(cfg.chapterManaged)rpc({operation:'translation_output_checkpoint',project:project,value:body});
+                else MTA.writeCheckpoint(file,MJSON.stringify(body));
                 return file;
             }
             function abortVolume(reason){
@@ -1207,7 +1277,7 @@
                     if(cfg.streamLimit){var inChunk=false;for(var tq=0;tq<qg.targets.length;tq++)for(var tp=0;tp<chunkPageIds.length;tp++)if(qg.targets[tq].page_id===chunkPageIds[tp])inChunk=true;if(!inChunk)continue;}
                     // Do not rewrite any group whose output already exists: a
                     // resumed partial batch must not desynchronise earlier PDFs.
-                    var exported=false;for(var et=0;et<qg.targets.length;et++)for(var el=0;el<log.length;el++)if(log[el].page===qg.targets[et].page_id && log[el].status==='draft' && log[el].files && (log[el].files.pdf||log[el].files.psd))exported=true;
+                    var exported=false;for(var et=0;et<qg.targets.length;et++)for(var el=0;el<log.length;el++)if(log[el].page===qg.targets[et].page_id && log[el].files && (log[el].files.pdf||log[el].files.psd))exported=true;
                     if(exported)continue;
                     for(var qv=0;qv<qg.results.length;qv++){var qt=qg.results[qv].semantic_translation.toLowerCase();if(/(?:anh|em|chị|cô|chú|bác|ông|bà)\s+yêu|yêu\s+(?:anh|em|chị|cô|chú|bác|ông|bà)/.test(qt))needsQuote=true;}
                     if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off')for(var st=0;st<qg.targets.length;st++){
@@ -1231,7 +1301,7 @@
                 current=latestRun(loadProject());updateGroupTimings(current);
                 var maps=rpc({operation:'translation_draft_mapping',project:project,run_id:run.id,page_ids:cfg.streamLimit?chunkPageIds:null}).data.pages;
                 for(var bx=0;bx<order.length;bx++){
-                    var bi=order[bx];if(!tick(cfg.label+'Xoá chữ gốc và chèn chữ trang '+(bx+1)+'/'+order.length,65+30*bx/order.length))throw Error('Đã hủy');var d=null,owned=false;
+                    var bi=order[bx],stage=null;if(!tick(cfg.label+'Xoá chữ gốc và chèn chữ trang '+(bx+1)+'/'+order.length,65+30*bx/order.length))throw Error('Đã hủy');var d=null,owned=false;
                     for(var oldLog=log.length-1;oldLog>=0;oldLog--)if(log[oldLog].page===decodeURI(sources[bi].name))log.splice(oldLog,1);
                     try{
                         var openExpTok = (srcFolder && MTA.perf && MTA.perf.enabled()) ? MTA.perf.begin('photoshop_open', { run_id: run ? run.id : null, page_id: decodeURI(sources[bi].name), stage_name: 'export' }) : null;
@@ -1242,11 +1312,35 @@
                         if(!found)throw Error('Thiếu mapping trang');var mf=new File(found.manifest),saved=MJSON.parse(MTA.read(mf));MTA.validateManifest(saved,d.width.as('px'),d.height.as('px'));
                         if(found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
                         if(found.source_snapshot)rpc({operation:'translation_verify_snapshot',project:project,page_id:found.page_id,input:sources[bi].fsName});
-                        var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],allowOmitted:true,offline:false,engine:chosen,draft:true,chapterOutput:!!cfg.streamLimit,draftReview:found.review,timings:pageTiming(found.page_id)};
-                        build(s,false,true,false);var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
-                        log.push({page:found.page_id,manifest:found.manifest,status:'draft',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
+                        var receipt=null,request=null;
+                        if(cfg.chapterManaged&&!cfg.chapterPreview){
+                            var issue=chapterMappingIssue(found);
+                            if(issue)throw Error(issue);
+                            request=chapterRequest(cfg,run.id,sources[bi],cfg.chapterRender,'translation_output_inspect');
+                            receipt=rpc(request);
+                            if(receipt.state!=='ready')throw Error(receipt.reason||'Output đã tồn tại; cần đối soát');
+                            if(receipt.mapping_revision!==found.integrity_revision)
+                                throw Error('Mapping đã đổi trước khi dàn chữ');
+                            stage=MTA.mkdir(outputFolder.fsName+'/.mmt-export-'+MTA.unique());
+                            if(!found.source_jpeg&&!found.source_snapshot){
+                                var sourceSnapshot=MTA.snapshot(d,stage);
+                                rpc({operation:'translation_verify_page',project:project,manifest:found.manifest,snapshot:sourceSnapshot.fsName});
+                                sourceSnapshot.remove();
+                            }
+                        }
+                        var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],
+                            allowOmitted:!request,offline:false,engine:chosen,draft:true,chapterOutput:!!request,
+                            chapterIntegrity:!!request,chapterStage:stage,draftReview:found.review,timings:pageTiming(found.page_id)};
+                        build(s,false,true,false);
+                        if(request){
+                            request.operation='translation_output_publish';
+                            request.stage=stage.fsName;request.revision=receipt.revision;request.native_verified=s.nativeVerified;
+                            receipt=rpc(request);s.savedFiles=receipt.files;
+                        }
+                        var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
+                        log.push({page:found.page_id,manifest:found.manifest,status:'draft',integrity:receipt?receipt.state:'preview',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
                     }catch(be){if(be.workerUnresponsive)throw be;log.push({page:decodeURI(sources[bi].name),status:'failed',error:String(be.message||be)});}
-                    finally{if(owned&&d){var closeExpTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{stage_name:'export_source'}):null;d.close(SaveOptions.DONOTSAVECHANGES);if(closeExpTok)MTA.perf.end(closeExpTok,{ok:true});}if(MTA.perf&&MTA.perf.enabled())MTA.perf.flush();if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
+                    finally{if(stage)cleanupChapterStage(stage);if(owned&&d){var closeExpTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{stage_name:'export_source'}):null;d.close(SaveOptions.DONOTSAVECHANGES);if(closeExpTok)MTA.perf.end(closeExpTok,{ok:true});}if(MTA.perf&&MTA.perf.enabled())MTA.perf.flush();if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     logFile=writeVolumeCheckpoint(current);
                     if(cfg.pressureFile && cfg.streamLimit && bi+1<sources.length && (new File(cfg.pressureFile)).exists){
                         return {log:log,logFile:logFile,failed:failed,scanFailures:scanFailures,engine:chosen,
@@ -1272,7 +1366,7 @@
         // Bounded, chronological batches; the project run grows without
         // retranslating previous groups, and each completed page is exported.
         function volumePageFinished(entry){
-            return !!(entry && entry.status==='draft' && typeof entry.mapped==='number' &&
+            return !!(entry && entry.status==='draft' && entry.integrity==='verified' && typeof entry.mapped==='number' &&
                 typeof entry.required==='number' && isFinite(entry.mapped) && isFinite(entry.required) && entry.mapped>=0 && entry.required>=0 &&
                 entry.mapped===Math.floor(entry.mapped) && entry.required===Math.floor(entry.required) &&
                 entry.mapped===entry.required && entry.files &&
@@ -1285,7 +1379,8 @@
             for(i=0;i<files.length;i++){
                 name=decodeURI(files[i].name);entry=entries[name];
                 if(volumePageFinished(entry))continue;
-                reason=!entry?'not_processed':(entry.status==='failed'?'failed':
+                reason=!entry?'not_processed':(entry.status==='integrity_pending'?'integrity_pending':entry.status==='failed'?'failed':
+                       entry.integrity==='preview'?'preview_only':
                        (entry.status==='draft' && (typeof entry.mapped!=='number' || typeof entry.required!=='number' ||
                         !isFinite(entry.mapped) || !isFinite(entry.required) || entry.mapped<0 || entry.required<0 || entry.mapped!==Math.floor(entry.mapped) ||
                         entry.required!==Math.floor(entry.required) || entry.mapped!==entry.required)?'mapping_incomplete':'output_invalid'));
@@ -1328,6 +1423,43 @@
                     }
                 }catch(_){}
             }
+            cfg.chapterManaged=true;
+            cfg.chapterRender=chapterRender(cfg.engine);
+            cfg.chapterPreview=cfg.chapterRender.previewOnly===true;
+            var protectedPages={};
+            if(previousId)for(var p=0;p<files.length;p++){
+                var pageName=decodeURI(files[p].name),entry=null,at=-1;
+                for(var e=0;e<shared.length;e++)if(shared[e].page===pageName){entry=shared[e];at=e;break;}
+                // An interrupted save may have published a receipt before the checkpoint.
+                var stem=pageName.replace(/\.[^.]+$/, '').replace(/[\/:\x00-\x1f]/g, '_');
+                var hasArtifact=false,primary=false,existingFiles={},formats=['pdf','psd','png','jpg'];
+                if(entry&&entry.files&&(entry.integrity!=='preview'||cfg.chapterPreview))for(var ext in entry.files){
+                    if(entry.files[ext]&&(new File(entry.files[ext])).exists)hasArtifact=true;
+                }
+                for(var f=0;f<formats.length;f++){
+                    var outFile=cfg.output.fsName+'/'+stem+'.'+formats[f];
+                    if((new File(outFile)).exists){primary=true;existingFiles[formats[f]]=outFile;}
+                    if((new File(outFile+'.lettering.json')).exists)primary=true;
+                }
+                if(!hasArtifact&&!primary)continue;
+                if(cfg.chapterPreview&&entry&&entry.integrity==='preview'&&entry.files&&
+                   MTA.validOutput(entry.files.pdf)){
+                    protectedPages['$'+pageName]=true;
+                    continue;
+                }
+                var result=rpc(chapterRequest(cfg,previousId,files[p],cfg.chapterRender,'translation_output_inspect'));
+                if(result.state==='verified'){
+                    entry=entry||{page:pageName,review:result.review||[],manifest:result.manifest,engine:cfg.engine};
+                    entry.status='draft';entry.integrity='verified';entry.files=result.files;
+                    entry.required=entry.mapped=result.required;
+                }else{
+                    entry=entry||{page:pageName,files:existingFiles};
+                    entry.status='integrity_pending';entry.integrity='unverified';
+                    entry.error=result.reason||'Output cũ cần đối soát trước khi xuất lại';
+                    protectedPages['$'+pageName]=true;
+                }
+                if(at<0)shared.push(entry);else shared[at]=entry;
+            }
             var size=(cfg.batchSize===1 || cfg.batchSize===2 || cfg.batchSize===4)?cfg.batchSize:
                 (typeof defaultVolumeBatchSize!=='undefined' && defaultVolumeBatchSize===2?2:4);
             var preparedThrough=previous&&previous.streaming?Number(previous.max_page_ordinal||0):0;
@@ -1344,7 +1476,7 @@
                 for(var i=start;i<end;i++){
                     var name=decodeURI(files[i].name),done=false;
                     for(var j=0;j<shared.length;j++)if(shared[j].page===name && volumePageFinished(shared[j]))done=true;
-                    if(!done)indices.push(i);
+                    if(!done&&!protectedPages['$'+name])indices.push(i);
                 }
                 if(!indices.length){count+=end-start;start=end;continue;}
                 scanIndices=indices.slice(0);
@@ -1352,7 +1484,7 @@
                     if(ahead<preparedThrough)continue;
                     var aheadName=decodeURI(files[ahead].name),finished=false;
                     for(var logged=0;logged<shared.length;logged++)if(shared[logged].page===aheadName&&volumePageFinished(shared[logged])){finished=true;break;}
-                    if(!finished)scanIndices.push(ahead);
+                    if(!finished&&!protectedPages['$'+aheadName])scanIndices.push(ahead);
                 }
                 cfg.note('Nhóm trang '+(start+1)+'–'+end+'/'+files.length+': OCR → dịch → clean → xuất PDF…');
                 var part={};for(var key in cfg)part[key]=cfg[key];
@@ -1363,7 +1495,7 @@
                     for(var ni=windowEnd;ni<nextEnd;ni++){
                         var nextName=decodeURI(files[ni].name),heavy=false;
                         for(var hp=0;hp<(cfg.heavyPages||[]).length;hp++)if(cfg.heavyPages[hp]===nextName){heavy=true;break;}
-                        if(!heavy)part.nextScanIndices.push(ni);
+                        if(!heavy&&!protectedPages['$'+nextName])part.nextScanIndices.push(ni);
                     }
                 }
                 part.label='[Nhóm '+(start+1)+'–'+end+'/'+files.length+'] ';
@@ -1377,6 +1509,14 @@
                     last.recycle=true;last.nextStart=end;return last;
                 }
                 start=end;
+            }
+            if(!last && previousId && shared.length){
+                var remaining=[];for(var g=0;g<previous.groups.length;g++)if(previous.groups[g].status!=='completed')remaining.push(previous.groups[g].id);
+                var logPath=rpc({operation:'translation_output_checkpoint',project:cfg.project,value:{
+                    run_id:previousId,project:cfg.project,pages:shared,timings:sharedTimings,
+                    translation_failures:sharedFailures,remaining_groups:remaining,blocked_source_ids:previous.blocked_ids||[]
+                }}).path;
+                old=new File(logPath);
             }
             if(!last && old){
                 var result=rpc({operation:'translation_report',project:cfg.project,log:old.fsName,title:cfg.title});

@@ -123,6 +123,7 @@ manga_ai/translation/evidence.py
 manga_ai/translation/grouping.py
 manga_ai/translation/ledger.py
 manga_ai/translation/presets/mayonaka_sample.json
+manga_ai/translation/output_integrity.py
 manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
@@ -263,6 +264,8 @@ tests/test_project_lock.py
 tests/test_region_layers.js
 tests/test_regional_ocr.py
 tests/test_release_held_out.py
+tests/test_release_output_integrity.js
+tests/test_release_output_integrity.py
 tests/test_repair_inventory.js
 tests/test_report.py
 tests/test_result_contracts.py

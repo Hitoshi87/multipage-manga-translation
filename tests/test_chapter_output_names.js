@@ -54,7 +54,7 @@ assert.deepStrictEqual(layerAttempts, [true, true]);
 assert.strictEqual(ctx.app.displayDialogs,'ALL');
 
 const source = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
-assert(source.includes('draft:true,chapterOutput:!!cfg.streamLimit'), 'full chapter keeps draft review status');
+assert(source.includes('draft:true,chapterOutput:!!request'), 'full chapter keeps draft review status');
 assert(source.includes("s.chapterOutput?'chapter':(s.draft?'draft':'typeset')"), 'only chapter output uses the plain name');
 assert(source.includes('TYPESET — NHÁP CHƯA DUYỆT'), 'draft layer remains labelled for review');
 console.log('Chapter output names, collision handling and draft review status PASS');

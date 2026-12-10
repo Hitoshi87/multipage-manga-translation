@@ -11,20 +11,21 @@ const run = {id:'run_test', streaming:true, profile_revision:'r', max_page_ordin
         attempts:[{at:'prior', status:'failed', draft_seconds:4},
             {at:'latest', status:'completed', draft_seconds:5, review_seconds:6}]}
 ]};
-const exported = {page:'001.jpg', status:'draft', mapped:1, required:1, files:{pdf:'/out/001.pdf'}};
+const exported = {page:'001.jpg', status:'draft', integrity:'verified', mapped:1, required:1, files:{pdf:'/out/001.pdf'}};
 const pending = '/out/draft_run_test.json';
 const scanPending = '/out/draft_scan_pending.json';
 let logs, attempts, payment, elapsed, indexed, hasRun, native, opened, aheadPlan;
 function File(path) {
     this.fsName = path;
     this.parent = {fsName:'/work'};
-    this.exists = true;
+    this.exists = this.fsName.indexOf('/out/') !== 0 || (path === '/out/001.pdf' || Boolean(logs && logs[this.fsName]));
     this.length = 1024;
 }
 function Clock() { this.getTime = () => elapsed; }
 const ctx = {
     Date:Clock, File, MJSON:JSON, root:{fsName:'/repo'}, outputFolder:{fsName:'/out'}, activeWorkerScope:null,
     volumeProgress:'', lang:{selection:{text:'jpn'}}, savePsd:{value:false}, savePdf:{value:true},
+    chapterRender:()=>({formats:['pdf']}),
     cancelled:false, SaveOptions:{DONOTSAVECHANGES:0}, PurgeTarget:{ALLCACHES:0}, $:{gc(){}},
     app:{
         documents:[],
@@ -93,8 +94,17 @@ const ctx = {
         case 'translation_auto_shorten':
             return {shortened:[], done:payment !== op, timings:{'002.jpg':4},
                 abort_reason:payment === op ? 'API HTTP 402' : undefined};
+        case 'translation_output_inspect':
+            return request.page_id === '001.jpg' ?
+                {state:'verified',files:exported.files,required:1} :
+                {state:'ready',revision:'receipt',mapping_revision:'mapping'};
+        case 'translation_output_publish':
+            return {state:'verified',files:{pdf:'/out/002.pdf'}};
+        case 'translation_output_checkpoint':
+            logs[request.value.run_id ? pending : scanPending] = JSON.stringify(request.value);
+            return {path:request.value.run_id ? pending : scanPending};
         case 'translation_draft_mapping':
-            return {data:{pages:[{page_id:'002.jpg', manifest:'/work/manifest.json', mapping:[{}], required_count:1, review:[],source_jpeg:native}]}};
+            return {data:{pages:[{page_id:'002.jpg', manifest:'/work/manifest.json', mapping:[{id:'B001',translation:'Test',display:'Test'}], required_regions:['B001'], integrity_revision:'mapping', required_count:1, review:[],source_jpeg:native}]}};
         case 'translation_report':
             return {summary:{ok:2,look:0,fix:0}};
         default:throw new Error(op);
@@ -108,6 +118,8 @@ const ctx = {
     }
 };
 vm.createContext(ctx);
+vm.runInContext(source.slice(source.indexOf('        function chapterRequest('),source.indexOf('        function build(')),ctx);
+ctx.chapterMappingIssue = found => found.required_regions.length === found.mapping.length ? null : 'mapping_incomplete';
 vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),
     source.indexOf('        // ---------- Rà soát nhanh')), ctx);
 const cfg = {project:'/out/project.json', profile:{vision_mode:'page'}, engine:{id:'art_draft'},

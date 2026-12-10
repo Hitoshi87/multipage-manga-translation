@@ -1741,6 +1741,44 @@ var MTA = (function () {
         }
         review.visible = false;
     }
+    function verifyChapterOutput(path, expected, width, height, editable) {
+        var file = new File(path), reopened = null, before = app.activeDocument, names = {}, seen = {};
+        if (!validOutput(path)) throw Error('File xuất không đọc được: ' + file.name);
+        for (var i = 0; i < expected.length; i++) {
+            var key = '$' + expected[i].name;
+            if (names[key]) throw Error('Trùng định danh layer khi xuất');
+            names[key] = expected[i];
+        }
+        function inspect(container, visible) {
+            for (var j = 0; j < container.layers.length; j++) {
+                var layer = container.layers[j], shown = visible && layer.visible;
+                if (layer.typename === 'LayerSet') { inspect(layer, shown); continue; }
+                var key = '$' + layer.name, row = names[key];
+                if (!row) {
+                    if (/^\[MMT /.test(layer.name)) throw Error('Layer chương ngoài mapping: ' + layer.name);
+                    continue;
+                }
+                if (seen[key] || layer.kind !== LayerKind.TEXT || shown !== row.visible ||
+                    String(layer.textItem.contents).replace(/\r\n?/g, '\n') !== row.text)
+                    throw Error('Layer chữ mở lại không khớp: ' + layer.name);
+                seen[key] = true;
+            }
+        }
+        try {
+            reopened = app.open(file);
+            if (Math.abs(reopened.width.as('px') - width) > 1 ||
+                Math.abs(reopened.height.as('px') - height) > 1)
+                throw Error('Kích thước trang mở lại không khớp: ' + file.name);
+            if (editable) {
+                inspect(reopened, true);
+                for (var name in names)
+                    if (names.hasOwnProperty(name) && !seen[name]) throw Error('Thiếu layer chữ khi mở lại: ' + names[name].name);
+            }
+        } finally {
+            if (reopened) reopened.close(SaveOptions.DONOTSAVECHANGES);
+            app.activeDocument = before;
+        }
+    }
     function saveCopy(doc, folder, base, exports, kind, savedFiles) {
         mkdir(folder);
         exports = exports || {};
@@ -1774,17 +1812,19 @@ var MTA = (function () {
                     try {
                         if (pngDoc.mode !== DocumentMode.RGB) pngDoc.changeMode(ChangeMode.RGB);
                         pngDoc.saveAs(new File(folder.fsName + '/' + name + '.png'), new PNGSaveOptions(), true, Extension.LOWERCASE);
+                        if (savedFiles) savedFiles.png = folder.fsName + '/' + name + '.png';
                     } finally { pngDoc.close(SaveOptions.DONOTSAVECHANGES); app.activeDocument = flat; }
                 }
                 if (exports.jpg) {
                     if (!exports.cmykJpeg && flat.mode !== DocumentMode.RGB) flat.changeMode(ChangeMode.RGB);
                     flat.flatten(); var jpg = new JPEGSaveOptions(); jpg.quality = 10; jpg.embedColorProfile = true;
                     flat.saveAs(new File(folder.fsName + '/' + name + '.jpg'), jpg, true, Extension.LOWERCASE);
+                    if (savedFiles) savedFiles.jpg = folder.fsName + '/' + name + '.jpg';
                 }
             } finally { flat.close(SaveOptions.DONOTSAVECHANGES); app.activeDocument = doc; }
         }
         return savePsd ? psd : pdf;
     }
-    return {perf: perf, letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
+    return {perf: perf, letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, verifyChapterOutput:verifyChapterOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
             snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, paragraphText: paragraphText, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();
