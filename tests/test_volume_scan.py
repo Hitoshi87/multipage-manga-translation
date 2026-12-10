@@ -146,6 +146,25 @@ class VolumeScanTests(unittest.TestCase):
             self.dispatch('translation_autopilot', max_page_ordinal=1, ordered=True,
                           scan_ahead={'pages':[dict(self.entries[-1], ordinal=6)], 'settings':self.settings})
 
+    def test_cancel_in_direct_scan_cleans_scratch_and_preserves_project(self):
+        from manga_ai.engine import Cancelled
+
+        marker = self.root/'stop-scan'
+        before = self.project.read_bytes()
+
+        def analyse(*args, **kwargs):
+            marker.touch()
+            check_cancel(marker)
+
+        with patch.object(volume_scan, 'analyse', side_effect=analyse):
+            with self.assertRaises(Cancelled):
+                self.dispatch('scan_and_ocr_batch', pages=self.entries[:1],
+                              settings=self.settings, cancel=str(marker), worker_scope=str(self.project))
+        self.assertEqual(self.project.read_bytes(), before)
+        self.assertFalse(list(self.pages_root.glob('.jpeg-scan-*')))
+        with project_lock(str(self.project)+'.workers', timeout=0), project_lock(self.project, timeout=0):
+            pass
+
     def test_ordered_translation_stops_at_failed_earlier_group_in_a_legacy_run(self):
         service.save_profile(self.project, {'group_size':1})
         self.prepare_first()

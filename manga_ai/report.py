@@ -74,12 +74,14 @@ def severity(codes):
 
 def collect_items(log, texts):
     """Flatten a draft log into per-bubble items and per-page statuses."""
+    from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+    key, _ = find_key(DEFAULT_KEY_ENV)
     items, pages = [], []
     for page in log.get('pages', []):
         pid = page['page']
         if page.get('status') in ('failed', 'integrity_pending'):
             reason = 'output_integrity' if page['status'] == 'integrity_pending' else 'page_failed'
-            detail = page.get('error', '')
+            detail = redact_diagnostic(page.get('error', ''), key)
             pages.append({'page': pid, 'status': FIX, 'reasons': [reason], 'detail': detail})
             items.append({'page': pid, 'region': None, 'codes': [reason], 'severity': FIX,
                           'detail': detail, 'files': page.get('files', {})})

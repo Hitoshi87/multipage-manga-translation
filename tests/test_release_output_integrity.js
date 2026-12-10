@@ -24,6 +24,26 @@ assert.strictEqual(issue(['B001', 'B002'], ['B001', 'B001']), 'mapping_duplicate
 assert.strictEqual(issue(['B001'], ['B001']), null);
 assert.strictEqual(issue([], []), null);
 
+function File() { this.remove = () => { this.removed = true; }; }
+const exported = new File();
+const userEdit = new File();
+const scratch = {exists: true, getFiles: () => [exported],
+    remove() { this.exists = false; }};
+const start = jsx.indexOf('for(var bx=0;bx<order.length;bx++)');
+const barrierEnd = jsx.indexOf('var d=null,owned=false;', start);
+assert(start >= 0 && barrierEnd > start);
+const recovery = { File, order:[0,1], cfg:{label:''}, published:[],
+    tick: () => recovery.published.length === 0,
+    scratch, userEdit };
+vm.createContext(recovery);
+vm.runInContext(jsx.slice(jsx.indexOf('        function cleanupChapterStage('),
+    jsx.indexOf('        function build(')), recovery);
+assert.throws(() => vm.runInContext(jsx.slice(start, barrierEnd) +
+    'try { published.push(bi); } finally { cleanupChapterStage(scratch); }}', recovery), /Đã hủy/);
+assert.deepStrictEqual(recovery.published, [0]);
+assert(exported.removed && !scratch.exists && !userEdit.removed);
+recovery.cleanupChapterStage(scratch);  // Idempotent after a retry.
+
 const doc = {width: {as: () => 100}, height: {as: () => 100}, layers: [], close() {}};
 const original = {};
 const verify = {

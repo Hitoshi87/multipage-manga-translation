@@ -28,6 +28,44 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(saved['status'], 'failed')
         self.assertEqual(len(saved['attempts'][-1]['response_excerpt']), 1000)
 
+    def test_malformed_excerpt_redacts_custom_provider_key_before_truncating(self):
+        service.save_profile(self.project, {'group_size': 1, 'key_env': 'MMT_TEST_CUSTOM_KEY'})
+        run = service.prepare(self.project)['data']
+        group = run['groups'][0]
+        canary = 'sandbox-key-private-2198'
+        with (patch.dict('os.environ', {'MMT_TEST_CUSTOM_KEY': canary}),
+              patch.object(service, 'call_provider', return_value=('x' * 980 + canary, {}))):
+            with self.assertRaisesRegex(ValueError, 'Invalid translation JSON'):
+                service.run_group(self.project, run['id'], group['id'])
+        excerpt = service.load(self.project)['runs'][-1]['groups'][0]['attempts'][-1]['response_excerpt']
+        self.assertIn('[redacted]', excerpt)
+        self.assertNotIn(canary[:19], excerpt)
+
+    def test_cancel_after_provider_reply_releases_project_without_publishing(self):
+        from manga_ai.cli import dispatch
+        from manga_ai.project_lock import project_lock
+
+        run = service.prepare(self.project)['data']
+        group = run['groups'][0]
+        marker = self.dir/'cancel'
+
+        def provider(*args):
+            marker.touch()
+            return self.provider(*args)
+
+        request = {'operation': 'translation_run_group', 'project': str(self.project),
+                   'run_id': run['id'], 'group_id': group['id'], 'cancel': str(marker),
+                   'worker_scope': str(self.project)}
+        with patch.object(service, 'call_provider', side_effect=provider):
+            with self.assertRaisesRegex(ValueError, 'Đã hủy'):
+                dispatch(request)
+        saved = service.load(self.project)['runs'][-1]['groups'][0]
+        self.assertNotEqual(saved['status'], 'completed')
+        self.assertFalse(saved.get('results'))
+        marker.unlink()
+        with project_lock(str(self.project)+'.workers', timeout=0), project_lock(self.project, timeout=0):
+            pass
+
     def test_new_run_removes_all_name_suffixes_and_keeps_provider_text(self):
         run=service.prepare(self.project)['data'];group=run['groups'][0]
         raw=json.dumps({'translations':[{'id':group['targets'][0]['id'],'vi':'Ajisawa-san và Yuki-kun.','flags':[]}]})

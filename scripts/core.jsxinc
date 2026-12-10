@@ -1772,6 +1772,7 @@ var MTA = (function () {
         return cleared;
     }
     function saveAsWithTempFallback(doc, target, opts) {
+        if (target.exists) throw Error('File xuất đã tồn tại; giữ nguyên để đối soát.');
         var dialogs=app.displayDialogs;
         app.displayDialogs=DialogModes.NO;
         var extMatch = target && target.name ? target.name.match(/\.[^.]+$/) : null;
@@ -1822,6 +1823,7 @@ var MTA = (function () {
                 } finally {
                     if (retryTok) perfEnd(retryTok, { ok: retryOk, bytes: (target && target.exists) ? Number(target.length) : 0, error_code: retryErrCode });
                     try { if (tmp.exists) tmp.remove(); } catch (_) {}
+                    try { if (!retryOk && target.exists) target.remove(); } catch (_) {}
                 }
             }
         } finally { app.displayDialogs=dialogs; }

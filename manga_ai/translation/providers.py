@@ -8,6 +8,15 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 API_DEADLINE_SECONDS = 160  # The Photoshop bridge waits 180 seconds per RPC.
+DEFAULT_KEY_ENV = 'MANGA_TRANSLATION_API_KEY'
+_BEARER = re.compile(r'(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+')
+
+
+def redact_diagnostic(message, key=None):
+    text = str(message)
+    if key:
+        text = text.replace(key, '[redacted]')
+    return _BEARER.sub('Bearer [redacted]', text)
 
 
 def is_payment_required(error):
@@ -118,7 +127,7 @@ def openai_compatible(profile, system, payload):
                 detail = ''
                 try:
                     err = json.loads(raw).get('error')
-                    detail = ': ' + (err.get('message') if isinstance(err, dict) else str(err))[:120]
+                    detail = ': ' + redact_diagnostic(err.get('message') if isinstance(err, dict) else err, key)[:120]
                 except (ValueError, AttributeError, TypeError):
                     pass
                 if attempt == retries:
@@ -148,7 +157,7 @@ def openai_compatible(profile, system, payload):
         except (URLError, TimeoutError) as exc:
             if attempt == retries:
                 if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
-                    raise ProviderTimeoutError('API hết thời gian phản hồi') from exc
+                    raise ProviderTimeoutError('API hết thời gian phản hồi') from None
                 raise ValueError('Không kết nối được API') from None
         if attempt < retries:
             delay = min(2 ** attempt, 4, max(0,deadline-time.monotonic()))

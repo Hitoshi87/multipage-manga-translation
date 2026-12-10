@@ -204,6 +204,7 @@ tests/test_clean_layers.py
 tests/test_clean_safety.py
 tests/test_clean_upgrade.py
 tests/test_clean_visibility.js
+tests/test_credential_diagnostics.py
 tests/test_comic_text_ai.py
 tests/test_compact_png_cache.py
 tests/test_coordinates.py

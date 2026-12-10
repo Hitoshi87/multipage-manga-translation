@@ -1271,8 +1271,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             if str(exc) == 'Invalid translation JSON' and isinstance(raw, str):
                 # Keep bounded evidence of a malformed provider response so a
                 # resumed run can be diagnosed without repeating paid requests.
-                failure_meta = {**failure_meta, 'response_excerpt': raw[:1000]}
-            failure = {'at':now(),'status':'failed','error':str(exc)[:300],
+                failure_meta = {**failure_meta, 'response_excerpt': _provider_diagnostic(profile, raw, 1000)}
+            failure = {'at':now(),'status':'failed','error':_provider_diagnostic(profile, exc, 300),
                        'output_valid':False, **failure_meta, 'profile_revision':revision, 'prompt_revision':prompt_revision}
             if current_run['profile_revision'] == revision:
                 target['status'] = 'failed'
@@ -1281,6 +1281,12 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                 target.setdefault('prior_attempts', []).append(failure)
             save(path, latest)
         raise
+
+
+def _provider_diagnostic(profile, value, limit):
+    from .providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+    key, _ = find_key(profile.get('key_env', DEFAULT_KEY_ENV))
+    return redact_diagnostic(value, key)[:limit]
 
 
 def review_group(path, run_id, group_id, cancel=None):
@@ -1325,7 +1331,7 @@ def review_group(path, run_id, group_id, cancel=None):
         latest=load(path)
         target=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
         target.setdefault('review_attempts',[]).append({'at':now(),'status':'failed',
-            'error':str(exc)[:300], 'metadata':getattr(exc,'metadata',None) or meta or {}})
+            'error':_provider_diagnostic(profile, exc, 300), 'metadata':getattr(exc,'metadata',None) or meta or {}})
         save(path,latest)
         raise
     if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
@@ -1468,7 +1474,7 @@ def repair_quote_group(path,run_id,group_id,cancel=None):
     except Exception as exc:
         latest=load(path);dest=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
         dest.setdefault('quote_repairs',[]).append({'at':now(),'targets':[t['id'] for t in chosen],'changed':[],
-            'error':str(exc)[:300],'metadata':getattr(exc,'metadata',None) or meta or {}});save(path,latest)
+            'error':_provider_diagnostic(profile, exc, 300),'metadata':getattr(exc,'metadata',None) or meta or {}});save(path,latest)
         raise
 
 

@@ -385,8 +385,10 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
             response = {'ok': True, 'result': result}
             code = 0
         except Exception as exc:
-            worker_log(traceback.format_exc())
-            response = {'ok': False, 'error': str(exc), 'type': type(exc).__name__}
+            from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+            key, _ = find_key(DEFAULT_KEY_ENV)
+            worker_log(redact_diagnostic(traceback.format_exc(), key))
+            response = {'ok': False, 'error': redact_diagnostic(exc, key), 'type': type(exc).__name__}
             code = 1
         finally:
             try:

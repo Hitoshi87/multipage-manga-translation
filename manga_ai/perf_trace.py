@@ -189,6 +189,10 @@ def collect_cache_stats() -> dict:
 
 
 def _sanitize_value(key: str, value):
+    if key == 'error_code':
+        from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+        credential, _ = find_key(DEFAULT_KEY_ENV)
+        return _sanitize_id(redact_diagnostic(value, credential)) if value is not None else None
     if value is None:
         return None
     if key in ('run_id', 'page_id', 'group_id', 'request_id', 'operation', 'stage', 'event', 'process', 'format', 'error_type', 'error_code', 'stage_name'):

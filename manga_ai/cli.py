@@ -477,6 +477,7 @@ def main(argv=None):
         if not args.response:
             parser.error("--response bắt buộc với --request")
         from .worker_heartbeat import heartbeat
+        from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
         import time
         started = time.monotonic()
         def worker_log(message):
@@ -497,14 +498,16 @@ def main(argv=None):
                 response = {"ok": True, "result": result}
                 code = 0
             except Exception as exc:
-                traceback.print_exc()
+                key, _ = find_key(DEFAULT_KEY_ENV)
+                diagnostic = redact_diagnostic(traceback.format_exc(), key)
+                print(diagnostic, end='', file=sys.stderr)
                 if os.name=='nt':
                     try:
                         with (args.request.parent/'worker.log').open('a',encoding='utf-8') as log:
-                            log.write(traceback.format_exc())
+                            log.write(diagnostic)
                     except OSError:
                         pass
-                response = {"ok": False, "error": str(exc), "type": type(exc).__name__}
+                response = {"ok": False, "error": redact_diagnostic(exc, key), "type": type(exc).__name__}
                 code = 1
             worker_log('Worker kết thúc: '+str(code)+'; thời gian '+str(round(time.monotonic()-started,1))+' giây')
         write_json(args.response, response)

@@ -132,6 +132,16 @@ class OutputIntegrityTests(unittest.TestCase):
         self.call('checkpoint', value={**first, 'pages': [{'page': '001.jpg'}]})
         self.assertEqual(read_json(log['path'] + '.bak'), first)
 
+    def test_retried_publish_after_lost_ack_does_not_replace_verified_output(self):
+        self.fixture()
+        receipt = self.commit()
+        saved = self.pdf.read_bytes(), self.sidecar.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'đã tồn tại'):
+            self.call('publish', revision=receipt['revision'], stage=str(self.stage), native_verified=['pdf'])
+        self.assertEqual((self.pdf.read_bytes(), self.sidecar.read_bytes()), saved)
+        self.assertEqual(self.call('inspect')['state'], 'verified')
+        self.assertEqual(list(self.pdf.parent.glob('*.pdf')), [self.pdf])
+
     def test_publication_failure_preserves_conflicting_file_and_cleans_own_link(self):
         self.fixture()
         before = self.call('inspect')
