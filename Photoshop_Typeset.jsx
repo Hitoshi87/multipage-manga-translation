@@ -55,7 +55,7 @@
         translation.preferredSize = [720, 125];
         var imports = typesetTab.add('group');
         var sourceTools=sourceTab.add('group');
-        var openText = imports.add('button', undefined, 'Mở TXT/DOCX');
+        var openText = imports.add('button', undefined, 'Mở TXT/DOCX/XLSX');
         var openTranslations = imports.add('button', undefined, 'Thư mục bản dịch');
         var importResult = sourceTools.add('button', undefined, 'Mở manifest / dữ liệu chờ duyệt');
         var check = sourceTools.add('button', undefined, 'Kiểm tra Python');
@@ -2335,13 +2335,16 @@
             dlg.center();dlg.show();
         }); };
         openText.onClick = function () {
-            var file = File.openDialog('Chọn TXT hoặc DOCX'); if (!file) return;
+            var filters = /windows/i.test($.os)
+                ? 'Bản dịch TXT/DOCX/XLSX:*.txt;*.docx;*.xlsx'
+                : function (entry) { return entry instanceof Folder || /\.(txt|docx|xlsx)$/i.test(entry.name); };
+            var file = File.openDialog('Chọn bản dịch TXT/DOCX/XLSX', filters); if (!file) return;
             run(function () {
                 translation.text = rpc({operation: 'import', path: file.fsName}).text;
             });
         };
         openTranslations.onClick = function () {
-            var folder = Folder.selectDialog('Thư mục TXT/DOCX; ưu tiên bản _polished'); if (!folder) return;
+            var folder = Folder.selectDialog('Thư mục TXT/DOCX/XLSX (ưu tiên bản _polished)'); if (!folder) return;
             run(function () {
                 var imported = rpc({operation:'import', path:folder.fsName}); translation.text=imported.text;
                 tick('Đã nhập '+imported.files.length+' bản dịch; ghép theo số tên file ảnh.');

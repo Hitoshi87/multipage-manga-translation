@@ -259,6 +259,7 @@ tests/test_p7_snapshot_jsx.js
 tests/test_p7_snapshot_scan_ahead.py
 tests/test_paper_finish.py
 tests/test_photoshop_supervisor.py
+tests/test_photoshop_translation_import.js
 tests/test_preflight.py
 tests/test_project_lock.py
 tests/test_region_layers.js
