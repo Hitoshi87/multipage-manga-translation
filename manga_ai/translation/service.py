@@ -8,6 +8,7 @@ import re
 import unicodedata
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -114,7 +115,7 @@ def save_profile(path, profile):
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
-               'address_policy', 'dialogue_review', 'forbidden_terms')
+               'address_policy', 'dialogue_review', 'forbidden_terms', 'series_memory')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
@@ -135,6 +136,9 @@ def save_profile(path, profile):
         if state['profiles'] and field not in state['profiles'][-1]['values'] and field not in profile:
             defaults.pop(field)
     defaults.update(profile)
+    if 'series_memory' in defaults:
+        from .series_context import validate_setting
+        validate_setting(defaults['series_memory'])
     if 'forbidden_terms' in defaults:
         from .dialogue import is_latin_name
         terms = defaults['forbidden_terms']
@@ -1091,6 +1095,13 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             if fits(trial):
                 selected=[item]+selected
         if selected:payload['dialogue_memory']=selected
+    memory_settings = profile.get('series_memory') if run.get('translation_quality_version', 0) >= 4 else None
+    memory_snapshot = None
+    if memory_settings:
+        from . import series_context
+        memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load)
+        if memory_snapshot is not None:
+            series_context.add_context(payload, memory_snapshot[0]['facts'], fits)
     if refreshed:
         save(path, state)
     meta = None
@@ -1102,7 +1113,11 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         try:
             if run.get('translation_quality_version',0)>=4:
                 from .bilingual import cached_draft,save_draft
-                draft_signature=digest({'profile':profile,'system':run['compiled_system'],'payload':payload})
+                signature = {'profile': profile, 'system': run['compiled_system'], 'payload': payload}
+                if memory_snapshot is not None:
+                    snapshot, binding_digest, evidence_revisions = memory_snapshot
+                    signature['series_memory_revision'] = [snapshot['revision'], binding_digest, evidence_revisions]
+                draft_signature = digest(signature)
                 cached=cached_draft(path,run,group,draft_signature)
             if cached:
                 raw,meta=cached['raw_response'],cached['metadata']
@@ -1117,6 +1132,11 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
         meta.update(stage_seconds)
+        if memory_settings:
+            meta['series_memory'] = {'status': 'fallback' if memory_snapshot is None else 'resolved',
+                                     'fact_count': len(payload.get('series_memory', {}).get('facts', []))}
+            if memory_snapshot is not None:
+                meta['series_memory']['revision'] = memory_snapshot[0]['revision']
         if rereview_only:
             # Retain the first draft's cost in the original attempt.
             meta.pop('usage', None)
@@ -1247,7 +1267,10 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         elif rereview_only:
             group.pop('causal_ledger', None)
         group['status']='completed'
-        save(path,latest)
+        memory_guard = (series_context.publish(path, memory_settings, memory_snapshot, group, revisions, load)
+                        if memory_snapshot is not None else nullcontext())
+        with memory_guard:
+            save(path, latest)
         if run.get('translation_quality_version',0)>=4:
             try:
                 from .bilingual import archive
