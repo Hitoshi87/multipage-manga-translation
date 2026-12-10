@@ -863,7 +863,19 @@
                             s.layoutFallback.push({id:region.id, reason:String(fitError.message || fitError)});
                         }
                         textLayer.name = '[' + ({dialogue:'THOẠI',box:'Ô VUÔNG',shout:'HÉT'})[role] + '] ' + (region.merged_suspect ? '[NGHI GỘP Ô — CẦN TÁCH] ' : '') + textLayer.name;
-                        if(result.art_inpaint_ids){for(var ai=0;ai<result.art_inpaint_ids.length;ai++)if(result.art_inpaint_ids[ai]===region.id){textLayer.name='[AI PHỤC HỒI NỀN — CẦN DUYỆT] '+textLayer.name;if(!MTA.addWhiteStroke(copy,textLayer,Math.max(1,Math.min(4,copy.width.as('px')/480))))s.contrastReview.push(region.id);break;}}
+                        if(result.art_inpaint_ids){
+                            for(var ai=0;ai<result.art_inpaint_ids.length;ai++){
+                                if(result.art_inpaint_ids[ai]!==region.id)continue;
+                                textLayer.name='[AI PHỤC HỒI NỀN — CẦN DUYỆT] '+textLayer.name;
+                                var editableGrayPdf = colorModeIndex()===0 && savePdf.value && pdfLayers.value;
+                                if(!MTA.addArtInpaintStroke(copy,textLayer,Math.max(1,Math.min(4,copy.width.as('px')/480)),editableGrayPdf)){
+                                    s.contrastReview.push(region.id);
+                                    if(s.chapterIntegrity && editableGrayPdf && copy.mode===DocumentMode.GRAYSCALE)
+                                        throw Error(region.id+': Không tạo được viền tương phản native.');
+                                }
+                                break;
+                            }
+                        }
                         if(s.draft && s.draftReview){for(var dri=0;dri<s.draftReview.length;dri++)if(s.draftReview[dri].region_id===region.id){var dr=s.draftReview[dri];if(dr.flags.length || dr.source_status!=='verified')textLayer.name='[NHÁP CẦN DUYỆT] '+textLayer.name;break;}}
                         var wasCleaned=false;
                         for(var cleanedIndex=0;cleanedIndex<result.applied.length;cleanedIndex++) if(result.applied[cleanedIndex]===region.id) wasCleaned=true;
@@ -1606,12 +1618,20 @@
             var created=MTA.addBubbleText(at.doc,context.group,context.region,newText,cfg),placed=MTA.lastLayout();
             try{
                 created.name=prefix+item.region+' | '+newText.substr(0,40).replace(/[\r\n]/g,' ');created.visible=wasVisible;
-                if(/AI PHỤC HỒI/.test(old.name) && !MTA.addWhiteStroke(at.doc,created,Math.max(1,Math.min(4,at.doc.width.as('px')/480))))throw Error('Không tạo được viền tương phản.');
+                if(/AI PHỤC HỒI/.test(old.name)){
+                    var editablePdf=/\.pdf$/i.test(at.doc.name)||!!MTA.artInpaintStrokeGroup(old);
+                    if(!MTA.addArtInpaintStroke(at.doc,created,Math.max(1,Math.min(4,at.doc.width.as('px')/480)),editablePdf))
+                        throw Error('Không tạo được viền tương phản.');
+                }
                 // Keep the original layer until the new one has passed placement and the file saves.
                 old.visible=false;reviewSave(at.doc);
             }catch(e){
                 old.visible=wasVisible;
-                try{created.remove();}catch(_){}
+                try{
+                    var owner=MTA.artInpaintStrokeGroup(created);
+                    created.remove();
+                    if(owner && !owner.layers.length)owner.remove();
+                }catch(_){}
                 throw Error('Chưa lưu file Photoshop (lỗi ở bước tạo layer / lưu lần 1): '+String(e.message||e));
             }
             try{

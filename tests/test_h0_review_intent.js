@@ -30,7 +30,14 @@ function makeRelayoutEnv(opts = {}) {
     let saveCount = 0;
 
     const layers = [];
-    const group = { typename: 'LayerSet', name: 'TYPESET', layers };
+    const strokeCalls = [];
+    const group = {
+        typename: 'LayerSet',
+        name: opts.strokeOwner ? 'VIỀN TƯƠNG PHẢN AI' : 'TYPESET',
+        layers,
+        removed: false,
+        remove() { this.removed = true; },
+    };
     function makeLayer(name, text, visible = true) {
         const layer = {
             name,
@@ -104,7 +111,9 @@ function makeRelayoutEnv(opts = {}) {
             lastLayout() {
                 return this._last;
             },
-            addWhiteStroke() {
+            artInpaintStrokeGroup(layer) { return opts.strokeOwner && layer.parent === group ? group : null; },
+            addArtInpaintStroke(d, layer, pixels, nativeGray) {
+                strokeCalls.push({ layer, nativeGray });
                 if (opts.failStroke) return false;
                 return true;
             },
@@ -116,7 +125,7 @@ function makeRelayoutEnv(opts = {}) {
     });
 
     vm.runInContext(relayoutAndReview, ctx);
-    return { ctx, layers, oldLayer, rpcCalls, saves, savedSnapshots, sidecarWrites };
+    return { ctx, layers, group, oldLayer, rpcCalls, saves, savedSnapshots, sidecarWrites, strokeCalls };
 }
 
 // 1. Style/line-count/text relayout never sends translation_accept or approve_lettering.
@@ -149,6 +158,32 @@ function makeRelayoutEnv(opts = {}) {
     assert.strictEqual(env.layers[0], env.oldLayer);
     assert.strictEqual(env.oldLayer.visible, false, 'Hidden uncleaned layer must stay hidden on rollback');
     assert.strictEqual(env.rpcCalls.length, 0);
+}
+
+// 2b. Relayout inside an existing art-inpaint stroke group: the editable-PDF path is requested,
+// and an unverified stroke (missing/disabled/incorrect and not restorable) aborts before any save,
+// removing only the new layer while the group still holds the original text.
+{
+    const env = makeRelayoutEnv({ oldVisible: true, strokeOwner: true, failStroke: true });
+    env.ctx.MTA.addBubbleText = function (d, grp, region, text, cfg) {
+        const created = { name: `${region} | ${text}`, visible: true, parent: grp, typename: 'ArtLayer',
+            textItem: { contents: text },
+            remove() { grp.layers.splice(grp.layers.indexOf(this), 1); } };
+        grp.layers.unshift(created);
+        this._last = { styleId: 'regular', selection: { lines: 1 }, content: text };
+        return created;
+    };
+    const item = { region: 'B001', segment_id: 'seg_1', file: '/tmp/001.pdf' };
+    assert.throws(
+        () => env.ctx.reviewRelayout(item, 'Câu mới', 'run_1', '/tmp/project.json', 'regular', 0),
+        /Chưa lưu file Photoshop.*viền tương phản/,
+    );
+    assert.strictEqual(env.strokeCalls.length, 1);
+    assert.strictEqual(env.strokeCalls[0].nativeGray, true, 'existing stroke group keeps the editable-PDF path');
+    assert.strictEqual(env.saves.length, 0);
+    assert.deepStrictEqual(env.layers, [env.oldLayer]);
+    assert.strictEqual(env.group.removed, false, 'group that still holds the original text is kept');
+    assert.strictEqual(env.oldLayer.visible, true);
 }
 
 // 3. Failure at Save #1 rolls back cleanly with zero disk writes.

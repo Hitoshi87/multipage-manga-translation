@@ -5,6 +5,7 @@ const vm = require('vm');
 const core = fs.readFileSync('scripts/core.jsxinc', 'utf8');
 const script = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
 const hide = core.slice(core.indexOf('    function hideUncleanedText('), core.indexOf('    function saveCopy('));
+const owner = core.slice(core.indexOf('    var artStrokeGroupName'), core.indexOf('    function hasLayerEffects('));
 const build = script.slice(script.indexOf('        function build('), script.indexOf('        // Shared volume pipeline:'));
 let lastLayout;
 const context = {
@@ -56,5 +57,5 @@ const context = {
     }
 };
 vm.createContext(context);
-vm.runInContext(hide + build + '\nMTA.hideUncleanedText = hideUncleanedText; build(state, false, true, false);', context);
+vm.runInContext(owner + hide + build + '\nMTA.hideUncleanedText = hideUncleanedText; build(state, false, true, false);', context);
 assert.deepStrictEqual(Array.from(context.state.manualText), ['B001', 'B003']);

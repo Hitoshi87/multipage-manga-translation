@@ -403,13 +403,14 @@ var MTA = (function () {
         var b = layer.bounds;
         return [b[0].as('px'), b[1].as('px'), b[2].as('px'), b[3].as('px')];
     }
-    function addWhiteStroke(doc, layer, pixels, rgb) {
-        // New text layers only; preserves editable text. If this Photoshop
-        // version rejects layer effects, the caller records a review issue.
+    function addWhiteStroke(doc, layer, pixels, rgb, explicitTarget) {
+        // Native layer effects preserve the underlying editable text.
         try {
             app.activeDocument=doc;doc.activeLayer=layer;
             var id=charIDToTypeID, action=new ActionDescriptor(), ref=new ActionReference();
-            ref.putProperty(id('Prpr'),id('Lefx'));ref.putEnumerated(id('Lyr '),id('Ordn'),id('Trgt'));
+            ref.putProperty(id('Prpr'),id('Lefx'));
+            if(explicitTarget)ref.putIdentifier(id('Lyr '),layer.id);
+            else ref.putEnumerated(id('Lyr '),id('Ordn'),id('Trgt'));
             action.putReference(id('null'),ref);
             var effects=new ActionDescriptor(), stroke=new ActionDescriptor(), color=new ActionDescriptor();
             effects.putUnitDouble(id('Scl '),id('#Prc'),100);
@@ -425,6 +426,99 @@ var MTA = (function () {
             action.putObject(id('T   '),id('Lefx'),effects);executeAction(id('setd'),action,DialogModes.NO);
             return true;
         } catch (_) { return false; }
+    }
+    var artStrokeGroupName = 'VIỀN TƯƠNG PHẢN AI';
+    function artInpaintStrokeGroup(layer) {
+        var parent = layer.parent;
+        return parent && parent.typename === 'LayerSet' && parent.name === artStrokeGroupName ? parent : null;
+    }
+    function hasLayerEffects(layer) {
+        var id = charIDToTypeID, ref = new ActionReference();
+        ref.putIdentifier(id('Lyr '),layer.id);
+        return executeActionGet(ref).hasKey(id('Lefx'));
+    }
+    function whiteOutsideStroke(stroke, pixels) {
+        var id = charIDToTypeID, sid = stringIDToTypeID;
+        if(stroke.hasKey(sid('present')) && !stroke.getBoolean(sid('present')))return false;
+        if(!stroke.hasKey(id('enab')) || !stroke.getBoolean(id('enab')))return false;
+        if(!stroke.hasKey(id('Styl')) || stroke.getEnumerationValue(id('Styl')) !== id('OutF'))return false;
+        if(stroke.getEnumerationValue(id('Md  ')) !== id('Nrml'))return false;
+        if(stroke.getEnumerationValue(id('PntT')) !== id('SClr'))return false;
+        if(stroke.getUnitDoubleType(id('Sz  ')) !== id('#Pxl'))return false;
+        // AM stores fractional pixel values at finite precision.
+        if(!(Math.abs(stroke.getUnitDoubleValue(id('Sz  '))-pixels) <= 0.001))return false;
+        if(stroke.getUnitDoubleType(id('Opct')) !== id('#Prc') || stroke.getUnitDoubleValue(id('Opct')) !== 100)return false;
+        if(!stroke.hasKey(id('Clr ')))return false;
+        var kind = stroke.getObjectType(id('Clr ')), color = stroke.getObjectValue(id('Clr '));
+        if(kind === id('Grsc'))return color.hasKey(id('Gry ')) && color.getDouble(id('Gry ')) === 0;
+        if(kind === id('RGBC'))return color.hasKey(id('Rd  ')) && color.hasKey(id('Grn ')) && color.hasKey(id('Bl  '))
+            && color.getDouble(id('Rd  ')) === 255 && color.getDouble(id('Grn ')) === 255 && color.getDouble(id('Bl  ')) === 255;
+        return false;
+    }
+    function artStrokeActive(layer, pixels) {
+        // A group named as ours is not proof: the designer may have deleted,
+        // disabled, hidden or recoloured its stroke. Read the native effect.
+        try {
+            var id = charIDToTypeID, sid = stringIDToTypeID, ref = new ActionReference();
+            ref.putIdentifier(id('Lyr '),layer.id);
+            var info = executeActionGet(ref);
+            if(info.hasKey(sid('layerFXVisible')) && !info.getBoolean(sid('layerFXVisible')))return false;
+            if(!info.hasKey(id('Lefx')))return false;
+            var fx = info.getObjectValue(id('Lefx'));
+            if(fx.hasKey(sid('masterFXSwitch')) && !fx.getBoolean(sid('masterFXSwitch')))return false;
+            if(fx.hasKey(id('FrFX')) && whiteOutsideStroke(fx.getObjectValue(id('FrFX')),pixels))return true;
+            if(fx.hasKey(sid('frameFXMulti'))){
+                var list = fx.getList(sid('frameFXMulti'));
+                for(var i=0;i<list.count;i++)if(whiteOutsideStroke(list.getObjectValue(i),pixels))return true;
+            }
+            return false;
+        }catch(_){return false;}
+    }
+    function showLayerEffects(layer) {
+        try {
+            var id = charIDToTypeID, action = new ActionDescriptor(), list = new ActionList(), ref = new ActionReference();
+            ref.putClass(id('Lefx'));ref.putIdentifier(id('Lyr '),layer.id);
+            list.putReference(ref);action.putList(id('null'),list);
+            executeAction(id('Shw '),action,DialogModes.NO);
+        }catch(_){}
+    }
+    function addArtInpaintStroke(doc, layer, pixels, nativeGray) {
+        if(nativeGray === false || doc.mode !== DocumentMode.GRAYSCALE)return addWhiteStroke(doc,layer,pixels);
+        // Photoshop can reject a layered grayscale PDF when FrFX is attached
+        // directly to the text. A normal, single-text group renders the same
+        // native effect and lets it follow later text edits automatically.
+        var group = artInpaintStrokeGroup(layer), created = false;
+        try {
+            app.activeDocument = doc;
+            if(!group){
+                group = layer.parent.layerSets.add();created = true;
+                group.name = artStrokeGroupName;
+                group.move(layer,ElementPlacement.PLACEBEFORE);
+                group.blendMode = BlendMode.NORMAL;
+                layer.move(group,ElementPlacement.INSIDE);
+            }else if(group.blendMode !== BlendMode.NORMAL){
+                group.blendMode = BlendMode.NORMAL;
+            }
+            // Keep a stroke that is still active; rewrite one that is missing,
+            // disabled or no longer a white outside stroke, then read it back.
+            if(!artStrokeActive(group,pixels)){
+                if(!addWhiteStroke(doc,group,pixels,null,true))throw Error('Không đặt được viền nhóm chữ.');
+                // "Hide all effects" survives a rewrite of the effect itself.
+                if(!artStrokeActive(group,pixels))showLayerEffects(group);
+            }
+            if(!artStrokeActive(group,pixels))throw Error('Viền nhóm chữ không hoạt động sau khi ghi.');
+            // Art lettering uses the white stroke in place of the style's
+            // own stroke, as it did when both targeted the text layer.
+            if(hasLayerEffects(layer) && !disableTextStroke(doc,layer))throw Error('Không thay được viền chữ của style.');
+            doc.activeLayer = layer;
+            return true;
+        }catch(_){
+            if(created){
+                try{if(artInpaintStrokeGroup(layer))layer.move(group,ElementPlacement.PLACEBEFORE);}catch(_move){}
+                try{if(!group.layers.length)group.remove();}catch(_remove){}
+            }
+            return false;
+        }
     }
     // Pure layout planner (no Photoshop calls): unitWidth(str) is the width of a
     // string at size 1, refRatio the line ink height per size. It finds the
@@ -1649,6 +1743,21 @@ var MTA = (function () {
     function applyLeading(t, lead, pixels, resolution) {
         if (!lead.auto) t.leading = UnitValue(pixels * 72 / resolution, 'pt');
     }
+    function disableTextStroke(doc, layer) {
+        try {
+            app.activeDocument = doc; doc.activeLayer = layer;
+            var id = charIDToTypeID, action = new ActionDescriptor(), ref = new ActionReference();
+            ref.putProperty(id('Prpr'), id('Lefx')); ref.putEnumerated(id('Lyr '), id('Ordn'), id('Trgt'));
+            action.putReference(id('null'), ref);
+            var effects = new ActionDescriptor(), stroke = new ActionDescriptor();
+            effects.putUnitDouble(id('Scl '), id('#Prc'), 100);
+            stroke.putBoolean(id('enab'), false);
+            effects.putObject(id('FrFX'), id('FrFX'), stroke);
+            action.putObject(id('T   '), id('Lefx'), effects);
+            executeAction(id('setd'), action, DialogModes.NO);
+            return true;
+        }catch(_){return false;}
+    }
     function clearTextStrokeFX(doc, container) {
         if (!doc || !container || !container.layers) return false;
         var cleared = false;
@@ -1657,19 +1766,7 @@ var MTA = (function () {
             if (l && l.typename === 'LayerSet') {
                 if (clearTextStrokeFX(doc, l)) cleared = true;
             } else if (l && typeof LayerKind !== 'undefined' && l.kind === LayerKind.TEXT) {
-                try {
-                    app.activeDocument = doc; doc.activeLayer = l;
-                    var id = charIDToTypeID, action = new ActionDescriptor(), ref = new ActionReference();
-                    ref.putProperty(id('Prpr'), id('Lefx')); ref.putEnumerated(id('Lyr '), id('Ordn'), id('Trgt'));
-                    action.putReference(id('null'), ref);
-                    var effects = new ActionDescriptor(), stroke = new ActionDescriptor();
-                    effects.putUnitDouble(id('Scl '), id('#Prc'), 100);
-                    stroke.putBoolean(id('enab'), false);
-                    effects.putObject(id('FrFX'), id('FrFX'), stroke);
-                    action.putObject(id('T   '), id('Lefx'), effects);
-                    executeAction(id('setd'), action, DialogModes.NO);
-                    cleared = true;
-                } catch (_) {}
+                if (disableTextStroke(doc, l)) cleared = true;
             }
         }
         return cleared;
@@ -1736,8 +1833,9 @@ var MTA = (function () {
         var review = doc.layerSets.add();
         review.name = 'CẦN CLEAN THỦ CÔNG — CHỮ ẨN';
         for (var i = layers.length - 1; i >= 0; i--) {
-            layers[i].move(review, ElementPlacement.INSIDE);
-            layers[i].visible = false;
+            var layer = layers[i], owner = artInpaintStrokeGroup(layer);
+            (owner || layer).move(review, ElementPlacement.INSIDE);
+            layer.visible = false;
         }
         review.visible = false;
     }
@@ -1826,5 +1924,5 @@ var MTA = (function () {
         return savePsd ? psd : pdf;
     }
     return {perf: perf, letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, verifyChapterOutput:verifyChapterOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
-            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, paragraphText: paragraphText, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
+            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, paragraphText: paragraphText, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, addArtInpaintStroke:addArtInpaintStroke, artInpaintStrokeGroup:artInpaintStrokeGroup, artStrokeActive:artStrokeActive, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();
