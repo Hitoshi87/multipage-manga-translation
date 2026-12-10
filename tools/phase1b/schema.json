@@ -1,0 +1,249 @@
+{
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "batch": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 119
+    },
+    "rows": {
+      "type": "object",
+      "patternProperties": {
+        "^B[0-9]{3}$": {
+          "type": "object",
+          "properties": {
+            "stage": {
+              "enum": [
+                "edit",
+                "compare",
+                "done"
+              ]
+            },
+            "final": {
+              "type": "string"
+            },
+            "errors": {
+              "type": "object",
+              "properties": {
+                "A": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "axis": {
+                        "enum": [
+                          "",
+                          "meaning",
+                          "omission",
+                          "addition",
+                          "speaker",
+                          "addressee",
+                          "wrong_hierarchy",
+                          "intra_scene_drift",
+                          "directional_mismatch",
+                          "glossary",
+                          "terminology",
+                          "continuity",
+                          "propagation",
+                          "naturalness"
+                        ]
+                      },
+                      "severity": {
+                        "enum": [
+                          "",
+                          "Critical",
+                          "Major",
+                          "Minor"
+                        ]
+                      },
+                      "root": {
+                        "enum": [
+                          "",
+                          "OCR_root",
+                          "Translation_root"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "axis",
+                      "severity",
+                      "root"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "B": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "axis": {
+                        "enum": [
+                          "",
+                          "meaning",
+                          "omission",
+                          "addition",
+                          "speaker",
+                          "addressee",
+                          "wrong_hierarchy",
+                          "intra_scene_drift",
+                          "directional_mismatch",
+                          "glossary",
+                          "terminology",
+                          "continuity",
+                          "propagation",
+                          "naturalness"
+                        ]
+                      },
+                      "severity": {
+                        "enum": [
+                          "",
+                          "Critical",
+                          "Major",
+                          "Minor"
+                        ]
+                      },
+                      "root": {
+                        "enum": [
+                          "",
+                          "OCR_root",
+                          "Translation_root"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "axis",
+                      "severity",
+                      "root"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "A",
+                "B"
+              ],
+              "additionalProperties": false
+            },
+            "terms": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "jp": {
+                    "type": "string"
+                  },
+                  "A": {
+                    "type": "string"
+                  },
+                  "B": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "enum": [
+                      "",
+                      "chapter",
+                      "glossary"
+                    ]
+                  },
+                  "A_use": {
+                    "enum": [
+                      "",
+                      "ok",
+                      "error"
+                    ]
+                  },
+                  "B_use": {
+                    "enum": [
+                      "",
+                      "ok",
+                      "error"
+                    ]
+                  }
+                },
+                "required": [
+                  "jp",
+                  "A",
+                  "B",
+                  "scope",
+                  "A_use",
+                  "B_use"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "semantic_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "overhead_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "excluded_gaps": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "speaker": {
+              "type": "string"
+            },
+            "addressee": {
+              "type": "string"
+            },
+            "visual": {
+              "enum": [
+                "",
+                "Có",
+                "Không",
+                "Chưa rõ"
+              ]
+            },
+            "winner": {
+              "enum": [
+                "",
+                "A",
+                "B",
+                "Ngang nhau"
+              ]
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "stage",
+            "final",
+            "errors",
+            "terms",
+            "semantic_ms",
+            "overhead_ms",
+            "excluded_gaps",
+            "speaker",
+            "addressee",
+            "visual",
+            "winner",
+            "note"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "version",
+    "batch",
+    "index",
+    "rows"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}
