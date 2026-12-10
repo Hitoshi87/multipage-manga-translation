@@ -70,3 +70,50 @@ class SeriesMemoryTest(unittest.TestCase):
         self.memory.db.execute('PRAGMA user_version=100')
         with self.assertRaisesRegex(ValueError, 'Unsupported'):
             SeriesMemory(self.path)
+
+    def approve(self, identifier, page, kind, subject, object_id, value, *, known=None, until=None):
+        fact = Fact(identifier, page.id, kind, subject, object_id, value,
+                    known or page.position, page.position, until)
+        self.memory.propose(fact, **self.change('propose-' + identifier))
+        self.memory.decide(fact.id, 'approved', **self.change('approve-' + identifier))
+
+    def test_causal_retrieval_across_volumes_and_directed_addresses(self):
+        from manga_ai.translation.series_memory import Scope, Target
+        page = evidence()
+        self.memory.add_evidence(page, **self.change('source'))
+        self.approve('name', page, 'alias', 'p1', '', 'Lam')
+        self.approve('term', page, 'term', '星図', '', 'tinh đồ')
+        self.approve('forward', page, 'address', 'p1', 'p2', 'anh')
+        self.approve('reverse', page, 'address', 'p2', 'p1', 'em')
+        self.approve('future', page, 'event', 'secret', '星図', 'spoiler', known=Position(2, 1, 6))
+        self.approve('expires', page, 'address', 'p1', 'p2', 'chị', until=Position(2, 1, 6))
+        other = evidence(evidence_id='e2', edition='en')
+        self.memory.add_evidence(other, **self.change('other-source'))
+        self.approve('edition', other, 'term', '星図', '', 'other edition')
+        targets = [Target('forward', Position(2, 1, 5), '005', '星図', 'p1', 'p2'),
+                   Target('reverse', Position(2, 1, 6), '006', '星図', 'p2', 'p1'),
+                   Target('unknown', Position(2, 1, 7), '007', '星図', 'p1')]
+        scope = Scope('fixture', 'ja', 'order-r1')
+        revisions = {page.source_ref: page.source_revision}
+        snapshot = self.memory.retrieve(scope, targets, revisions, audit_id='group-1')
+        self.assertEqual({row['id']: row['target_ids'] for row in snapshot['facts']}, {
+            'name': ['forward', 'reverse', 'unknown'], 'term': ['forward', 'reverse', 'unknown'],
+            'forward': ['forward'], 'reverse': ['reverse'],
+        })
+        self.assertEqual(self.memory.retrieve(scope, targets, {}, limit=1)['facts'], [])
+        self.assertEqual(self.memory.retrieve(Scope('fixture', 'ja', 'order-r2'), targets, revisions)['facts'], [])
+        self.assertEqual(self.memory.db.execute('SELECT count(*) FROM retrievals').fetchone()[0], 1)
+        self.memory.invalidate_evidence(page.id, page.source_revision, **self.change('ocr-corrected'))
+        self.assertEqual(self.memory.retrieve(scope, targets, revisions)['facts'], [])
+
+    def test_conflicting_values_and_same_page_knowledge_are_excluded(self):
+        from manga_ai.translation.series_memory import Scope, Target
+        page = evidence()
+        self.memory.add_evidence(page, **self.change('source'))
+        for identifier, value in [('f1', 'tinh đồ'), ('f2', 'bản đồ sao')]:
+            self.approve(identifier, page, 'term', '星図', '', value)
+        self.approve('future', page, 'event', 'secret', '星図', 'spoiler', known=Position(1, 1, 2))
+        result = self.memory.retrieve(Scope('fixture', 'ja', 'order-r1'),
+                                      [Target('t', Position(1, 1, 2), '002', '星図')],
+                                      {page.source_ref: page.source_revision})
+        self.assertEqual(result['facts'], [])

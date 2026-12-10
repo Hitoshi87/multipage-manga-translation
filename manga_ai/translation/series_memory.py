@@ -15,7 +15,7 @@ FACT_TYPES = frozenset({
     'relationship', 'address', 'event', 'scene', 'chapter_summary',
 })
 APPROVAL_STATES = frozenset({'proposed', 'approved', 'revoked'})
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _text(value, *, limit=1024):
@@ -102,6 +102,7 @@ class SeriesMemory:
         try:
             if create:
                 self._initialize()
+            self._migrate()
             self._check_schema(self.db)
         except BaseException:
             self.db.close()
@@ -148,6 +149,23 @@ class SeriesMemory:
             PRAGMA user_version=1;
             COMMIT;
         """)
+
+
+    def _migrate(self):
+        if self.db.execute('PRAGMA user_version').fetchone()[0] != 1:
+            return
+        with self.transaction(write=True):
+            if self.db.execute('PRAGMA user_version').fetchone()[0] != 1:
+                return
+            self.db.execute("""
+                CREATE TABLE retrievals (
+                    id TEXT PRIMARY KEY, series TEXT NOT NULL, edition TEXT NOT NULL,
+                    order_revision TEXT NOT NULL, earliest TEXT NOT NULL, latest TEXT NOT NULL,
+                    revision TEXT NOT NULL, fact_ids TEXT NOT NULL,
+                    retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            self.db.execute('PRAGMA user_version=2')
 
     @property
     def revision(self):
@@ -267,3 +285,99 @@ class SeriesMemory:
         with cls(destination) as restored:
             with restored.transaction(write=True):
                 restored.db.execute('UPDATE memory_state SET revision=? WHERE id=1', (uuid.uuid4().hex,))
+
+    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None):
+        """Return approved exact matches enforceable across the entire target group."""
+        if not targets or not 1 <= limit <= 32:
+            raise ValueError('Invalid Series Memory request')
+        if len({target.id for target in targets}) != len(targets):
+            raise ValueError('Duplicate target ID')
+        protected = protected_pages()
+        earliest = min(target.position for target in targets).key()
+        latest = max(target.position for target in targets).key()
+        with self.transaction(write=audit_id is not None):
+            revision = self.revision
+            matches = {}
+            if not any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
+                rows = self.db.execute(
+                    """SELECT f.*,e.source_revision,e.source_ref,e.page_id,e.position AS evidence_position
+                       FROM facts f JOIN evidence e ON e.id=f.evidence_id
+                       WHERE e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
+                         AND f.status='approved' AND f.known_from<? AND f.valid_from<=?
+                         AND (f.valid_until IS NULL OR f.valid_until>?)
+                       ORDER BY f.known_from DESC,f.confidence DESC,f.id""",
+                    (scope.series, scope.edition, scope.order_revision, earliest, earliest, latest),
+                )
+                for row in rows:
+                    if (evidence_revisions.get(row['source_ref']) != row['source_revision']
+                            or is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id'])):
+                        continue
+                    for target in targets:
+                        if target.matches(row):
+                            key = target.id, row['kind'], row['subject'], row['object']
+                            matches.setdefault(key, {}).setdefault(row['value'], row)
+            selected = {}
+            for (target_id, *_), values in matches.items():
+                if len(values) != 1:
+                    continue
+                row = next(iter(values.values()))
+                item = selected.setdefault(row['id'], {
+                    'id': row['id'], 'kind': row['kind'], 'subject': row['subject'],
+                    'object': row['object'], 'value': row['value'], 'target_ids': [],
+                })
+                item['target_ids'].append(target_id)
+            snapshot = {'revision': revision, 'facts': list(selected.values())[:limit]}
+            if audit_id is not None:
+                self._record_retrieval(audit_id, scope, earliest, latest, snapshot)
+            return snapshot
+
+    def _record_retrieval(self, audit_id, scope, earliest, latest, snapshot):
+        """Explicit offline audit. Record IDs and time interval without dialogue text."""
+        _text(audit_id)
+        record = (audit_id, scope.series, scope.edition, scope.order_revision, earliest, latest,
+                  snapshot['revision'], json.dumps([fact['id'] for fact in snapshot['facts']]))
+        saved = self.db.execute(
+            'SELECT id,series,edition,order_revision,earliest,latest,revision,fact_ids FROM retrievals WHERE id=?',
+            (audit_id,),
+        ).fetchone()
+        if saved is not None:
+            if tuple(saved) != record:
+                raise MemoryConflict('Retrieval ID has already been used')
+            return
+        self.db.execute(
+            'INSERT INTO retrievals (id,series,edition,order_revision,earliest,latest,revision,fact_ids) VALUES (?,?,?,?,?,?,?,?)',
+            record,
+        )
+
+
+@dataclass(frozen=True)
+class Scope:
+    series: str
+    edition: str
+    order_revision: str
+
+    def __post_init__(self):
+        for value in (self.series, self.edition, self.order_revision):
+            _text(value)
+
+
+@dataclass(frozen=True)
+class Target:
+    id: str
+    position: Position
+    page_id: str
+    source: str
+    speaker: str = ''
+    addressee: str = ''
+
+    def matches(self, row):
+        subject = row['subject']
+        object_id = row['object']
+        if row['kind'] in {'address', 'relationship'}:
+            return (subject, object_id) == (self.speaker, self.addressee)
+        if row['kind'] in {'character', 'alias', 'title', 'role'}:
+            return subject in (self.speaker, self.addressee) or bool(object_id and object_id in self.source)
+        if row['kind'] in {'term', 'glossary'}:
+            return subject in self.source
+        # Narrative facts need an explicit reference. No broad chapter summaries.
+        return bool(object_id and object_id in self.source)
