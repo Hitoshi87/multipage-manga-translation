@@ -29,6 +29,7 @@ class LocalProviderTest(unittest.TestCase):
     def response(*chunks, status=200):
         response = MagicMock()
         response.status = status
+        response.isclosed.return_value = False
         response.read1.side_effect = [*chunks, b'']
         return response
 

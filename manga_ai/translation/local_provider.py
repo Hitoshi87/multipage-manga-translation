@@ -58,7 +58,7 @@ def _request(profile, resource, *, body=None, consume):
 
             def chunks():
                 size = 0
-                while True:
+                while not response.isclosed():
                     timeout = remaining()
                     if socket is not None:
                         socket.settimeout(timeout)

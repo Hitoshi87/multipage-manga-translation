@@ -271,6 +271,7 @@ tests/test_paper_finish.py
 tests/test_photoshop_supervisor.py
 tests/test_photoshop_translation_import.js
 tests/test_preflight.py
+tests/test_post_overnight_integration.py
 tests/test_project_lock.py
 tests/test_reference_alignment.py
 tests/test_region_layers.js
