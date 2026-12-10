@@ -115,7 +115,7 @@ def save_profile(path, profile):
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
-               'address_policy', 'dialogue_review', 'forbidden_terms', 'series_memory')
+               'address_policy', 'dialogue_review', 'forbidden_terms', 'series_memory', 'local_stream')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
@@ -150,6 +150,13 @@ def save_profile(path, profile):
     compose(defaults)
     from .providers import PROVIDERS
     if defaults['provider_kind'] not in PROVIDERS:raise ValueError('Provider không được hỗ trợ')
+    if defaults['provider_kind'] == 'local_openai_compatible':
+        from .local_provider import endpoint
+        endpoint(defaults['base_url'])
+        if defaults['vision_mode'] != 'off' or type(defaults.get('local_stream', False)) is not bool:
+            raise ValueError('Local provider requires text mode and optional boolean streaming')
+    elif 'local_stream' in defaults:
+        raise ValueError('Local streaming requires a local provider')
     if defaults['vision_mode'] not in ('off','target_crop','page'):raise ValueError('Chế độ vision không hợp lệ')
     if not (1024 <= int(defaults['max_input_chars']) <= 1000000 and 0 <= int(defaults['context_segments']) <= 20):
         raise ValueError('Giới hạn context không hợp lệ')
@@ -168,9 +175,10 @@ def save_profile(path, profile):
         value=defaults[field]
         if value is not None and (type(value) not in (int,float) or not 0 <= value <= 100000):
             raise ValueError('Giá token không hợp lệ')
-    url = urlsplit(defaults['base_url'])
-    if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
-        raise ValueError('Base URL phải là HTTPS không chứa credential hoặc query')
+    if defaults['provider_kind'] != 'local_openai_compatible':
+        url = urlsplit(defaults['base_url'])
+        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError('Base URL phải là HTTPS không chứa credential hoặc query')
     rev = digest(defaults)
     if not state['profiles'] or state['profiles'][-1]['revision'] != rev:
         state['profiles'].append({'revision':rev, 'created_at':now(), 'values':defaults})
@@ -1052,6 +1060,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         if not fits(payload):
             raise ValueError('Payload vision vượt giới hạn ký tự; giảm nhóm')
         call_profile={**profile,'_vision_images':image_parts(plan)}
+    if cancel and profile.get('provider_kind') == 'local_openai_compatible':
+        call_profile = {**call_profile, '_local_cancel': cancel}
     # Older projects retain their compiled prompt while gaining the request
     # instructions for the new optional output and image annotations.
     legacy_guidance = {}
@@ -1307,6 +1317,9 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
 
 
 def _provider_diagnostic(profile, value, limit):
+    if profile.get('provider_kind') == 'local_openai_compatible':
+        from .providers import redact_diagnostic
+        return redact_diagnostic(value)[:limit]
     from .providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
     key, _ = find_key(profile.get('key_env', DEFAULT_KEY_ENV))
     return redact_diagnostic(value, key)[:limit]

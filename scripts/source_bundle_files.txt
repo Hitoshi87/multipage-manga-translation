@@ -126,6 +126,7 @@ manga_ai/translation/grouping.py
 manga_ai/translation/ledger.py
 manga_ai/translation/presets/mayonaka_sample.json
 manga_ai/translation/output_integrity.py
+manga_ai/translation/local_provider.py
 manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
@@ -251,6 +252,7 @@ tests/test_integrated_review.py
 tests/test_japanese_ink.py
 tests/test_layout_plan_parity.py
 tests/test_lettering_planner.js
+tests/test_local_provider.py
 tests/test_model_downloads.py
 tests/test_model_preview.py
 tests/test_name_replacements.js

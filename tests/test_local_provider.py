@@ -1,0 +1,94 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import MagicMock, patch
+
+from manga_ai.translation import providers, service
+from manga_ai.translation.local_provider import available_models
+from tests import test_translation_continuity as fixtures
+
+
+class LocalProviderTest(unittest.TestCase):
+    profile = {'base_url': 'http://127.0.0.1:11808/v1', 'model': 'fixture-ja-vi',
+               'provider_kind': 'local_openai_compatible', 'timeout': 10, 'max_tokens': 100}
+
+    def test_cloud_and_redirect_are_never_used(self):
+        with patch('manga_ai.translation.local_provider.HTTPConnection') as connect:
+            with self.assertRaisesRegex(ValueError, 'loopback'):
+                providers.call({**self.profile, 'base_url': 'http://example.org:8080/v1'},
+                               'system', {'segments': []})
+            connect.assert_not_called()
+            response = self.response(status=302)
+            connect.return_value.getresponse.return_value = response
+            with self.assertRaisesRegex(ValueError, 'redirect refused'):
+                providers.call(self.profile, 'system', {'segments': []})
+            self.assertEqual(connect.call_count, 1)
+
+    @staticmethod
+    def response(*chunks, status=200):
+        response = MagicMock()
+        response.status = status
+        response.read1.side_effect = [*chunks, b'']
+        return response
+
+    def test_model_listing_token_usage_and_no_key_lookup(self):
+        output = '{"translations":[{"id":"r","vi":"Chào.","flags":[]}]}'
+        result = {'model': self.profile['model'], 'choices': [{'finish_reason': 'stop',
+                                                              'message': {'content': output}}],
+                  'usage': {'prompt_tokens': 12, 'completion_tokens': 9}}
+        with patch('manga_ai.translation.local_provider.HTTPConnection') as connect, \
+                patch.object(providers, 'find_key', side_effect=AssertionError('key must not be queried')):
+            server = connect.return_value
+            server.getresponse.side_effect = [
+                self.response(json.dumps({'data': [{'id': self.profile['model']}]}).encode()),
+                self.response(json.dumps(result).encode()),
+            ]
+            self.assertEqual(available_models(self.profile), [self.profile['model']])
+            translated, metadata = providers.call(self.profile, 'system', {'segments': [{'id': 'r'}]})
+            self.assertEqual(translated, output)
+            self.assertEqual(metadata['usage'], result['usage'])
+            self.assertEqual(server.request.call_args.args[:2], ('POST', '/v1/chat/completions'))
+            self.assertEqual(server.request.call_args.kwargs['headers'], {'Content-Type': 'application/json'})
+
+    def test_stream_must_finish_and_cancel_is_checked_before_connect(self):
+        record = {'model': self.profile['model'], 'choices': [{'index': 0,
+                  'delta': {'content': 'Chào.'}, 'finish_reason': 'stop'}]}
+        frame = ('data: ' + json.dumps(record) + '\n\n').encode()
+        with patch('manga_ai.translation.local_provider.HTTPConnection') as connect:
+            server = connect.return_value
+            server.getresponse.side_effect = [
+                self.response(frame[:7], frame[7:], b'data: [DONE]\n\n'),
+                self.response(frame),
+            ]
+            profile = {**self.profile, 'local_stream': True}
+            data, _ = providers.call(profile, 'system', {})
+            self.assertEqual(data, 'Chào.')
+            with self.assertRaisesRegex(providers.ProviderJSONError, 'completion marker'):
+                providers.call(profile, 'system', {})
+            connect.reset_mock()
+            with TemporaryDirectory() as name:
+                cancel = Path(name) / 'cancel'
+                cancel.touch()
+                with self.assertRaisesRegex(ValueError, 'Đã hủy'):
+                    providers.call({**profile, '_local_cancel': cancel}, 'system', {})
+            connect.assert_not_called()
+
+    def test_v4_profile_validation_and_runtime_dispatch(self):
+        fixtures.ContinuityTests.setUp(self)
+        service.save_profile(self.project, self.profile)
+        run = service.prepare(self.project)['data']
+
+        def result(method, resource, body=None, headers=None):
+            content = json.loads(json.loads(body)['messages'][-1]['content'])
+            output, _ = fixtures.ContinuityTests.answer(content)
+            server.getresponse.return_value = self.response(json.dumps({
+                'model': self.profile['model'], 'choices': [{'finish_reason': 'stop',
+                                                            'message': {'content': output}}]}).encode())
+
+        with patch('manga_ai.translation.local_provider.HTTPConnection') as connect:
+            server = connect.return_value
+            server.request.side_effect = result
+            group = service.run_group(self.project, run['id'], run['groups'][0]['id'])['data']
+            self.assertEqual(group['status'], 'completed')
+            self.assertEqual(group['attempts'][-1]['backend'], 'local_openai_compatible')

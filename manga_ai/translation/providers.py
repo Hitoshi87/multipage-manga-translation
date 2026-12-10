@@ -166,7 +166,12 @@ def openai_compatible(profile, system, payload):
 
 
 
-PROVIDERS = {'openai_compatible': openai_compatible}
+def local_openai_compatible(profile, system, payload):
+    from .local_provider import complete
+    return complete(profile, system, payload)
+
+
+PROVIDERS = {'openai_compatible': openai_compatible, 'local_openai_compatible': local_openai_compatible}
 
 
 def call(profile, system, payload):
