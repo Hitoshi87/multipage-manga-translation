@@ -122,6 +122,8 @@ def _evidence_revisions(root, binding, load_project):
 def _confirmed(segment, field):
     record = segment.get(field)
     if isinstance(record, dict) and record.get('status') in {'confirmed', 'verified'}:
+        if 'source_revision' in record and record['source_revision'] != segment['source_revision']:
+            return ''
         value = record.get('candidate')
         if isinstance(value, str) and value.strip() and value.casefold() != 'unknown':
             return value

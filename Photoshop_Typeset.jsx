@@ -3,6 +3,7 @@
 #include "scripts/lettering_styles.jsxinc"
 #include "scripts/style_manager.jsxinc"
 #include "scripts/dialogue_policy.jsxinc"
+#include "scripts/series_memory.jsxinc"
 #include "scripts/address_review.jsxinc"
 #include "scripts/core.jsxinc"
 #include "scripts/repair.jsxinc"
@@ -2214,8 +2215,19 @@
             vision.selection=prior.vision_mode==='target_crop'?1:(prior.vision_mode==='page'?2:0);
             vision.helpTip='Chỉ bật nếu provider hỗ trợ ảnh. Crop có thể chứa nội dung lân cận; page gửi cả trang và có thể lộ diễn biến.';
             var autoAccept=dlg.add('checkbox',undefined,'Tự chấp nhận câu không có flag sau QA kỹ thuật (không kiểm chứng nghĩa)');autoAccept.value=!!prior.auto_accept;
+            var memoryConfig=prior.series_memory || false;
+            var memoryBar=dlg.add('group');
+            var memoryButton=memoryBar.add('button',undefined,'Series Memory…');
+            var memoryStatus=memoryBar.add('statictext',undefined,memoryConfig?'Bật · '+memoryConfig.database:'Tắt');
+            memoryButton.onClick=function(){
+                var selected=MTAMemory.open(project,memoryConfig,rpc,series.text);
+                if(selected===undefined)return;
+                memoryConfig=selected;
+                memoryStatus.text=selected?'Bật · '+selected.database:'Tắt';
+                note.text='Bấm Lưu profile hoặc Tạo lượt mới để áp dụng.';
+            };
             var action=dlg.add('group');
-            var saveProfile=action.add('button',undefined,'Lưu profile');var previewPrompt=action.add('button',undefined,'Xem prompt');var previewGroup=action.add('button',undefined,'Xem nhóm');var sampleProfile=action.add('button',undefined,'Mẫu Mayonaka');
+            var saveProfile=action.add('button',undefined,'Lưu profile');var previewPrompt=action.add('button',undefined,'Xem prompt');var previewGroup=action.add('button',undefined,'Xem context nhóm');var sampleProfile=action.add('button',undefined,'Mẫu Mayonaka');
             var indexPages=action.add('button',undefined,'Scan / index trang');var newRun=action.add('button',undefined,'Tạo lượt mới');var runTranslation=action.add('button',undefined,'Dịch / tiếp tục');
             var editOcr=action.add('button',undefined,'Sửa OCR');var reviewTranslation=action.add('button',undefined,'Duyệt câu');var importFeedback=action.add('button',undefined,'Nhập sửa tay…');var applyPage=action.add('button',undefined,'Dùng trang đang mở');
             var draftReview=dlg.add('button',undefined,'Xem bản dịch nháp trang đang mở (chưa duyệt)');
@@ -2229,6 +2241,7 @@
                 var terms=MTADialogue.parseTerms(forbidden.text);
                 if(terms.length||prior.forbidden_terms!==undefined)value.forbidden_terms=terms;
                 if(examples.text||prior.style_examples!==undefined)value.style_examples=examples.text;
+                if(memoryConfig)value.series_memory=memoryConfig;
                 return value;
             }
             function loadProject(){return rpc({operation:'translation_load',project:project});}
@@ -2251,7 +2264,7 @@
                 for(var n=0;n<run.groups.length;n++)if(run.groups[n].status!=='completed'){selected=run.groups[n];break;}
                 if(!selected && run.groups.length)selected=run.groups[0];if(!selected)throw Error('Lượt này không có nhóm.');
                 var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:selected.id});
-                var d=new Window('dialog','Prompt + dữ liệu nhóm');var t=d.add('edittext',undefined,'SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count,{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];d.add('button',undefined,'Đóng',{name:'ok'});d.show();
+                var d=new Window('dialog','Prompt + dữ liệu nhóm');var t=d.add('edittext',undefined,'SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':''),{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];d.add('button',undefined,'Đóng',{name:'ok'});d.show();
             }catch(e){alert(e.message);}};
             indexPages.onClick=function(){try{
                 var sources=inputFolder?inputFolder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}):docs.slice(0);

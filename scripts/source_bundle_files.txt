@@ -127,6 +127,7 @@ manga_ai/translation/ledger.py
 manga_ai/translation/presets/mayonaka_sample.json
 manga_ai/translation/output_integrity.py
 manga_ai/translation/local_provider.py
+manga_ai/translation/memory_workbench.py
 manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
@@ -175,6 +176,7 @@ scripts/lettering_styles.jsxinc
 scripts/prepare_rc_editor_demo.py
 scripts/redraw_tools.jsxinc
 scripts/repair.jsxinc
+scripts/series_memory.jsxinc
 scripts/setup_ai.py
 scripts/setup_aot.py
 scripts/setup_assist_models.py
@@ -256,6 +258,7 @@ tests/test_japanese_ink.py
 tests/test_layout_plan_parity.py
 tests/test_lettering_planner.js
 tests/test_local_provider.py
+tests/test_memory_workbench.py
 tests/test_model_downloads.py
 tests/test_model_preview.py
 tests/test_name_replacements.js

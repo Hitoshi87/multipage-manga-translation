@@ -1010,60 +1010,24 @@ def _apply_text_qa(rows, group, run, sources, positions, profile):
             row['_qa_warnings'] = list(dict.fromkeys(existing + warnings))
 
 
-def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
-    from .grouping import completed_before, payload_for_group, prior_readings, reading_order
+def _group_context(path, state, run, group, current, positions, profile):
+    from .grouping import completed_before, payload_for_group, prior_readings
     from .ledger import causal_ledger
     from .prompts import LEDGER_OUTPUT, VISION_LABELS
-    from .qa import ledger_terms
-    state = load(path)
-    run = next((r for r in state['runs'] if r['id']==run_id),None)
-    if not run: raise ValueError('Không tìm thấy run')
-    group = next((g for g in run['groups'] if g['id']==group_id),None)
-    if not group: raise ValueError('Không tìm thấy nhóm')
-    previous_group = None
-    repaired_rows = {}
-    if rereview_only:
-        if group['status'] != 'completed' or dialogue_review_status(group) not in REREVIEW_STATUSES:
-            raise ValueError('Nhóm không có lượt rà lỗi hoặc bị bỏ qua')
-        if any(row.get('status') == 'human_approved' or row.get('lettering_status') == 'human_approved'
-               or any(edit.get('reason') not in ('slip_retry', 'quote_retry') for edit in row.get('history', []))
-               for row in group['results']):
-            raise ValueError('Nhóm đã có bản dịch được chỉnh sửa hoặc duyệt')
-        repaired_rows = {row['id']: row for row in group['results'] if row.get('history')}
-        previous_group = group
-        group = {**group, 'status': 'pending'}
-    elif group['status']=='completed':
-        return envelope('translation','completed',group,job_id=run_id)
-    if not run.get('compiled_system'):
-        raise ValueError('Lượt cũ chưa lưu prompt; tạo lượt dịch mới để giữ đúng provenance')
-    profile_record = effective_profile(state, run)
-    profile = profile_record['values']
-    if rereview_only and (run.get('translation_quality_version', 0) < 4 or
-                          not profile.get('dialogue_review') or profile_record['revision'] != run['profile_revision']):
-        raise ValueError('Lượt dịch hoặc profile không hỗ trợ rà lại từ bản nháp đã lưu')
-    current, positions = reading_order(state)
-    if not _group_sources_current(group, current, allow_excluded_targets=rereview_only):
-        raise ValueError('Nguồn đã thay đổi; tạo run mới')
-    if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
-    refreshed = refresh_stream_profile(run, profile_record)
-    revision = run['profile_revision']
-    prompt_revision = run['compiled_system_revision']
+
     payload=payload_for_group({**group, 'context': _dialogue_context(group['context'], current)})
     mode=profile.get('vision_mode','off')
-    call_profile=profile
+    plan = None
     def fits(candidate):
         return len(run['compiled_system'])+len(json.dumps(candidate,ensure_ascii=False)) <= int(profile.get('max_input_chars',24000))
 
     if not fits(payload):
         raise ValueError('Payload dịch vượt giới hạn ký tự; giảm độ dài profile hoặc kích thước nhóm')
     if mode!='off':
-        from .vision import image_plan,public_plan,image_parts
+        from .vision import image_plan, public_plan
         plan=image_plan(state,group,mode);payload['image_context']=public_plan(plan)
         if not fits(payload):
             raise ValueError('Payload vision vượt giới hạn ký tự; giảm nhóm')
-        call_profile={**profile,'_vision_images':image_parts(plan)}
-    if cancel and profile.get('provider_kind') == 'local_openai_compatible':
-        call_profile = {**call_profile, '_local_cancel': cancel}
     # Older projects retain their compiled prompt while gaining the request
     # instructions for the new optional output and image annotations.
     legacy_guidance = {}
@@ -1114,6 +1078,82 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load)
         if memory_snapshot is not None:
             series_context.add_context(payload, memory_snapshot[0]['facts'], fits)
+    return payload, plan, selected_terms, memory_settings, memory_snapshot
+
+
+def preview_group(path, run_id, group_id):
+    """Build the pending Draft context without dispatching or persisting it."""
+    from .grouping import reading_order
+    state = load(path)
+    run = next((row for row in state['runs'] if row['id'] == run_id), None)
+    group = next((row for row in run['groups'] if row['id'] == group_id), None) if run else None
+    if not group or not run.get('compiled_system'):
+        raise ValueError('Không tìm thấy nhóm hoặc prompt snapshot')
+    profile_record = effective_profile(state, run)
+    profile = profile_record['values']
+    current, positions = reading_order(state)
+    if not _group_sources_current(group, current, allow_excluded_targets=group['status'] == 'completed'):
+        raise ValueError('Nguồn đã thay đổi; tạo run mới')
+    refresh_stream_profile(run, profile_record)
+    payload, _, _, settings, snapshot = _group_context(path, state, run, group, current, positions, profile)
+    memory = {'status': 'off' if not settings else 'fallback'}
+    if snapshot is not None:
+        selected = payload.get('series_memory', {}).get('facts', [])
+        memory = {'status': 'ready', 'revision': snapshot[0]['revision'],
+                  'selected': len(selected), 'eligible': len(snapshot[0]['facts'])}
+    return {'system': run['compiled_system'], 'payload': payload,
+            'input_chars': len(run['compiled_system']) + len(json.dumps(payload, ensure_ascii=False)),
+            'max_input_chars': int(profile.get('max_input_chars', 24000)),
+            'omitted_context_count': group.get('omitted_context_count', 0), 'memory': memory,
+            'historical_group': group['status'] == 'completed'}
+
+
+def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
+    from .grouping import prior_readings, reading_order
+    from .ledger import causal_ledger
+    from .qa import ledger_terms
+    state = load(path)
+    run = next((r for r in state['runs'] if r['id']==run_id),None)
+    if not run: raise ValueError('Không tìm thấy run')
+    group = next((g for g in run['groups'] if g['id']==group_id),None)
+    if not group: raise ValueError('Không tìm thấy nhóm')
+    previous_group = None
+    repaired_rows = {}
+    if rereview_only:
+        if group['status'] != 'completed' or dialogue_review_status(group) not in REREVIEW_STATUSES:
+            raise ValueError('Nhóm không có lượt rà lỗi hoặc bị bỏ qua')
+        if any(row.get('status') == 'human_approved' or row.get('lettering_status') == 'human_approved'
+               or any(edit.get('reason') not in ('slip_retry', 'quote_retry') for edit in row.get('history', []))
+               for row in group['results']):
+            raise ValueError('Nhóm đã có bản dịch được chỉnh sửa hoặc duyệt')
+        repaired_rows = {row['id']: row for row in group['results'] if row.get('history')}
+        previous_group = group
+        group = {**group, 'status': 'pending'}
+    elif group['status']=='completed':
+        return envelope('translation','completed',group,job_id=run_id)
+    if not run.get('compiled_system'):
+        raise ValueError('Lượt cũ chưa lưu prompt; tạo lượt dịch mới để giữ đúng provenance')
+    profile_record = effective_profile(state, run)
+    profile = profile_record['values']
+    if rereview_only and (run.get('translation_quality_version', 0) < 4 or
+                          not profile.get('dialogue_review') or profile_record['revision'] != run['profile_revision']):
+        raise ValueError('Lượt dịch hoặc profile không hỗ trợ rà lại từ bản nháp đã lưu')
+    current, positions = reading_order(state)
+    if not _group_sources_current(group, current, allow_excluded_targets=rereview_only):
+        raise ValueError('Nguồn đã thay đổi; tạo run mới')
+    if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
+    refreshed = refresh_stream_profile(run, profile_record)
+    revision = run['profile_revision']
+    prompt_revision = run['compiled_system_revision']
+    payload, plan, selected_terms, memory_settings, memory_snapshot = _group_context(
+        path, state, run, group, current, positions, profile)
+    mode = profile.get('vision_mode', 'off')
+    call_profile = profile
+    if plan is not None:
+        from .vision import image_parts
+        call_profile = {**profile, '_vision_images': image_parts(plan)}
+    if cancel and profile.get('provider_kind') == 'local_openai_compatible':
+        call_profile = {**call_profile, '_local_cancel': cancel}
     if refreshed:
         save(path, state)
     meta = None
@@ -1279,8 +1319,10 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         elif rereview_only:
             group.pop('causal_ledger', None)
         group['status']='completed'
-        memory_guard = (series_context.publish(path, memory_settings, memory_snapshot, group, revisions, load)
-                        if memory_snapshot is not None else nullcontext())
+        memory_guard = nullcontext()
+        if memory_snapshot is not None:
+            from .series_context import publish
+            memory_guard = publish(path, memory_settings, memory_snapshot, group, revisions, load)
         with memory_guard:
             save(path, latest)
         if run.get('translation_quality_version',0)>=4:
