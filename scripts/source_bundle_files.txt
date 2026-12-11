@@ -131,6 +131,7 @@ manga_ai/translation/memory_workbench.py
 manga_ai/translation/prompts.py
 manga_ai/translation/providers.py
 manga_ai/translation/qa.py
+manga_ai/translation/reference_review.py
 manga_ai/translation/replay_fixture.py
 manga_ai/translation/scene_context.py
 manga_ai/translation/series_context.py
@@ -177,6 +178,7 @@ scripts/prepare_rc_editor_demo.py
 scripts/redraw_tools.jsxinc
 scripts/repair.jsxinc
 scripts/series_memory.jsxinc
+scripts/reference_review.jsxinc
 scripts/setup_ai.py
 scripts/setup_aot.py
 scripts/setup_assist_models.py
@@ -279,6 +281,7 @@ tests/test_post_overnight_integration.py
 tests/test_project_lock.py
 tests/test_rc_editor.py
 tests/test_reference_alignment.py
+tests/test_reference_review.py
 tests/test_region_layers.js
 tests/test_regional_ocr.py
 tests/test_release_held_out.py

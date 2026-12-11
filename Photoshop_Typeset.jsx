@@ -4,6 +4,7 @@
 #include "scripts/style_manager.jsxinc"
 #include "scripts/dialogue_policy.jsxinc"
 #include "scripts/series_memory.jsxinc"
+#include "scripts/reference_review.jsxinc"
 #include "scripts/address_review.jsxinc"
 #include "scripts/core.jsxinc"
 #include "scripts/repair.jsxinc"
@@ -2257,6 +2258,11 @@
             var memoryBar=dlg.add('group');
             var memoryButton=memoryBar.add('button',undefined,'Series Memory…');
             var memoryStatus=memoryBar.add('statictext',undefined,memoryConfig?'Bật · '+memoryConfig.database:'Tắt');
+            var referenceButton=memoryBar.add('button',undefined,'Đối chiếu bản tham chiếu…');
+            referenceButton.onClick=function(){
+                var page=app.documents.length?decodeURI(app.activeDocument.name):'';
+                MTAReference.open(project,series.text,page,rpc);
+            };
             memoryButton.onClick=function(){
                 var selected=MTAMemory.open(project,memoryConfig,rpc,series.text);
                 if(selected===undefined)return;

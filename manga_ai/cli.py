@@ -197,6 +197,9 @@ def _dispatch(request):
         if action == 'local_models':
             from .translation.local_provider import inspect
             return inspect(request['base_url'], request.get('model'))
+        if action == 'reference_propose' or action == 'reference_record':
+            from .translation import reference_review
+            return (reference_review.propose if action == 'reference_propose' else reference_review.record)(request)
         if action == 'memory':
             from .translation.memory_workbench import dispatch as memory_dispatch
             return memory_dispatch(request)

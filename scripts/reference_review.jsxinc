@@ -1,0 +1,117 @@
+/* Reference Edition page review. ExtendScript ES3. */
+var MTAReference = (function () {
+    function open(project, seriesName, pageName, rpc) {
+        var dialog = new Window('dialog', 'Đối chiếu bản tham chiếu · Beta');
+        dialog.alignChildren = 'fill';
+        var reference = null, proposal = null, inputs = null, decisions = {};
+        function field(row, name, value, width) {
+            row.add('statictext', undefined, name);
+            var control = row.add('edittext', undefined, value);
+            control.characters = width;
+            return control;
+        }
+        function button(row, label, handle) {
+            var control = row.add('button', undefined, label);
+            control.onClick = function () {
+                try { handle(); } catch (error) { status.text = String(error.message || error); }
+            };
+            return control;
+        }
+        var source = dialog.add('group');
+        var series = field(source, 'Series', seriesName, 18);
+        var targetEdition = field(source, 'Edition đích', '', 12);
+        var targetPage = field(source, 'Trang đích', pageName, 15);
+        var ref = dialog.add('group');
+        var label = ref.add('statictext', undefined, 'Chưa chọn project');
+        button(ref, 'Chọn project JSON…', function () {
+            var chosen = File.openDialog('Chọn project tham chiếu có quyền sử dụng');
+            if (chosen) { reset(); reference = chosen; label.text = decodeURI(chosen.name); }
+        });
+        var referenceEdition = field(ref, 'Edition', '', 12);
+        var referencePage = field(ref, 'Trang', '', 15);
+        var rights = dialog.add('checkbox', undefined, 'Tôi có quyền dùng project tham chiếu và đã kiểm tra cặp trang');
+        var actions = dialog.add('group');
+        var list = dialog.add('listbox', undefined, []);
+        list.preferredSize = [710, 180];
+        var evidence = dialog.add('edittext', undefined, '', {multiline:true,readonly:true,scrolling:true});
+        evidence.preferredSize = [710, 108];
+        var text = dialog.add('edittext', undefined, '', {multiline:true,scrolling:true});
+        text.preferredSize = [710, 62];
+        var review = dialog.add('group');
+        var reviewer = field(review, 'Người kiểm tra', '', 20);
+        var status = dialog.add('statictext', undefined, 'Chọn hai trang tương ứng.');
+        status.preferredSize = [710, 20];
+
+        function reset() {
+            proposal = inputs = null;
+            decisions = {};
+            list.removeAll();
+            evidence.text = text.text = '';
+        }
+        series.onChange = targetEdition.onChange = targetPage.onChange = function () {
+            if (proposal) reset();
+        };
+        referenceEdition.onChange = referencePage.onChange = rights.onClick = series.onChange;
+        function currentInputs() {
+            return {operation:'translation_reference_propose', project:project, reference:reference.fsName,
+                series:series.text, target_edition:targetEdition.text, reference_edition:referenceEdition.text,
+                target_page:targetPage.text, reference_page:referencePage.text, authorized:rights.value===true};
+        }
+        function selected() {
+            return proposal && list.selection ? proposal.pairs[list.selection.index] : null;
+        }
+        function addDecision(action) {
+            var row = selected();
+            if (!row) throw Error('Chọn cặp để kiểm tra.');
+            decisions[row.target_id] = {target_id:row.target_id, action:action, text:text.text};
+            list.selection.text = row.target_region + '   ' + row.score + '   ' + (action==='accept'?'Đã ghi nhận':'Đã từ chối');
+        }
+        button(actions, 'Ghép vùng', function () {
+            if (!reference) throw Error('Hãy chọn project tham chiếu.');
+            reset();
+            inputs = currentInputs();
+            proposal = rpc(inputs);
+            for (var i=0; i<proposal.pairs.length; i++) {
+                var row = proposal.pairs[i];
+                list.add('item', row.target_region+'   '+row.score+(row.ambiguous?'   · cần đối chiếu split/merge':''));
+            }
+            status.text = proposal.pairs.length+' cặp · '+proposal.unmatched_targets.length+' vùng đích chưa ghép · '
+                +proposal.unmatched_references.length+' vùng tham chiếu chưa ghép · '+proposal.needs_split_merge_review.length+' vùng cần đối chiếu';
+            if (proposal.pairs.length) { list.selection = 0; list.onChange(); }
+        });
+        button(actions, 'Mở ảnh đích', function () {
+            if (!proposal || !(new File(proposal.target_image)).execute()) throw Error('Chưa mở được ảnh đích.');
+        });
+        button(actions, 'Mở ảnh tham chiếu', function () {
+            if (!proposal || !(new File(proposal.reference_image)).execute()) throw Error('Chưa mở được ảnh tham chiếu.');
+        });
+        list.onChange = function () {
+            var row = selected();
+            if (!row) return;
+            evidence.text = 'OCR đích: '+row.target_ocr+'\nOCR tham chiếu: '+row.reference_ocr+
+                '\nBằng chứng: '+row.evidence.join(', ')+(row.ambiguous?' · có phương án cạnh tranh':'');
+            text.text = decisions[row.target_id] ? decisions[row.target_id].text : row.translation;
+        };
+        button(review, 'Ghi nhận cặp', function () { addDecision('accept'); });
+        button(review, 'Từ chối cặp', function () { addDecision('reject'); });
+        button(review, 'Lưu biên nhận JSON…', function () {
+            if (!proposal || MJSON.stringify(inputs)!==MJSON.stringify(currentInputs())) throw Error('Hãy ghép vùng lại.');
+            var rows = [];
+            for (var id in decisions) if (decisions.hasOwnProperty(id)) rows.push(decisions[id]);
+            if (!rows.length) throw Error('Chưa có cặp nào được kiểm tra.');
+            var output = File.saveDialog('Lưu biên nhận vào một file JSON mới');
+            if (!output) return;
+            var request = currentInputs();
+            request.operation = 'translation_reference_record';
+            request.revision = proposal.revision;
+            request.output = output.fsName;
+            request.reviewer = reviewer.text;
+            request.decisions = rows;
+            var result = rpc(request);
+            status.text = 'Đã lưu '+result.decisions+' quyết định. Bản dịch project giữ nguyên.';
+        });
+        dialog.add('button', undefined, 'Đóng', {name:'cancel'});
+        dialog.show();
+    }
+    return {open:open};
+}());
