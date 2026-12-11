@@ -24,7 +24,8 @@ def baberu_files():
     return ['models/baberu/' + name for name in FILES]
 
 
-def check_auto_flow(root=None, doctor_fn=None, key_fn=None, package_fn=None, key_env='MANGA_TRANSLATION_API_KEY'):
+def check_auto_flow(root=None, doctor_fn=None, key_fn=None, package_fn=None, key_env='MANGA_TRANSLATION_API_KEY',
+                    skip_cloud_key=False):
     root = Path(root) if root is not None else ROOT
     package_fn = package_fn or (lambda name: find_spec(name) is not None)
     if doctor_fn is None:
@@ -58,9 +59,10 @@ def check_auto_flow(root=None, doctor_fn=None, key_fn=None, package_fn=None, key
     items.append(_item('baberu', 'Baberu OCR (đọc chữ Nhật)', absent(baberu_files()), DL + 'auto'))
     ai_missing = absent(AI_CLEAN)
     items.append(_item('ai_clean', 'AI vẽ lại nền (CTD + LaMa)', ai_missing, DL + 'auto', required=False))
-    key = key_fn(key_env)
-    items.append(_item('api_key', 'API key dịch', [] if key.get('present') else ['API key'],
-                       'Dán API key vào ô API key trong tab Tự động', required=True))
+    if not skip_cloud_key:
+        key = key_fn(key_env)
+        items.append(_item('api_key', 'API key dịch', [] if key.get('present') else ['API key'],
+                           'Dán API key vào ô API key trong tab Tự động', required=True))
     engine = 'art_draft' if not ai_missing else 'baseline'
     plan = ['Nhận diện: AI (balloon.onnx) + chữ (comic_text_int8)', 'Đọc chữ Nhật: Baberu OCR (chạy trên máy)',
             'Xoá chữ: ' + ('engine AI vẽ lại nền art_draft (CTD + LaMa)' if engine == 'art_draft'

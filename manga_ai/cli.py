@@ -194,6 +194,9 @@ def _dispatch(request):
     if isinstance(operation, str) and operation.startswith('translation_'):
         from .translation import service
         action = operation[len('translation_'):]
+        if action == 'local_models':
+            from .translation.local_provider import inspect
+            return inspect(request['base_url'], request.get('model'))
         if action == 'memory':
             from .translation.memory_workbench import dispatch as memory_dispatch
             return memory_dispatch(request)
@@ -293,7 +296,8 @@ def _dispatch(request):
             return {'marked': mark_reviewed(request['state'], request['keys'], request.get('status', 'done'))}
         if action == 'env_check':
             from .environment import check_auto_flow
-            return check_auto_flow(key_env=request.get('key_env','MANGA_TRANSLATION_API_KEY'))
+            return check_auto_flow(key_env=request.get('key_env','MANGA_TRANSLATION_API_KEY'),
+                                   skip_cloud_key=request.get('skip_cloud_key') is True)
         if action == 'key_status':
             from .translation.providers import key_status
             return key_status(request.get('key_env','MANGA_TRANSLATION_API_KEY'))

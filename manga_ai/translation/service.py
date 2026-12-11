@@ -115,7 +115,7 @@ def save_profile(path, profile):
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
-               'address_policy', 'dialogue_review', 'forbidden_terms', 'series_memory', 'local_stream')
+               'address_policy', 'dialogue_review', 'forbidden_terms', 'series_memory', 'local_stream', 'local_base_url', 'local_model', 'allow_cloud_fallback')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
@@ -152,13 +152,21 @@ def save_profile(path, profile):
     compose(defaults)
     from .providers import PROVIDERS
     if defaults['provider_kind'] not in PROVIDERS:raise ValueError('Provider không được hỗ trợ')
-    if defaults['provider_kind'] == 'local_openai_compatible':
+    kind = defaults['provider_kind']
+    if kind in {'local_openai_compatible', 'hybrid_openai_compatible'}:
         from .local_provider import endpoint
-        endpoint(defaults['base_url'])
+        endpoint(defaults['base_url'] if kind == 'local_openai_compatible' else defaults.get('local_base_url', ''))
         if defaults['vision_mode'] != 'off' or type(defaults.get('local_stream', False)) is not bool:
-            raise ValueError('Local provider requires text mode and optional boolean streaming')
+            raise ValueError('Local/Hybrid cần chế độ chỉ văn bản')
     elif 'local_stream' in defaults:
         raise ValueError('Local streaming requires a local provider')
+    hybrid_fields = {'local_base_url', 'local_model', 'allow_cloud_fallback'}
+    if kind == 'hybrid_openai_compatible':
+        if (not isinstance(defaults.get('local_model'), str) or not defaults['local_model'].strip()
+                or type(defaults.get('allow_cloud_fallback', False)) is not bool):
+            raise ValueError('Hybrid cần model local và lựa chọn cloud rõ ràng')
+    elif hybrid_fields.intersection(defaults):
+        raise ValueError('Cấu hình cloud fallback chỉ dành cho Hybrid')
     if defaults['vision_mode'] not in ('off','target_crop','page'):raise ValueError('Chế độ vision không hợp lệ')
     if not (1024 <= int(defaults['max_input_chars']) <= 1000000 and 0 <= int(defaults['context_segments']) <= 20):
         raise ValueError('Giới hạn context không hợp lệ')
@@ -1152,7 +1160,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
     if plan is not None:
         from .vision import image_parts
         call_profile = {**profile, '_vision_images': image_parts(plan)}
-    if cancel and profile.get('provider_kind') == 'local_openai_compatible':
+    hybrid = profile.get('provider_kind') == 'hybrid_openai_compatible'
+    if cancel and (hybrid or profile.get('provider_kind') == 'local_openai_compatible'):
         call_profile = {**call_profile, '_local_cancel': cancel}
     if refreshed:
         save(path, state)
@@ -1163,9 +1172,15 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         started_draft=time.monotonic()
         cached=None
         try:
+            if hybrid:
+                from .providers import select_hybrid
+                call_profile = select_hybrid(call_profile)
             if run.get('translation_quality_version',0)>=4:
                 from .bilingual import cached_draft,save_draft
                 signature = {'profile': profile, 'system': run['compiled_system'], 'payload': payload}
+                if hybrid:
+                    signature['selected_provider'] = [call_profile['provider_kind'], call_profile['base_url'],
+                                                      call_profile['model']]
                 if memory_snapshot is not None:
                     snapshot, binding_digest, evidence_revisions = memory_snapshot
                     signature['series_memory_revision'] = [snapshot['revision'], binding_digest, evidence_revisions]
@@ -1279,11 +1294,13 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             current_readings = prior_readings(latest, run, group)
             if any(reading not in current_readings for reading in payload['prior_readings']):
                 raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
-        attempt = {'at': now(), 'status': 'completed', **meta, 'model_requested': profile['model'],
-                   'provider': profile['base_url'], 'profile_revision': revision,
+        attempt = {'at': now(), 'status': 'completed', **meta, 'model_requested': call_profile['model'],
+                   'provider': call_profile['base_url'], 'profile_revision': revision,
                    'prompt_revision': prompt_revision, 'output_valid': True}
         usage=meta.get('usage') or {}
-        if meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
+        if hybrid:
+            attempt['backend'] = call_profile['provider_kind']
+        if call_profile.get('provider_kind') != 'local_openai_compatible' and meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
             attempt['estimated_cost']=(usage['prompt_tokens']*profile['input_price_per_million']+usage['completion_tokens']*profile['output_price_per_million'])/1000000
         group['attempts'].append(attempt)
         if rereview_only and review_meta['status'] != 'completed':
@@ -1348,8 +1365,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             if str(exc) == 'Invalid translation JSON' and isinstance(raw, str):
                 # Keep bounded evidence of a malformed provider response so a
                 # resumed run can be diagnosed without repeating paid requests.
-                failure_meta = {**failure_meta, 'response_excerpt': _provider_diagnostic(profile, raw, 1000)}
-            failure = {'at':now(),'status':'failed','error':_provider_diagnostic(profile, exc, 300),
+                failure_meta = {**failure_meta, 'response_excerpt': _provider_diagnostic(call_profile, raw, 1000)}
+            failure = {'at':now(),'status':'failed','error':_provider_diagnostic(call_profile, exc, 300),
                        'output_valid':False, **failure_meta, 'profile_revision':revision, 'prompt_revision':prompt_revision}
             if current_run['profile_revision'] == revision:
                 target['status'] = 'failed'
@@ -1361,7 +1378,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
 
 
 def _provider_diagnostic(profile, value, limit):
-    if profile.get('provider_kind') == 'local_openai_compatible':
+    if profile.get('provider_kind') in {'local_openai_compatible', 'hybrid_openai_compatible'}:
         from .providers import redact_diagnostic
         return redact_diagnostic(value)[:limit]
     from .providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic

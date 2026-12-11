@@ -171,7 +171,31 @@ def local_openai_compatible(profile, system, payload):
     return complete(profile, system, payload)
 
 
-PROVIDERS = {'openai_compatible': openai_compatible, 'local_openai_compatible': local_openai_compatible}
+def select_hybrid(profile):
+    """Choose a single route before dispatching dialogue. Probe sends no project data."""
+    from .local_provider import LocalUnavailable, available_models
+    local = {**profile, 'base_url': profile['local_base_url'], 'model': profile['local_model'],
+             'timeout': min(int(profile['timeout']), 8), 'provider_kind': 'local_openai_compatible'}
+    try:
+        if local['model'] in available_models(local):
+            return {**local, 'timeout': profile['timeout']}
+    except (LocalUnavailable, ProviderTimeoutError):
+        pass
+    cancel = profile.get('_local_cancel')
+    if cancel and Path(cancel).exists():
+        raise ValueError('Đã hủy')
+    if profile.get('allow_cloud_fallback') is not True:
+        raise LocalUnavailable('MODEL_REQUIRED: local model unavailable; cloud fallback is off')
+    return {**profile, 'provider_kind': 'openai_compatible'}
+
+
+def hybrid_openai_compatible(profile, system, payload):
+    return call(select_hybrid(profile), system, payload)
+
+
+PROVIDERS = {'openai_compatible': openai_compatible,
+             'local_openai_compatible': local_openai_compatible,
+             'hybrid_openai_compatible': hybrid_openai_compatible}
 
 
 def call(profile, system, payload):

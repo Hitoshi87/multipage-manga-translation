@@ -14,6 +14,10 @@ from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponse
 MAX_RESPONSE = 8 * 1024 * 1024
 
 
+class LocalUnavailable(ValueError):
+    pass
+
+
 def endpoint(url):
     parsed = urlsplit(url)
     try:
@@ -74,19 +78,40 @@ def _request(profile, resource, *, body=None, consume):
     except TimeoutError:
         raise ProviderTimeoutError('Local model timed out') from None
     except (OSError, HTTPException):
-        raise ValueError('Local model endpoint unavailable') from None
+        raise LocalUnavailable('Local model endpoint unavailable') from None
     finally:
         connection.close()
 
 
-def available_models(profile):
+def model_details(profile):
     def read(chunks):
         try:
             models = json.loads(b''.join(chunks))['data']
-            return [item['id'] for item in models if isinstance(item.get('id'), str)]
+            if not isinstance(models, list):
+                raise ValueError('Invalid data')
+            result = []
+            for item in models:
+                if not isinstance(item, dict) or not isinstance(item.get('id'), str):
+                    continue
+                context = item.get('context_length')
+                if type(context) is not int or context <= 0:
+                    context = None
+                result.append({'id': item['id'], 'context_length': context})
+            return result
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ProviderJSONError('Invalid local model listing') from None
     return _request(profile, 'models', consume=read)
+
+
+def available_models(profile):
+    return [item['id'] for item in model_details(profile)]
+
+
+def inspect(base_url, model):
+    models = model_details({'base_url': base_url, 'timeout': 5})
+    return {'models': models, 'model_available': any(item['id'] == model for item in models),
+            'status': 'READY' if any(item['id'] == model for item in models) else 'MODEL_REQUIRED'}
+
 
 
 def _stream(chunks):

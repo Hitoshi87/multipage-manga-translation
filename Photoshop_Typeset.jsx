@@ -2215,6 +2215,44 @@
             vision.selection=prior.vision_mode==='target_crop'?1:(prior.vision_mode==='page'?2:0);
             vision.helpTip='Chỉ bật nếu provider hỗ trợ ảnh. Crop có thể chứa nội dung lân cận; page gửi cả trang và có thể lộ diễn biến.';
             var autoAccept=dlg.add('checkbox',undefined,'Tự chấp nhận câu không có flag sau QA kỹ thuật (không kiểm chứng nghĩa)');autoAccept.value=!!prior.auto_accept;
+            var providerRow=dlg.add('group');
+            providerRow.add('statictext',undefined,'Provider');
+            var providerChoice=providerRow.add('dropdownlist',undefined,['Cloud','Local','Hybrid']);
+            providerChoice.selection=prior.provider_kind==='local_openai_compatible'?1:(prior.provider_kind==='hybrid_openai_compatible'?2:0);
+            var currentProvider=providerChoice.selection.index;
+            var localUrl=providerRow.add('edittext',undefined,prior.local_base_url || 'http://127.0.0.1:8080/v1');
+            localUrl.characters=27;
+            var localModel=providerRow.add('edittext',undefined,prior.local_model || '');
+            localModel.characters=18;
+            var probe=providerRow.add('button',undefined,'Kiểm tra model local');
+            var consent=dlg.add('checkbox',undefined,'Hybrid: cho phép gửi thoại và context tới Cloud nếu model local không khả dụng');
+            consent.value=prior.allow_cloud_fallback===true;
+            var cloudUrl=currentProvider===1?'https://api.vilao.ai/v1':url.text;
+            var cloudModel=currentProvider===1?'':model.text;
+            var soloUrl=currentProvider===1?url.text:'http://127.0.0.1:8080/v1';
+            var soloModel=currentProvider===1?model.text:'';
+            function syncProvider(){
+                var mode=providerChoice.selection.index;
+                localUrl.enabled=localModel.enabled=consent.enabled=mode===2;probe.enabled=mode!==0;
+                vision.enabled=mode===0;
+                if(mode!==0)vision.selection=0;
+            }
+            providerChoice.onChange=function(){
+                var next=providerChoice.selection.index;
+                if(currentProvider===1){soloUrl=url.text;soloModel=model.text;}
+                else{cloudUrl=url.text;cloudModel=model.text;}
+                url.text=next===1?soloUrl:cloudUrl;model.text=next===1?soloModel:cloudModel;
+                currentProvider=next;syncProvider();
+            };
+            probe.onClick=function(){try{
+                var hybrid=providerChoice.selection.index===2;
+                var r=rpc({operation:'translation_local_models',project:project,
+                    base_url:hybrid?localUrl.text:url.text,model:hybrid?localModel.text:model.text});
+                var labels=[];
+                for(var i=0;i<r.models.length;i++)labels.push(r.models[i].id+(r.models[i].context_length?' · '+r.models[i].context_length+' token':''));
+                note.text=r.status+' · '+labels.join(', ');
+            }catch(e){note.text=String(e.message||e);}};
+            syncProvider();
             var memoryConfig=prior.series_memory || false;
             var memoryBar=dlg.add('group');
             var memoryButton=memoryBar.add('button',undefined,'Series Memory…');
@@ -2242,6 +2280,16 @@
                 if(terms.length||prior.forbidden_terms!==undefined)value.forbidden_terms=terms;
                 if(examples.text||prior.style_examples!==undefined)value.style_examples=examples.text;
                 if(memoryConfig)value.series_memory=memoryConfig;
+                var providerMode=providerChoice.selection.index;
+                if(providerMode===1 || providerMode===2){
+                    value.provider_kind=providerMode===1?'local_openai_compatible':'hybrid_openai_compatible';
+                    value.vision_mode='off';
+                    if(prior.local_stream!==undefined)value.local_stream=prior.local_stream;
+                }
+                if(providerMode===2){
+                    value.local_base_url=localUrl.text;value.local_model=localModel.text;
+                    value.allow_cloud_fallback=consent.value===true;
+                }
                 return value;
             }
             function loadProject(){return rpc({operation:'translation_load',project:project});}
@@ -2752,18 +2800,23 @@
             easyEngineChoice.selection=0;
         }
         // What will actually run, in plain words: detector, OCR, clean engine and the translation model.
-        function easyRenderPlan(env){
+        function easyRenderPlan(env,translationProfile){
             var lines=env.plan.slice(0),sel=easyEngineChoice.selection?easyEngineChoice.selection.index:0;
             if(sel>0&&engines[sel-1])lines[2]='Xoá chữ: engine '+engines[sel-1].label+' ('+engines[sel-1].id+', '+engines[sel-1].version+')'+(engines[sel-1].ready?'':' — THIẾU MODEL');
             lines.push('Thứ tự đọc: '+(magiOrder.value?'MAGI':(koharuOrder.value?'Koharu':'OpenCV')));
-            lines.push('Dịch: '+easyModelName.text+' qua '+easyHost.text+(easyMode.selection&&easyMode.selection.index===1?' (kèm ảnh vùng thoại; đọc cận số và cụm chữ Hán)':''));
+            var kind=translationProfile&&translationProfile.provider_kind;
+            if(kind==='local_openai_compatible')lines.push('Dịch Local: '+translationProfile.model+' qua '+translationProfile.base_url);
+            else if(kind==='hybrid_openai_compatible')lines.push('Dịch Hybrid: '+translationProfile.local_model+(translationProfile.allow_cloud_fallback===true?' (đã cho phép Cloud khi thiếu model local)':' (Cloud tắt)'));
+            else lines.push('Dịch: '+easyModelName.text+' qua '+easyHost.text+(easyMode.selection&&easyMode.selection.index===1?' (kèm ảnh vùng thoại; đọc cận số và cụm chữ Hán)':''));
             lines.push('Xưng hô: nhớ thoại trước theo thứ tự; lượt kiểm tra thêm mặc định bật cho project mới (có thể tắt trong Văn phong / xưng hô).');
             var missing=[];for(var i=0;i<env.items.length;i++)if(!env.items[i].ok&&env.items[i].required)missing.push(env.items[i].label);
             easyPlan.text=(missing.length?'THIẾU: '+missing.join('; ')+'. Bấm "Kiểm tra môi trường" để xem cách sửa.\n':'Sẽ chạy:\n')+lines.join('\n');
         }
-        function easyEnvCheck(){
-            var env=rpc({operation:'translation_env_check',key_env:EASY_KEY_ENV}),bad=[];
-            lastEnv=env;easyRenderPlan(env);
+        function easyEnvCheck(translationProfile){
+            var kind=translationProfile&&translationProfile.provider_kind;
+            var localOnly=kind==='local_openai_compatible'||(kind==='hybrid_openai_compatible'&&translationProfile.allow_cloud_fallback!==true);
+            var env=rpc({operation:'translation_env_check',key_env:translationProfile&&translationProfile.key_env||EASY_KEY_ENV,skip_cloud_key:localOnly}),bad=[];
+            lastEnv=env;easyRenderPlan(env,translationProfile);
             for(var i=0;i<env.items.length;i++){var it=env.items[i];if(!it.ok&&it.required)bad.push('- '+it.label+' (thiếu: '+it.missing.join(', ')+')\n  Cách sửa: '+it.fix);}
             return {env:env,bad:bad};
         }
@@ -2797,16 +2850,18 @@
         function easyProfile(project,mode){
             if(dialogueLoadError)throw Error('Không đọc được thư viện văn phong/xưng hô: '+dialogueLoadError);
             var prior={},st,k;
-            try{st=rpc({operation:'translation_load',project:project});if(st.profiles.length)prior=st.profiles[st.profiles.length-1].values;}catch(profileError){if(profileError.workerUnresponsive)throw profileError;}
+            if((new File(project)).exists){st=rpc({operation:'translation_load',project:project});if(st.profiles.length)prior=st.profiles[st.profiles.length-1].values;}
             var seriesName=dialogueSeriesName(),saved=MTADialogue.find(dialogueLibrary,seriesName);
             var p=MTADialogue.merge(prior,!!(st&&st.runs&&st.runs.length),saved);
-            p.series_name=seriesName;p.base_url=easyHost.text;p.model=easyModelName.text;
+            p.series_name=seriesName;
+            var localOrHybrid=prior.provider_kind==='local_openai_compatible'||prior.provider_kind==='hybrid_openai_compatible';
+            if(!localOrHybrid){p.base_url=easyHost.text;p.model=easyModelName.text;}
             p.group_size=prior.group_size||20;p.max_input_chars=prior.max_input_chars||64000;p.max_tokens=prior.max_tokens||8192;p.timeout=prior.timeout||90;p.retries=prior.retries===undefined?0:prior.retries;p.json_mode=true;p.context_segments=prior.context_segments===undefined?12:prior.context_segments;
             var picked=typeof easyThinking!=='undefined'&&easyThinking.selection?easyThinkingModes[easyThinking.selection.index]:'auto';
             var isAdaptiveHaiku=/(^|\/)claude-haiku-5-5$/i.test(p.model);
             p.thinking=picked==='auto'?(isAdaptiveHaiku?'adaptive':'disabled'):picked;
             if(isAdaptiveHaiku&&p.thinking==='enabled')throw Error('Claude Haiku 5.5 cần Bật thích ứng ở mục Lý luận.');
-            p.vision_mode=mode===1?'page':'off';p.key_env=p.key_env||EASY_KEY_ENV;p.auto_accept=false;
+            p.vision_mode=mode===1&&!localOrHybrid?'page':'off';p.key_env=p.key_env||EASY_KEY_ENV;p.auto_accept=false;
             return p;
         }
         // Resuming must keep the saved streaming settings and last clean engine.
@@ -2955,15 +3010,19 @@
                 var direct=action==='direct',sampleOnly=action==='sample';
                 if(!easyFolder)throw Error('Hãy chọn thư mục truyện trước.');
                 easySaveApi();
+                var inputFiles=easyFiles(),count=inputFiles.length;if(!count)throw Error('Thư mục không có ảnh JPG, PNG hoặc PSD.');
+                var sourceKey=MTA.sourceProjectKey(easyFolder.fsName,inputFiles);
+                var destination=easyOutFolder(sourceKey);
+                var projectFile=new File(destination.fsName+'/project_'+sourceKey+'.json');
+                var mode=easyMode.selection?easyMode.selection.index:0;
+                var selectedProfile=easyProfile(projectFile.fsName,mode);
                 // Everything the run needs is checked first, so a missing dependency (Baberu OCR, models, key...)
                 // is reported now with its fix, not hours into the run.
                 if(!direct){
-                    var chk=easyEnvCheck();
+                    var chk=easyEnvCheck(selectedProfile);
                     if(chk.bad.length){easySay('Thiếu '+chk.bad.length+' mục bắt buộc; chưa chạy gì cả.');alert('Chưa chạy được vì còn thiếu (máy chưa làm gì cả):\n\n'+chk.bad.join('\n\n')+'\n\nSửa xong bấm "Kiểm tra môi trường" rồi chạy lại.');return;}
                 }
                 if(!aiDetector.value)throw Error('Chưa có model AI nhận diện bong bóng. Hãy cài model (xem hướng dẫn cài đặt) rồi mở lại script.');
-                var inputFiles=easyFiles(),count=inputFiles.length;if(!count)throw Error('Thư mục không có ảnh JPG, PNG hoặc PSD.');
-                var sourceKey=MTA.sourceProjectKey(easyFolder.fsName,inputFiles);
                 lang.selection=lang.find('jpn_vert');rtl.value=true;
                 // Output: one Adobe Photoshop PDF per page that keeps every layer (the main file); PSD only if asked.
                 savePdf.value=true;pdfLayers.value=(easyPdfKind.selection?easyPdfKind.selection.index:0)===0;savePsd.value=easyKeepPsd.value===true;colorMode.selection=easyColor.selection?easyColor.selection.index:0;
@@ -2973,8 +3032,7 @@
                     if(comic){chooseFontById(boxFont,comic);chooseFontById(shoutFont,comic);}
                     else easySay('Chưa cài font comic (Pangolin hoặc Itim) nên chữ sẽ dùng '+font.selection.text+'. Cài font trong thư mục assets/fonts rồi mở lại script để đẹp hơn.');
                 }
-                var out=MTA.mkdir(easyOutFolder(sourceKey).fsName);outputFolder=out;outInfo.text=out.fsName;
-                var mode=easyMode.selection?easyMode.selection.index:0;
+                var out=MTA.mkdir(destination.fsName);outputFolder=out;outInfo.text=out.fsName;
                 var engine=easyEngine(),escalated=false,decision=null,trial=null;
                 var pick=null;
                 // 1) Preflight on three spread-out pages: weak cleaning escalates to the AI engine once; a hopeless run stops here.
@@ -2983,7 +3041,9 @@
                 for(var attempt=0;attempt<2;attempt++){
                     var sub=MTA.mkdir(out.fsName+'/chay_thu_'+(attempt===0?'1':'2_AI')+'/'+MTA.unique());
                     var pf=new File(sub.fsName+'/project.json');
-                    trial=runVolume({project:pf.fsName,profile:easyProfile(pf.fsName,mode),title:'Báo cáo chạy thử',note:easySay,label:'[Chạy thử '+(attempt+1)+'] ',engine:engine,folder:easyFolder,pageNames:easyPageNames,indices:pick,output:sub,openReport:false});
+                    var sampleProfile=MJSON.parse(MJSON.stringify(selectedProfile));
+                    delete sampleProfile.series_memory;
+                    trial=runVolume({project:pf.fsName,profile:sampleProfile,title:'Báo cáo chạy thử',note:easySay,label:'[Chạy thử '+(attempt+1)+'] ',engine:engine,folder:easyFolder,pageNames:easyPageNames,indices:pick,output:sub,openReport:false});
                     if(trial.aborted)throw Error(volumeAbortMessage(trial.abortReason));
                     decision=rpc({operation:'translation_preflight_decide',pages:trial.log,engine:engine.id,escalated:escalated});
                     if(trial.html)lastReportHtml=trial.html;
@@ -3006,8 +3066,7 @@
                 // 2) The whole volume, unattended.
                 if(MTA.sourceProjectKey(easyFolder.fsName,easyFiles())!==sourceKey)throw Error('Danh sách hoặc nội dung ảnh đầu vào đã thay đổi trong khi chạy thử. Hãy chạy lại với bộ ảnh ổn định.');
                 easySay((direct?'Bắt đầu trực tiếp. ':'Đã xong chạy thử. ')+'Đang nhận diện và đọc chữ toàn bộ '+count+' trang; bước này có thể mất thời gian.');
-                var projectFile=new File(out.fsName+'/project_'+sourceKey+'.json');
-                var res=runStreamingVolume({project:projectFile.fsName,profile:easyProfile(projectFile.fsName,mode),title:'Báo cáo: '+(easyName.text||'bộ truyện'),note:easySay,label:'',engine:engine,folder:easyFolder,pageNames:easyPageNames,output:out,sourceKey:sourceKey});
+                var res=runStreamingVolume({project:projectFile.fsName,profile:selectedProfile,title:'Báo cáo: '+(easyName.text||'bộ truyện'),note:easySay,label:'',engine:engine,folder:easyFolder,pageNames:easyPageNames,output:out,sourceKey:sourceKey});
                 if(res.html){lastReportHtml=res.html;easyReport.enabled=true;}
                 var sm=res.summary||{ok:0,look:0,fix:0,pages:0};
                 var done='ĐÃ XỬ LÝ '+sm.pages+' trang: '+sm.ok+' trang ổn, '+sm.look+' nên xem lại, '+sm.fix+' cần sửa.';
