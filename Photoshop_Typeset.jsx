@@ -195,6 +195,8 @@
         var dialogueFile=new File(Folder.userData.fsName+'/MangaTypesetterLite/dialogue_profiles.json'),dialogueLibrary={schema:1,profiles:[]},dialogueLoadError='';
         try{if(dialogueFile.exists)dialogueLibrary=MTADialogue.library(MJSON.parse(MTA.read(dialogueFile)));}catch(dialogueError){dialogueLoadError=String(dialogueError.message||dialogueError);}
         var dialoguePolicyButton=easyStyleRow.add('button',undefined,'Văn phong / xưng hô');
+        var easyProjectSettings=easyStyleRow.add('button',undefined,'Dịch AI / project…');
+        easyProjectSettings.onClick=function(){translationSetup.onClick();};
         var reviewPolicyRow=easyTab.add('group');
         var dialogueChoice=reviewPolicyRow.add('dropdownlist',undefined,[]);dialogueChoice.preferredSize.width=240;
         function refillDialogueChoice(selected){dialogueChoice.removeAll();dialogueChoice.add('item','Quy tắc dịch: theo tên bộ');dialogueChoice.selection=0;
@@ -270,7 +272,7 @@
         var bottom = win.add('group'); bottom.alignment = 'right';
         var cancelButton = bottom.add('button', undefined, 'Hủy tác vụ');
         var close = bottom.add('button', undefined, 'Đóng');
-        var controls = [dialoguePolicyButton, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, sizePolicy, standardSize, leadingAuto,
+        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, sizePolicy, standardSize, leadingAuto,
                         minSize, maxSize, leading, translation, setOutput, png, jpg, savePsd, savePdf, pdfLayers, repairExisting, colorMode, alreadyClean, engineChoice, reviewAll, batchCleanOnly, skipMismatch, scan, clean, typeset, chapter, pendingButton];
         repairExisting.onClick=function(){var selection=MTABatchEditor.choose({fontNames:fontNames,fontIds:fontIds});if(!selection)return;
             var folder,files=null;
@@ -2180,23 +2182,29 @@
             var prior=stored.profiles.length ? stored.profiles[stored.profiles.length-1].values : {};
             var dlg=new Window('dialog','Dịch Nhật → Việt — '+projectFile.name);dlg.orientation='column';dlg.alignChildren='fill';
             dlg.add('statictext',undefined,'Cloud gửi OCR và ngữ cảnh tới API. Vision gửi thêm ảnh. Local chỉ dùng endpoint loopback.');
-            function field(label,value,multi){
-                dlg.add('statictext',undefined,label);
-                var e=dlg.add('edittext',undefined,value || '',multi?{multiline:true,scrolling:true}:{});
-                e.preferredSize=multi?[700,45]:[700,22];return e;
+            function field(container,label,value,multi){
+                container.add('statictext',undefined,label);
+                var e=container.add('edittext',undefined,value || '',multi?{multiline:true,scrolling:true}:{});
+                e.preferredSize=multi?[370,44]:[370,22];return e;
             }
-            var series=field('Tên bộ truyện',prior.series_name,false);
-            var general=field('Prompt chung / bối cảnh bộ truyện',prior.general_prompt,true);
-            var style=field('Văn phong tiếng Việt',prior.style_prompt || 'Tự nhiên, sát nghĩa.',true);
-            var examples=field('Mẫu thoại trước → sau (tối đa 1500 ký tự)',prior.style_examples,true);
-            var localization=field('Quy tắc Việt hóa',prior.localization_policy,true);
-            var glossary=field('Glossary / nhân vật',prior.glossary,true);
-            var forbidden=field('Từ cấm (phân cách bằng dấu phẩy)',(prior.forbidden_terms||[]).join(', '),false);
-            var addressPolicy=field('Quy tắc xưng hô theo cặp nhân vật (chỉ quan hệ đã xác nhận)',prior.address_policy,true);
+            var fields=dlg.add('group');fields.alignChildren=['fill','top'];
+            var story=fields.add('group');story.orientation='column';story.alignChildren='fill';
+            var glossaryFields=fields.add('group');glossaryFields.orientation='column';glossaryFields.alignChildren='fill';
+            var series=field(story,'Tên bộ truyện',prior.series_name,false);
+            var general=field(story,'Prompt chung / bối cảnh bộ truyện',prior.general_prompt,true);
+            var style=field(story,'Văn phong tiếng Việt',prior.style_prompt || 'Tự nhiên, sát nghĩa.',true);
+            var examples=field(story,'Mẫu thoại trước → sau (tối đa 1500 ký tự)',prior.style_examples,true);
+            var forbidden=field(glossaryFields,'Từ cấm (phân cách bằng dấu phẩy)',(prior.forbidden_terms||[]).join(', '),false);
+            var localization=field(glossaryFields,'Quy tắc Việt hóa',prior.localization_policy,true);
+            var glossary=field(glossaryFields,'Glossary / nhân vật',prior.glossary,true);
+            var addressPolicy=field(glossaryFields,'Xưng hô theo cặp nhân vật (quan hệ đã xác nhận)',prior.address_policy,true);
             var dialogueReview=dlg.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');dialogueReview.value=prior.dialogue_review!==false;
             var stripJapaneseSuffixes=dlg.add('checkbox',undefined,'Tự bỏ hậu tố Nhật -san/-kun/-chan… trong bản dịch mới');stripJapaneseSuffixes.value=prior.strip_honorifics!==false;
-            var url=field('API base URL',prior.base_url || 'https://api.vilao.ai/v1',false);
-            var model=field('Model ID',prior.model || 'deepseek-ai/deepseek-v4.1-flash-1017',false);
+            var connectionFields=dlg.add('group');connectionFields.alignChildren='fill';
+            var hostField=connectionFields.add('group');hostField.orientation='column';hostField.alignChildren='fill';
+            var modelField=connectionFields.add('group');modelField.orientation='column';modelField.alignChildren='fill';
+            var url=field(hostField,'API base URL',prior.base_url || 'https://api.vilao.ai/v1',false);
+            var model=field(modelField,'Model ID',prior.model || 'deepseek-ai/deepseek-v4.1-flash-1017',false);
             var opts=dlg.add('group');opts.add('statictext',undefined,'Biến API key:');
             var keyEnv=opts.add('edittext',undefined,prior.key_env || 'MANGA_TRANSLATION_API_KEY');keyEnv.characters=25;
             opts.add('statictext',undefined,'Tokens:');var tokens=opts.add('edittext',undefined,String(prior.max_tokens || 4096));tokens.characters=6;
@@ -2273,15 +2281,16 @@
                 memoryStatus.text=selected?'Bật · '+selected.database:'Tắt';
                 note.text='Bấm Lưu profile hoặc Tạo lượt mới để áp dụng.';
             };
-            var action=dlg.add('group');
-            var saveProfile=action.add('button',undefined,'Lưu profile');var previewPrompt=action.add('button',undefined,'Xem prompt');var previewGroup=action.add('button',undefined,'Xem context nhóm');var sampleProfile=action.add('button',undefined,'Mẫu Mayonaka');
-            var indexPages=action.add('button',undefined,'Scan / index trang');var newRun=action.add('button',undefined,'Tạo lượt mới');var runTranslation=action.add('button',undefined,'Dịch / tiếp tục');
-            var editOcr=action.add('button',undefined,'Sửa OCR');var reviewTranslation=action.add('button',undefined,'Duyệt câu');var importFeedback=action.add('button',undefined,'Nhập sửa tay…');var applyPage=action.add('button',undefined,'Dùng trang đang mở');
+            var action=dlg.add('group');action.orientation='column';action.alignChildren='left';
+            var setupActions=action.add('group'), reviewActions=action.add('group');
+            var saveProfile=setupActions.add('button',undefined,'Lưu profile');var previewPrompt=setupActions.add('button',undefined,'Xem prompt');var previewGroup=setupActions.add('button',undefined,'Xem context nhóm');var sampleProfile=setupActions.add('button',undefined,'Mẫu Mayonaka');
+            var indexPages=setupActions.add('button',undefined,'Scan / index trang');var newRun=setupActions.add('button',undefined,'Tạo lượt mới');
+            var runTranslation=reviewActions.add('button',undefined,'Dịch / tiếp tục');var editOcr=reviewActions.add('button',undefined,'Sửa OCR');var reviewTranslation=reviewActions.add('button',undefined,'Duyệt câu');var importFeedback=reviewActions.add('button',undefined,'Nhập sửa tay…');var applyPage=reviewActions.add('button',undefined,'Dùng trang đang mở');
             var draftReview=dlg.add('button',undefined,'Xem bản dịch nháp trang đang mở (chưa duyệt)');
             var oneClick=dlg.add('button',undefined,'Chạy volume: scan → OCR → dịch → PSD nháp');
             oneClick.helpTip='Xử lý các trang đã mở hoặc thư mục ảnh; tự lưu checkpoint, không tự xác nhận OCR hay bản dịch. Chữ chưa clean được giữ dạng layer ẩn; chữ không vừa có layer dự phòng và cảnh báo.';
             var stopVolume=dlg.add('button',undefined,'Dừng tại điểm an toàn');stopVolume.enabled=false;
-            action.add('button',undefined,'Đóng',{name:'cancel'});
+            reviewActions.add('button',undefined,'Đóng',{name:'cancel'});
             var note=dlg.add('statictext',undefined,'',{multiline:true});note.preferredSize=[700,44];
             function profile(){
                 var value={series_name:series.text,general_prompt:general.text,style_prompt:style.text,localization_policy:localization.text,glossary:glossary.text,address_policy:addressPolicy.text,dialogue_review:dialogueReview.value,base_url:url.text,model:model.text,key_env:keyEnv.text,max_tokens:Number(tokens.text),group_size:Number(groupSize.text),max_input_chars:Number(inputLimit.text),context_segments:Number(contextLimit.text),timeout:Number(timeout.text),retries:Number(retries.text),input_price_per_million:priceIn.text?Number(priceIn.text):null,output_price_per_million:priceOut.text?Number(priceOut.text):null,json_mode:jsonMode.value,thinking:thinking.selection.text,vision_mode:vision.selection.text,auto_accept:autoAccept.value,strip_honorifics:stripJapaneseSuffixes.value===true};
@@ -2803,7 +2812,7 @@
         easyHost.onChange=function(){try{easySaveApi();}catch(e){easySay(e.message);}};
         easyModelName.onChange=easyThinking.onChange=easyHost.onChange;
         easyKey.onChange=easyHost.onChange;
-        var easyOutput=null, lastEnv=null;
+        var easyOutput=null, lastEnv=null, lastEnvProfile=null;
         function easyOutFolder(sourceKey){
             var base=easyOutput||new Folder(easyFolder.fsName+'/_MangaTypesetter');
             if(!easyPageNames)return base;
@@ -2821,6 +2830,7 @@
         }
         // What will actually run, in plain words: detector, OCR, clean engine and the translation model.
         function easyRenderPlan(env,translationProfile){
+            translationProfile=translationProfile || lastEnvProfile;
             var lines=env.plan.slice(0),sel=easyEngineChoice.selection?easyEngineChoice.selection.index:0;
             if(sel>0&&engines[sel-1])lines[2]='Xoá chữ: engine '+engines[sel-1].label+' ('+engines[sel-1].id+', '+engines[sel-1].version+')'+(engines[sel-1].ready?'':' — THIẾU MODEL');
             lines.push('Thứ tự đọc: '+(magiOrder.value?'MAGI':(koharuOrder.value?'Koharu':'OpenCV')));
@@ -2836,7 +2846,7 @@
             var kind=translationProfile&&translationProfile.provider_kind;
             var localOnly=kind==='local_openai_compatible'||(kind==='hybrid_openai_compatible'&&translationProfile.allow_cloud_fallback!==true);
             var env=rpc({operation:'translation_env_check',key_env:translationProfile&&translationProfile.key_env||EASY_KEY_ENV,skip_cloud_key:localOnly}),bad=[];
-            lastEnv=env;easyRenderPlan(env,translationProfile);
+            lastEnv=env;lastEnvProfile=translationProfile;easyRenderPlan(env,translationProfile);
             for(var i=0;i<env.items.length;i++){var it=env.items[i];if(!it.ok&&it.required)bad.push('- '+it.label+' (thiếu: '+it.missing.join(', ')+')\n  Cách sửa: '+it.fix);}
             return {env:env,bad:bad};
         }
