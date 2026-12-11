@@ -6,7 +6,7 @@ import json
 from pathlib import Path, PureWindowsPath
 import sqlite3
 
-from ..held_out import page_key
+from ..held_out import is_held_out, page_key, protected_pages
 from ..project_lock import project_lock
 from .series_memory import MemoryConflict, Position, Scope, SeriesMemory, Target
 
@@ -143,24 +143,53 @@ def _targets(group, current, binding):
                      _confirmed(live, 'speaker'), _confirmed(live, 'addressee'))
 
 
+def _inputs(path, settings, group, current, load_project):
+    root = Path(path).resolve().parent
+    validate_setting(settings)
+    binding, binding_digest = _binding(_resolve(root, settings['binding']))
+    database_path = _resolve(root, settings['database'])
+    scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
+    targets = list(_targets(group, current, binding))
+    if any(right.position < left.position for left, right in zip(targets, targets[1:])):
+        raise ValueError('Series Memory page order conflicts with project order')
+    revisions = _evidence_revisions(root, binding, load_project)
+    return database_path, scope, targets, revisions, binding_digest
+
+
 def snapshot(path, settings, group, current, load_project, *, explain=False):
     """Return no memory on invalid or unavailable configuration, with an audit status."""
-    root = Path(path).resolve().parent
     try:
-        validate_setting(settings)
-        binding_path = _resolve(root, settings['binding'])
-        database_path = _resolve(root, settings['database'])
-        binding, binding_digest = _binding(binding_path)
-        scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
-        targets = list(_targets(group, current, binding))
-        if any(right.position < left.position for left, right in zip(targets, targets[1:])):
-            raise ValueError('Series Memory page order conflicts with project order')
-        revisions = _evidence_revisions(root, binding, load_project)
+        database_path, scope, targets, revisions, binding_digest = _inputs(path, settings, group, current, load_project)
         with SeriesMemory(database_path) as store:
             result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain)
     except UNAVAILABLE:
         return None
     return result, binding_digest, revisions
+
+
+def suggest_terms(path, settings, group, current, load_project):
+    """Rank prior approved terms against the first target for editor review only."""
+    if not settings:
+        return {'status': 'memory_off', 'candidates': []}
+    database, scope, targets, revisions, _ = _inputs(path, settings, group, current, load_project)
+    protected = protected_pages()
+    if not targets or any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
+        return {'status': 'not_eligible', 'candidates': []}
+    first = targets[0]
+    with SeriesMemory(database) as memory:
+        revision = memory.revision
+        rows = memory.candidate_terms(scope, first, revisions, limit=32)
+        if memory.revision != revision:
+            raise MemoryConflict('Series Memory changed while reading terms')
+    rows = [row for row in rows if row['subject'] not in first.source]
+    if not rows:
+        return {'status': 'no_candidates', 'revision': revision, 'candidates': []}
+    from ..alignment_assist import encode
+    vectors = encode([first.source, *(row['subject'] for row in rows)])
+    ranked = sorted(zip(vectors[1:] @ vectors[0], rows), key=lambda pair: (-pair[0], pair[1]['id']))
+    return {'status': 'review_only', 'revision': revision, 'target_id': first.id, 'target_ocr': first.source,
+            'candidates': [{**{key: row[key] for key in ('id', 'subject', 'value', 'source_revision', 'page_id')},
+                            'score': round(float(score), 4)} for score, row in ranked[:5] if score >= .85]}
 
 
 def add_context(payload, facts, fits):

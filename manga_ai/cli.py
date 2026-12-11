@@ -277,7 +277,8 @@ def _dispatch(request):
         if action == 'resume_or_prepare':
             return service.resume_or_prepare(request['project'])
         if action == 'preview_group':
-            return service.preview_group(request['project'], request['run_id'], request['group_id'])
+            return service.preview_group(request['project'], request['run_id'], request['group_id'],
+                                         semantic_terms=request.get('semantic_terms') is True)
         if action == 'autopilot':
             from .translation import autopilot
             def translate(before_last_group=None):

@@ -1089,7 +1089,7 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
     return payload, plan, selected_terms, memory_settings, memory_snapshot
 
 
-def preview_group(path, run_id, group_id):
+def preview_group(path, run_id, group_id, *, semantic_terms=False):
     """Build the pending Draft context without dispatching or persisting it."""
     from .grouping import reading_order
     state = load(path)
@@ -1115,11 +1115,15 @@ def preview_group(path, run_id, group_id):
                   'over_fact_limit': inspection['over_fact_limit'],
                   'conflicting_matches': inspection['conflicting_matches'],
                   'included_evidence': {fact['id']: inspection['provenance'][fact['id']] for fact in selected}}
-    return {'system': run['compiled_system'], 'payload': payload,
+    result = {'system': run['compiled_system'], 'payload': payload,
             'input_chars': len(run['compiled_system']) + len(json.dumps(payload, ensure_ascii=False)),
             'max_input_chars': int(profile.get('max_input_chars', 24000)),
             'omitted_context_count': group.get('omitted_context_count', 0), 'memory': memory,
             'historical_group': group['status'] == 'completed'}
+    if semantic_terms:
+        from .series_context import suggest_terms
+        result['semantic_terms'] = suggest_terms(path, settings, group, current, load)
+    return result
 
 
 def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):

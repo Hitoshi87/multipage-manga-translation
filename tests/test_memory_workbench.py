@@ -3,6 +3,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 from manga_ai.cli import dispatch
 from manga_ai.io import write_json
 from manga_ai.translation import service
@@ -61,3 +63,18 @@ class MemoryWorkbenchTests(unittest.TestCase):
             self.assertEqual(call_provider.call_args_list[0].args[2], preview['payload'])
             self.assertEqual(call_provider.call_args_list[1].args[2]['series_memory'],
                              preview['payload']['series_memory'])
+
+            def approve_term(source, subject):
+                term = call('propose', revision=call('status')['revision'], editor='fixture',
+                            source_ref=source['reference'], source_revision=source['revision'],
+                            kind='term', subject=subject, value='ngọn đèn', valid_from=[1, 1, 1])
+                call('approved', fact_id=term['fact_id'], revision=term['revision'], editor='fixture')
+
+            approve_term(first, '航路灯')
+            approve_term(later, '未公開')
+            with patch('manga_ai.alignment_assist.encode', return_value=np.array([[1.0, 0.0], [1.0, 0.0]])) as encode:
+                view = dispatch({'operation': 'translation_preview_group', 'project': str(project),
+                                 'run_id': run['id'], 'group_id': group['id'], 'semantic_terms': True})
+            encode.assert_called_once_with(['灯台', '航路灯'])
+            self.assertEqual(view['semantic_terms']['candidates'][0]['subject'], '航路灯')
+            self.assertEqual(view['payload'], preview['payload'])

@@ -2336,12 +2336,16 @@
                     if(selected<0&&group.status!=='completed')selected=n;
                 }
                 var t=d.add('edittext',undefined,'',{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];
-                groups.onChange=function(){try{
-                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:run.groups[groups.selection.index].id});
+                function showContext(semantic){try{
+                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:run.groups[groups.selection.index].id,semantic_terms:semantic===true});
                     t.text='SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':'');
-                }catch(error){t.text=String(error.message||error);}};
+                    if(p.semantic_terms)t.text+='\n\nGợi ý thuật ngữ E5 cho câu đầu, chỉ để duyệt:\n'+MJSON.stringify(p.semantic_terms);
+                }catch(error){if(semantic)t.text+='\n\nE5: '+String(error.message||error);else t.text=String(error.message||error);}}
+                groups.onChange=function(){showContext(false);};
                 groups.selection=Math.max(0,selected);groups.onChange();
-                d.add('button',undefined,'Đóng',{name:'ok'});d.show();
+                var inspectorActions=d.add('group');
+                inspectorActions.add('button',undefined,'Gợi ý thuật ngữ E5').onClick=function(){showContext(true);};
+                inspectorActions.add('button',undefined,'Đóng',{name:'ok'});d.show();
             }catch(e){alert(e.message);}};
             indexPages.onClick=function(){try{
                 var sources=inputFolder?inputFolder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}):docs.slice(0);
