@@ -1011,9 +1011,9 @@ def _apply_text_qa(rows, group, run, sources, positions, profile):
         if adjustments:
             existing = [w for w in existing if w.startswith('dialogue_') or w == 'address_terms_changed']
         else:
-            existing = [w for w in existing if w not in ('choppy_commas', 'ai_appositive', 'repeated_particle')]
+            existing = [w for w in existing if w not in ('honorific_left', 'choppy_commas', 'ai_appositive', 'repeated_particle')]
         warnings = qa_warnings(target['jp'], clean, forbidden_terms=terms, speaker=speaker,
-                               previous_text=previous_text, previous_speaker=previous_speaker)
+                               previous_text=previous_text, previous_speaker=previous_speaker, check_honorifics=strip_suffixes)
         if glossary_changed:
             warnings.append('glossary_leftover')
         if existing or warnings:
@@ -1215,7 +1215,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         finally:
             stage_seconds['draft_seconds'] = 0 if rereview_only else time.monotonic()-started_draft
         notes = []
-        rows = validate_response(raw,group['targets'],notes=notes)
+        rows = validate_response(raw, group['targets'], notes=notes, check_honorifics=profile.get('strip_honorifics', True))
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
         meta.update(stage_seconds)
@@ -1500,7 +1500,7 @@ def repair_slip_group(path,run_id,group_id,cancel=None):
     if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
     before=digest(group['results'])
     raw,meta=call_provider({**profile,'_vision_images':image_parts(plan)},system,payload)
-    proposals=validate_response(raw,chosen)
+    proposals=validate_response(raw, chosen, check_honorifics=profile.get('strip_honorifics', True))
     if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
     if any(sha256_file(x['image_path'])!=x['image_sha256'] for x in plan):raise ValueError('Ảnh đã đổi trong khi dịch')
     latest=load(path);current={s['id']:s for p in latest['pages'] for s in p['segments']}
@@ -1569,7 +1569,7 @@ def repair_quote_group(path,run_id,group_id,cancel=None):
         raise ValueError('Nhóm sửa xưng hô vượt giới hạn đầu vào')
     before=digest(group['results']);meta=None
     try:
-        raw,meta=call_provider(call_profile,system,payload);proposals=validate_response(raw,chosen)
+        raw,meta=call_provider(call_profile,system,payload);proposals=validate_response(raw, chosen, check_honorifics=profile.get('strip_honorifics', True))
         if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
         if any(sha256_file(x['image_path'])!=x['image_sha256'] for x in plan):raise ValueError('Ảnh đã đổi trong khi dịch')
         latest=load(path);current={s['id']:s for p in latest['pages'] for s in p['segments']}

@@ -10,8 +10,23 @@ import numpy as np
 from manga_ai.cli import dispatch
 from manga_ai.held_out import protected_pages
 from manga_ai.io import write_json
-from manga_ai.translation import service
+from manga_ai.translation import service, story_retrieval
+from manga_ai.translation.series_memory import Position, Target
 from tests import test_translation_continuity as fixtures
+
+
+class StoryRetrievalTest(unittest.TestCase):
+    def test_exact_and_semantic_matches_for_same_fact_respect_each_target(self):
+        start, end = Position(1, 2, 1), Position(1, 2, 2)
+        fact = dict(id='f', kind='event', subject='Mio', object='', value='Hẹn ở bến.',
+                    valid_from=start.key(), valid_until=end.key(), known_from=start.key(), sources=[])
+        targets = [Target('A', start, 'p1', 'Mio'), Target('B', start, 'p1', 'Cuộc hẹn'),
+                   Target('C', end, 'p2', 'Cuộc hẹn')]
+        payload = {}
+        with patch.object(story_retrieval, '_semantic', return_value=np.full((3, 1), .95)):
+            report = story_retrieval.add(payload, [fact], targets, lambda _: True, semantic=True)
+        self.assertEqual(payload['story_rag']['facts'][0]['target_ids'], ['A', 'B'])
+        self.assertEqual(report['evidence']['f']['reasons'], {'A': 'role_or_cue', 'B': 'semantic'})
 
 
 class StoryMemoryTest(unittest.TestCase):

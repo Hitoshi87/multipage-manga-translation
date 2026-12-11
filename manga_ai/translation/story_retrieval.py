@@ -57,9 +57,13 @@ def add(payload, rows, targets, fits, *, semantic=False):
 
     status = 'exact'
     if semantic:
-        semantic_rows = [row for row in rows if row['id'] not in scores
-                         and any(row['id'] in eligible for eligible in per_target.values())][:MAX_SEMANTIC_ITEMS]
         semantic_targets = targets[:MAX_SEMANTIC_TARGETS]
+        pending = {}
+        for target in semantic_targets:
+            pending[target.id] = {fact_id for fact_id in per_target[target.id]
+                                  if target.id not in scores.get(fact_id, {})}
+        semantic_rows = [row for row in rows
+                         if any(row['id'] in needed for needed in pending.values())][:MAX_SEMANTIC_ITEMS]
         if semantic_rows and semantic_targets:
             try:
                 matrix = _semantic(semantic_rows, semantic_targets)
@@ -71,7 +75,7 @@ def add(payload, rows, targets, fits, *, semantic=False):
                 for i, target in enumerate(semantic_targets):
                     for j, row in enumerate(semantic_rows):
                         score = float(matrix[i, j])
-                        if row['id'] in per_target[target.id] and .86 <= score <= 1.00001:
+                        if row['id'] in pending[target.id] and .86 <= score <= 1.00001:
                             scores.setdefault(row['id'], {})[target.id] = (score, 'semantic')
 
     ranked = sorted((row for row in rows if row['id'] in scores),

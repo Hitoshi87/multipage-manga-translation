@@ -25,27 +25,20 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install -r requirements.txt -r requirements-ai.txt
       - run: python -m unittest discover -s tests -q
-      - run: node tests/test_windows_launcher.js
-      - run: node tests/test_engine_review_ui.js
-      - run: node tests/test_ui_modes.js
-      - run: node tests/test_series_styles.js && node tests/test_style_manager_ui.js && node tests/test_review_lettering.js && node tests/test_review_style_ui.js
-      - run: node tests/test_dialogue_policy.js
-      - run: node tests/chapter_dialog.js
-      - run: node tests/test_volume_timings.js
+      - name: Run all JavaScript tests
+        run: |
+          for script in tests/*.js; do
+            node "$script"
+          done
       - run: python scripts/build_source_bundle.py --check
-      - run: node tests/test_native_smoke.js
       - name: Test source distribution
         run: |
           python scripts/build_source_bundle.py --out "$RUNNER_TEMP/source/manga-typesetter"
           cd "$RUNNER_TEMP/source/manga-typesetter"
           python -m unittest discover -s tests -q
-          node tests/test_engine_review_ui.js
-          node tests/test_ui_modes.js
-          node tests/test_series_styles.js
-          node tests/test_style_manager_ui.js
-          node tests/test_review_lettering.js
-          node tests/test_review_style_ui.js
-          node tests/test_dialogue_policy.js
+          for script in tests/*.js; do
+            node "$script"
+          done
 
   setup-portability:
     strategy:

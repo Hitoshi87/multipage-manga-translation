@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from manga_ai.translation.dialogue import prior_translations, strip_honorifics
+from manga_ai.translation.qa import qa_warnings
 from manga_ai.translation.shorten import acceptable
 
 
@@ -11,6 +12,13 @@ class DialogueContinuityTest(unittest.TestCase):
         for case in cases:
             with self.subTest(text=case['in']):
                 self.assertEqual(strip_honorifics(case['in']), (case['out'],case['count']))
+
+    def test_honorific_warning_follows_cleanup_and_profile(self):
+        for text, expected in [('Yuki–san', True), ('{{Yuki-san}}', False),
+                               ('{{Yuki-san}} Ken-SAMA', True), ('San Francisco', False)]:
+            with self.subTest(text=text):
+                self.assertEqual('honorific_left' in qa_warnings('ユキ', text), expected)
+                self.assertNotIn('honorific_left', qa_warnings('ユキ', text, check_honorifics=False))
 
     def test_future_pending_and_stale_rows_are_not_context(self):
         def target(id):return {'id':id,'jp':'こんにちは','page_id':'p','source_revision':'s','segment_version':'v'}

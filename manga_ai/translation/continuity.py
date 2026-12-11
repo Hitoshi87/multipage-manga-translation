@@ -181,7 +181,7 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
                 isinstance(exc, ProviderResponseError) and meta.get('finish_reason') == 'length')
         else:
             try:
-                revised = validate_response(raw, targets)
+                revised = validate_response(raw, targets, check_honorifics=profile.get('strip_honorifics', True))
             except (ValueError, TypeError) as exc:
                 error = exc
                 retryable = True

@@ -83,6 +83,7 @@ class WorkflowTest(unittest.TestCase):
         with patch.object(service,'call_provider',return_value=(raw,{})):
             result=service.run_group(self.project,run['id'],group['id'])['data']['results'][0]
         self.assertEqual(result['semantic_translation'],'Ken-san.')
+        self.assertNotIn('honorific_left', result.get('qa_warnings', []))
 
     def test_explicit_keep_suffix_policy(self):
         service.save_profile(self.project,{'group_size':1,'strip_honorifics':False})
@@ -91,6 +92,7 @@ class WorkflowTest(unittest.TestCase):
         with patch.object(service,'call_provider',return_value=(raw,{})):
             result=service.run_group(self.project,run['id'],group['id'])['data']['results'][0]
         self.assertEqual(result['semantic_translation'],'Ken-san.')
+        self.assertNotIn('honorific_left', result.get('qa_warnings', []))
 
     def test_terms_follow_profile_glossary_and_record_exact_replacements(self):
         service.save_profile(self.project, {
