@@ -170,6 +170,7 @@ class FlatInkTests(unittest.TestCase):
             engine = replace(_ENGINES['art_draft'], required_models=())
             with (patch.dict(_ENGINES, art_draft=engine),
                   patch('manga_ai.engine_art_draft.render', side_effect=render_seed),
+                  patch('manga_ai.clean_layers._boundary_text_support', return_value=None),
                   patch('manga_ai.flat_ink.detect_heads', return_value=[]) as detect,
                   patch('manga_ai.flat_ink.refine_clipped_ink', wraps=refine_clipped_ink) as refine):
                 outputs = []
@@ -204,6 +205,32 @@ class FlatInkTests(unittest.TestCase):
                         with Image.open(overlay) as image:
                             self.assertEqual((result, image.tobytes()), outputs[0])
                         probe.side_effect = None
+
+    def test_clean_keeps_ctd_supported_ink_without_erasing_seeded_art(self):
+        self.draw([(109, 128), (122, 137), (109, 147)], seeded=True)
+        support = np.zeros(self.image.shape[:2], dtype=bool)
+        support[30:280, 40:200] = self.seed > 0
+        self.draw([(170, 150), (175, 157), (171, 164)], seeded=True)
+        self.region.update(id='B001', auto_clean=True, clean_method='model_supported_text',
+                           safe=[50, 85, 65, 130])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'masks').mkdir()
+            Image.fromarray(self.image).save(root/'original.png')
+            Image.fromarray(self.seed).save(root/'masks/B001.png')
+            rgba = np.zeros((*self.image.shape[:2], 4), np.uint8)
+            rgba[30:280, 40:200][self.seed > 0] = 255
+            rgba[155, 43] = 255  # Painted outline without a seed remains clipped.
+            path = root/'overlay.png'
+            Image.fromarray(rgba).save(path)
+            result = {'applied': ['B001'], 'overlay': str(path)}
+            with patch('manga_ai.clean_layers._boundary_text_support', return_value=support):
+                protect_opaque_balloons(result, root/'manifest.json', {'B001': self.region})
+            with Image.open(path) as image:
+                self.assertEqual(image.getpixel((122, 137))[3], 255)
+                self.assertEqual(image.getpixel((175, 157))[3], 0)
+                self.assertEqual(image.getpixel((43, 155))[3], 0)
+            self.assertNotIn('ink_clipped_ids', result)
 
     def test_invalid_p5_requests_fail_before_render(self):
         from manga_ai.cli import dispatch

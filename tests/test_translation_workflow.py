@@ -19,6 +19,22 @@ class WorkflowTest(unittest.TestCase):
     def provider(self, profile, prompt, payload):
         return json.dumps({'translations':[{'id':x['id'],'vi':'Xin chào','flags':[]} for x in payload['segments']]}), {'usage':{'total_tokens':10},'latency_ms':1,'model_returned':'mock'}
 
+    def test_verify_page_checks_rgb_strips_and_preserves_transparency_normalization(self):
+        from PIL import Image
+
+        manifest = self.dir/'1'/'manifest.json'
+        original = Image.new('RGB', (23, 513), 'white')
+        original.save(manifest.with_name('original.png'))
+        snapshot = self.dir/'snapshot.png'
+        original.save(snapshot, compress_level=0)
+        service.verify_page(manifest, snapshot)
+        original.putpixel((22, 512), (254, 255, 255))
+        original.save(snapshot)
+        with self.assertRaisesRegex(ValueError, 'không khớp'):
+            service.verify_page(manifest, snapshot)
+        Image.new('RGBA', (23, 513), (0, 0, 0, 0)).save(snapshot)
+        service.verify_page(manifest, snapshot)
+
     def test_malformed_response_keeps_bounded_diagnostic_without_completing_group(self):
         run=service.prepare(self.project)['data'];group=run['groups'][0]
         with patch.object(service, 'call_provider', return_value=('gateway failure ' * 200, {})):
@@ -317,6 +333,37 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result['candidate'],'おはよう')
         self.assertEqual(service.load(self.project)['pages'][0]['segments'][0]['jp'],segment['jp'])
 
+    def test_printed_ocr_reading_remains_unreviewed_and_cannot_drive_clean(self):
+        import numpy as np
+        from PIL import Image
+        from manga_ai.engine import clean_block_reason
+        from manga_ai.printed_ocr import recover
+
+        source = '九月の運動会'
+        rgb = np.full((180, 300, 3), 255, dtype=np.uint8)
+        with (patch('manga_ai.model_preview.ctd_mask'),
+              patch('manga_ai.printed_ocr._groups', return_value=[([2, 2, 200, 40], .8, 320)]),
+              patch('manga_ai.baberu_ocr.read', return_value=source),
+              patch('manga_ai.engine.ocr_words', return_value=[{'text':source, 'confidence':88}])):
+            region, = recover(rgb, ['jpn'])
+        self.assertFalse(region.pop('_mask').any())
+        region['id'] = 'B001'
+        manifest = {'schema':1, 'lang':'jpn', 'width':300, 'height':180, 'regions':[region]}
+        self.assertFalse(region['auto_clean'])
+        self.assertTrue(clean_block_reason(manifest, region))
+        path = self.dir/'1/manifest.json'
+        Image.fromarray(rgb).save(path.parent/'original.png')
+        write_json(path, manifest)
+        service.index_page(self.project, path, 'page1', 1)
+        with patch('manga_ai.baberu_ocr.read') as read:
+            service.auto_ocr_page(self.project, 'page1')
+            read.assert_not_called()
+        segment = service.load(self.project)['pages'][0]['segments'][0]
+        self.assertEqual(segment['jp'], source)
+        self.assertEqual(segment['source_status'], 'unreviewed')
+        self.assertEqual(segment['ocr_evidence']['origin'], 'baberu_printed_consensus')
+        self.assertIsNone(segment['ocr_evidence']['confidence'])
+
     def test_batch_suggestions_are_bounded_and_do_not_change_sources(self):
         ids=[p['segments'][0]['id'] for p in service.load(self.project)['pages']]
         with patch.object(service,'ocr_crop',side_effect=lambda path, sid, **kw: {'data':{'segment_id':sid,'candidate':'候補'}}) as crop:
@@ -438,6 +485,126 @@ class WorkflowTest(unittest.TestCase):
         with patch('manga_ai.baberu_ocr.read') as read:
             service.auto_ocr_page(self.project,'page1');read.assert_not_called()
         self.assertEqual(service.load(self.project)['pages'][0]['segments'][0]['jp'],'東京')
+
+    def test_weak_japanese_ocr_without_text_evidence_requires_review(self):
+        import numpy as np
+        from PIL import Image
+        from manga_ai.io import read_json
+
+        manifest_path = self.dir/'1/manifest.json'
+        manifest = read_json(manifest_path)
+        manifest['lang'] = 'jpn_vert'
+        manifest['regions'][0].update(ocr_status='unconfirmed', confidence=0,
+                                      outline=[[1, 1], [8, 1], [8, 8], [1, 8]])
+        write_json(manifest_path, manifest)
+        Image.new('RGB', (10, 10), 'white').save(manifest_path.with_name('original.png'))
+        segment = service.index_page(self.project, manifest_path, 'page1', 1)['data']['segments'][0]
+        evidence = (np.zeros((10, 10), dtype=np.uint8), [])
+        with (patch('manga_ai.baberu_ocr.read', return_value='いや．．．'),
+              patch('manga_ai.ocr_refinement.page_evidence', return_value=evidence)):
+            receipt = service.auto_ocr_page(self.project, 'page1')['data']
+        self.assertEqual(receipt['blocked_for_review'], 1)
+        updated = service.load(self.project)['pages'][0]['segments'][0]
+        self.assertEqual(updated['raw_ocr'], segment['raw_ocr'])
+        self.assertIsNone(updated['jp'])
+        self.assertEqual(updated['source_status'], 'blocked_source')
+        crop_review = service.ocr_crop(self.project, segment['id'])['data']['ocr_review']
+        self.assertEqual(crop_review, {'reason': 'no_text_evidence', 'candidate': 'いや．．．'})
+        service.edit_source(self.project, segment['id'], '東京', verified=True)
+        updated = service.load(self.project)['pages'][0]['segments'][0]
+        self.assertEqual(updated['jp'], '東京')
+        self.assertNotIn('ocr_review', updated)
+
+    def test_kana_disagreement_requires_tight_crop_to_agree_with_tesseract(self):
+        import numpy as np
+        from manga_ai.ocr_refinement import refine
+
+        region = {'box': [0, 0, 100, 100], 'source': 'ピーマンのソテー',
+                  'ocr_evidence': {'source': 'tesseract'}}
+        crop = np.full((100, 100, 3), 255, dtype=np.uint8)
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[20:80, 40:50] = 1
+        crop[mask > 0] = 0
+        evidence = (mask, [{'box': [40, 20, 10, 60]}])
+        self.assertEqual(refine('ビーマンのソテー。', region, crop, evidence,
+                                lambda _: 'ピーマンのソテー'), ('ピーマンのソテー。', None))
+        self.assertEqual(refine('ビーマンのソテー。', region, crop, evidence,
+                                lambda _: 'ヒーマンのソテー'), ('ビーマンのソテー。', None))
+
+    def test_tight_crop_merges_corroborated_kanji_and_drops_invented_prefix(self):
+        from manga_ai.ocr_refinement import _merge_second_reading
+
+        self.assertEqual(_merge_second_reading('会社名義の貧産だし……', '会社名義の資産だし',
+                                               '社名義の資産だし'), '会社名義の資産だし……')
+        self.assertEqual(_merge_second_reading('会社名義の資産だし……', '会社名義の貧産だし',
+                                               '社名義の資産だし'), '会社名義の資産だし……')
+        self.assertEqual(_merge_second_reading('ここにここそれに兄さんは勘当したんだろう！？',
+                                               'それに兄さんは勘当したんだろう', 'それに兄さんはしたんだろう'),
+                         'それに兄さんは勘当したんだろう！？')
+
+    def test_ambiguous_kanji_requires_specific_context(self):
+        from manga_ai.ocr_refinement import resolve_common_glyphs
+
+        self.assertEqual(resolve_common_glyphs('一ロフライとコンブの価煮'), '一口フライとコンブの佃煮')
+        self.assertEqual(resolve_common_glyphs('一ロット目、ロンドンの入口'), '一ロット目、ロンドンの入口')
+
+    def test_ocr_restores_omitted_words_only_with_matching_context(self):
+        from manga_ai.ocr_refinement import _merge_second_reading
+
+        primary = '問題は体内で分泌されます。'
+        alternate = '問題は母親の体内で分泌されます'
+        self.assertEqual(_merge_second_reading(primary, alternate, alternate), alternate+'。')
+        self.assertEqual(_merge_second_reading(primary, alternate, primary), primary)
+        self.assertEqual(_merge_second_reading('かれは８００円を払った。', 'かれは代金を払った', '払った'),
+                         'かれは８００円を払った。')
+
+    def test_ocr_keeps_faint_even_ellipsis_but_rejects_art_marks(self):
+        import cv2
+        import numpy as np
+        from manga_ai.ocr_refinement import _faint_ellipsis
+
+        crop = np.full((170, 100, 3), 250, dtype=np.uint8)
+        outline = np.full(crop.shape[:2], 255, dtype=np.uint8)
+        for y in range(26, 137, 18):
+            cv2.circle(crop, (37 + y // 16, y), 2, (175,) * 3, -1)
+        self.assertTrue(_faint_ellipsis(crop, outline, '．．．．．．'))
+        self.assertFalse(_faint_ellipsis(crop, outline, 'い．．．'))
+        cv2.rectangle(crop, (54, 40), (60, 120), (30,) * 3, -1)
+        self.assertFalse(_faint_ellipsis(crop, outline, '．．．．．．'))
+
+    def test_wide_line_uses_a_blank_gap_and_rejects_unrelated_second_reading(self):
+        import numpy as np
+        from manga_ai.ocr_refinement import _read_wide_line
+
+        crop = np.full((28, 140, 3), 255, dtype=np.uint8)
+        crop[4:24, 5:65] = 0
+        crop[4:24, 75:135] = 0
+        ink = crop[:, :, 0] < 180
+        original = '２世はの廃棄物処理問題を考える会'
+        with patch('manga_ai.baberu_ocr.read', side_effect=['２１世紀の廃棄物処', '理問題を考える会']) as read:
+            self.assertEqual(_read_wide_line(original, crop, ink, read), '２１世紀の廃棄物処理問題を考える会')
+            self.assertEqual([args[0].shape[1] for args, _ in read.call_args_list], [70, 70])
+        with patch('manga_ai.baberu_ocr.read', side_effect=['読めない', '別の文字']) as read:
+            self.assertEqual(_read_wide_line(original, crop, ink, read), original)
+
+    def test_dense_vertical_columns_are_read_right_to_left_with_local_corroboration(self):
+        import numpy as np
+        from manga_ai.ocr_refinement import _read_vertical_columns
+
+        crop = np.full((120, 100, 3), 255, dtype=np.uint8)
+        crop[10:100, 15:30] = 5
+        crop[15:105, 65:80] = 10
+        ink = crop[:, :, 0] < 180
+        original = 'これから会社名義の貧産について皆さんにもお知らせします。'
+        reference = 'これから会社名義の資産について皆さんにもお知らせします'
+
+        def read(part):
+            if part.min() == 10:
+                return 'これから会社名義の資産について'
+            return '皆さんにもお知らせします'
+
+        self.assertEqual(_read_vertical_columns(original, crop, ink, ink, reference, read), reference+'。')
+        self.assertEqual(_read_vertical_columns(original, crop, ink, ink, original, read), original)
 
     def test_changed_reading_order_invalidates_prepared_group(self):
         run=service.prepare(self.project)['data'];group=run['groups'][0]

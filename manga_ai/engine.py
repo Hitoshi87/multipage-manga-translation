@@ -745,6 +745,9 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         from .comic_text_ai import detect as detect_comic_text, uncovered_regions
         check_cancel(cancel)
         extra = uncovered_regions(text_detections, regions)
+        if not regions and not extra and any(code in ('jpn', 'jpn_vert') for code in lang.split('+')):
+            from .printed_ocr import recover
+            extra = recover(rgb, available, cancel)
         extra_text_count = len(extra)
         regions.extend(extra)
         proof_manifest={'lang':lang,'width':rgb.shape[1],'height':rgb.shape[0]}

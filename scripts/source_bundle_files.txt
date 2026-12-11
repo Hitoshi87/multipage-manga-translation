@@ -95,11 +95,13 @@ manga_ai/layout_plan.py
 manga_ai/magi_layout.py
 manga_ai/model_preview.py
 manga_ai/model_registry.py
+manga_ai/ocr_refinement.py
 manga_ai/ocr_runtime.py
 manga_ai/paper_finish.py
 manga_ai/perf_trace.py
 manga_ai/photoshop_supervisor.py
 manga_ai/preflight.py
+manga_ai/printed_ocr.py
 manga_ai/project_lock.py
 manga_ai/reference_alignment.py
 manga_ai/report.py

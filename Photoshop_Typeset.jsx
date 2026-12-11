@@ -138,6 +138,9 @@
         var autoRoles = typesetTab.add('checkbox', undefined, 'Tự chọn font theo hình bong bóng (có thể sửa từng vùng)'); autoRoles.value = true;
         var autoSize = typesetTab.add('checkbox', undefined, 'Cỡ chữ lớn tự động theo bubble (tối đa 1,3× cỡ trung vị của trang)');
         autoSize.value = true;
+        var multiLobe = typesetTab.add('checkbox', undefined, 'Dàn theo thùy xếp dọc (thử nghiệm)');
+        multiLobe.value = false;
+        multiLobe.helpTip = 'Dùng 2 hoặc 3 đoạn đã ngắt dòng để xếp vào các thùy có lòng rõ. Giữ một layer chữ có thể sửa.';
         var sizingRow=typesetTab.add('group');sizingRow.add('statictext',undefined,'Cỡ toàn truyện:');
         var sizePolicy=sizingRow.add('dropdownlist',undefined,['Tự do theo bong bóng','Đồng đều, co khi bóng hẹp','Cố định tuyệt đối']);sizePolicy.selection=1;
         var standardSize=sizingRow.add('edittext',undefined,'18');standardSize.characters=5;
@@ -272,7 +275,7 @@
         var bottom = win.add('group'); bottom.alignment = 'right';
         var cancelButton = bottom.add('button', undefined, 'Hủy tác vụ');
         var close = bottom.add('button', undefined, 'Đóng');
-        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, sizePolicy, standardSize, leadingAuto,
+        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, multiLobe, sizePolicy, standardSize, leadingAuto,
                         minSize, maxSize, leading, translation, setOutput, png, jpg, savePsd, savePdf, pdfLayers, repairExisting, colorMode, alreadyClean, engineChoice, reviewAll, batchCleanOnly, skipMismatch, scan, clean, typeset, chapter, pendingButton];
         repairExisting.onClick=function(){var selection=MTABatchEditor.choose({fontNames:fontNames,fontIds:fontIds});if(!selection)return;
             var folder,files=null;
@@ -346,7 +349,7 @@
             protectFaces.enabled=p.legacyTools && featureReady('head_guard');
             testModel.enabled=p.legacyTools && modelExperimentReady() && docs.length>0;
             modelBatch.enabled=p.fullPage && modelExperimentReady();
-            var textControls=[translation,openText,openTranslations,presets,font,boxFont,shoutFont,minSize,maxSize,leading,autoRoles,saveFonts,sampleFonts,uppercaseText,autoSize,leadingAuto,sizePolicy,standardSize];
+            var textControls=[translation,openText,openTranslations,presets,font,boxFont,shoutFont,minSize,maxSize,leading,autoRoles,saveFonts,sampleFonts,uppercaseText,autoSize,multiLobe,leadingAuto,sizePolicy,standardSize];
             for(var ti=0;ti<textControls.length;ti++)textControls[ti].enabled=p.typeset;
             var flexible=!sizePolicy.selection || sizePolicy.selection.index===0;
             minSize.enabled=maxSize.enabled=autoSize.enabled=p.typeset && flexible;standardSize.enabled=p.typeset && !flexible;
@@ -394,6 +397,7 @@
         function options(doc) {
             var result = {font: fontIds[font.selection.index], fonts: {dialogue:fontIds[font.selection.index], box:fontIds[boxFont.selection.index], shout:fontIds[shoutFont.selection.index]}, automatic: autoRoles.value, uppercase: uppercaseText.value, autoSize: autoSize.value, min: Number(minSize.text), max: Number(maxSize.text), autoLeading: leadingAuto.value === true, leading: leadingAuto.value === true ? 1.30 : Number(leading.text)};
             result.autoLayout=true;
+            if(multiLobe.value===true)result.multiLobe=true;
             result.sizePolicy=['adaptive','uniform','fixed'][sizePolicy.selection?sizePolicy.selection.index:1];
             if (!(result.leading >= 1 && result.leading <= 2.5) || (result.sizePolicy==='adaptive' && !(result.min >= 4 && result.max >= result.min && result.max <= 250)))
                 throw Error('Cỡ chuẩn cần 4–250, min ≤ max; giãn dòng cần 1–2.5.');
@@ -843,6 +847,8 @@
                         if (dryTok) MTA.perf.end(dryTok, { ok: true, count: sizes.length });
                     }
                     var textTok = perfOn ? MTA.perf.begin('text_layer_creation') : null;
+                    var nonOpaque=(result.art_inpaint_ids||[]).concat(result.ink_clipped_ids||[]),lobeBlocked={};
+                    for(var bi=0;bi<nonOpaque.length;bi++)lobeBlocked['$'+nonOpaque[bi]]=true;
                     for (var j = 0; j < s.mapping.length; j++) {
                         if (!tick('Dàn chữ ' + s.mapping[j].id, 65 + 25 * j / Math.max(1, s.mapping.length))) throw Error('Đã hủy');
                         if (!s.mapping[j].translation.replace(/\s/g, '')) continue;
@@ -854,8 +860,12 @@
                         if (refinedShape) { var withShape = {}, rk; for (rk in region) withShape[rk] = region[rk]; withShape.shape = refinedShape; region = withShape; }
                         var role = MTA.resolveTextRole(region, (s.mapping[j].display || s.mapping[j].translation), s.mapping[j].font_role, config.automatic);
                         config.fontRole=role;config.font = config.fonts[role];
+                        var textConfig=config;
+                        if(config.multiLobe && lobeBlocked['$'+region.id]){
+                            textConfig={};for(var opt in config)textConfig[opt]=config[opt];delete textConfig.multiLobe;
+                        }
                         var textLayer,layoutFailed=false;
-                        try { textLayer = MTA.addBubbleText(copy, group, region, (s.mapping[j].display || s.mapping[j].translation), config); var placed=MTA.lastLayout(); if(placed){placed.layer=textLayer;layoutInfos.push(placed);} }
+                        try { textLayer = MTA.addBubbleText(copy, group, region, (s.mapping[j].display || s.mapping[j].translation), textConfig, s.chapterIntegrity); var placed=MTA.lastLayout(); if(placed){placed.layer=textLayer;layoutInfos.push(placed);} }
                         catch (fitError) {
                             layoutFailed=true;
                             if (!s.visibleFallback && !result.experimental && !s.draft) throw fitError;
@@ -953,23 +963,28 @@
                     for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format])){if(scBody===null)scBody=MJSON.stringify(lettering);MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),scBody);scBytes+=scBody.length;}
                     if (scTok) MTA.perf.end(scTok, { ok: true, bytes: scBytes });
                 }
+                var verifyWidth, verifyHeight;
+                if(s.chapterIntegrity){
+                    verifyWidth=copy.width.as('px');verifyHeight=copy.height.as('px');
+                }
+                // Only the saved file is needed for verification. Release the
+                // working copy before Photoshop allocates the reopened document.
+                if (!keepOpen) {
+                    var closeTok = perfOn ? MTA.perf.begin('photoshop_close') : null;
+                    copy.close(SaveOptions.DONOTSAVECHANGES); copy = null;
+                    if (closeTok) MTA.perf.end(closeTok, { ok: true });
+                }
                 if(s.chapterIntegrity){
                     s.nativeVerified=[];
-                    var w=copy.width.as('px'),h=copy.height.as('px');
                     for(var fi=0;fi<2;fi++){
                         var format=fi?'psd':'pdf',artifact=s.savedFiles[format];
                         if(!artifact)continue;
                         var verifyTok=perfOn?MTA.perf.begin('export_reopen',{format:format}):null,verified=false;
                         try{
-                            MTA.verifyChapterOutput(artifact,expectedLayers,w,h,format==='psd'||pdfLayers.value);
+                            MTA.verifyChapterOutput(artifact,expectedLayers,verifyWidth,verifyHeight,format==='psd'||pdfLayers.value);
                             verified=true;s.nativeVerified.push(format);
                         }finally{if(verifyTok)MTA.perf.end(verifyTok,{ok:verified});}
                     }
-                }
-                if (!keepOpen) {
-                    var closeTok = perfOn ? MTA.perf.begin('photoshop_close') : null;
-                    copy.close(SaveOptions.DONOTSAVECHANGES); copy = null;
-                    if (closeTok) MTA.perf.end(closeTok, { ok: true });
                 }
                 tick((s.manualText.length ? 'Vùng cần clean/duyệt: '+s.manualText.length+'. ' : '') + (saved ? 'Đã lưu: ' + saved.fsName : 'Đã tạo bản sao CLEAN') + MTA.cleanResultSummary(result), 100);
                 return saved ? saved.fsName : '';
@@ -1607,6 +1622,7 @@
             cfg.fontRole=role;cfg.font=cfg.fonts[role];
             var prior=snapshot&&snapshot.regions&&snapshot.regions['$'+item.region];
             cfg.styleId=chosenStyleId===undefined?(prior&&prior.styleId||null):chosenStyleId;
+            if(/AI PHỤC HỒI|CẦN CLEAN/.test(old.name))delete cfg.multiLobe;
             if(!cfg.styleProfile){
                 // Legacy pages retain the font and basic typography already on the layer.
                 cfg.font=old.textItem.font;cfg.tracking=old.textItem.tracking;cfg.fauxBold=old.textItem.fauxBold;cfg.fauxItalic=old.textItem.fauxItalic;
@@ -2404,7 +2420,20 @@
                 var suggestions={},basedOn='manual';
                 var buttons=d.add('group'),suggest=buttons.add('button',undefined,'Baberu gợi ý'),suggestPage=buttons.add('button',undefined,'Baberu cả trang'),useSuggestion=buttons.add('button',undefined,'Dùng gợi ý'),save=buttons.add('button',undefined,'Lưu nguồn đã sửa'),verify=buttons.add('button',undefined,'Xác nhận đã kiểm tra'),exclude=buttons.add('button',undefined,'Bỏ qua / dùng lại vùng');buttons.add('button',undefined,'Đóng',{name:'cancel'});
                 var rubyActions=d.add('group'),saveRuby=rubyActions.add('button',undefined,'Lưu furigana gợi ý'),verifyRuby=rubyActions.add('button',undefined,'Xác nhận furigana');
-                list.onChange=function(){if(!list.selection)return;try{var item=items[list.selection.index];var info=rpc({operation:'translation_ocr_crop',project:project,segment_id:item.id}).data;picture.image=ScriptUI.newImage(new File(info.crop));original.text='OCR gốc: '+(item.raw_ocr || '')+'\nTrạng thái: '+(item.source_status || 'unreviewed');edit.text=item.jp || '';basedOn=(item.source_provenance && item.source_provenance.based_on)||'manual';candidate.text=suggestions[item.id]||'';var lines=[];for(var ri=0;ri<(item.ruby||[]).length;ri++)lines.push(item.ruby[ri].base+'='+item.ruby[ri].reading);ruby.text=lines.join('\n');d.layout.layout(true);}catch(e){alert(e.message);}};
+                list.onChange=function(){if(!list.selection)return;try{
+                    var item=items[list.selection.index];
+                    var info=rpc({operation:'translation_ocr_crop',project:project,segment_id:item.id}).data;
+                    picture.image=ScriptUI.newImage(new File(info.crop));
+                    original.text='OCR gốc: '+(item.raw_ocr || '')+'\nTrạng thái: '+(item.source_status || 'unreviewed');
+                    if(info.ocr_review && info.ocr_review.reason==='no_text_evidence'){
+                        original.text+='\nCần xem lại ảnh — thiếu bằng chứng có chữ. Baberu đọc: '+info.ocr_review.candidate;
+                    }
+                    edit.text=item.jp || '';
+                    basedOn=(item.source_provenance && item.source_provenance.based_on)||'manual';
+                    candidate.text=suggestions[item.id]||'';
+                    var lines=[];for(var ri=0;ri<(item.ruby||[]).length;ri++)lines.push(item.ruby[ri].base+'='+item.ruby[ri].reading);
+                    ruby.text=lines.join('\n');d.layout.layout(true);
+                }catch(e){alert(e.message);}};
                 function storeRuby(confirmed){if(!list.selection)return;var item=items[list.selection.index],lines=ruby.text.split(/\r?\n/),entries=[];for(var ri=0;ri<lines.length;ri++){if(!lines[ri].replace(/\s/g,''))continue;var eq=lines[ri].indexOf('=');if(eq<1)throw Error('Mỗi dòng furigana phải có dạng chữ gốc=âm đọc');entries.push({base:lines[ri].slice(0,eq).replace(/^\s+|\s+$/g,''),reading:lines[ri].slice(eq+1).replace(/^\s+|\s+$/g,'')});}var result=rpc({operation:'translation_ruby',project:project,segment_id:item.id,entries:entries,confirmed:confirmed}).data;item.ruby=result.ruby;note.text='Đã lưu furigana; tạo lượt dịch mới nếu cần.';}
                 saveRuby.onClick=function(){try{storeRuby(false);}catch(e){alert(e.message);}};verifyRuby.onClick=function(){try{storeRuby(true);}catch(e){alert(e.message);}};
                 save.onClick=function(){try{if(!list.selection)return;var item=items[list.selection.index];rpc({operation:'translation_source',project:project,segment_id:item.id,text:edit.text,based_on:basedOn});item.jp=edit.text;item.source_status='user_corrected';item.source_provenance={based_on:basedOn};list.selection.text=item.page_id+' / '+item.region_id+' | '+edit.text;note.text='Nguồn đã đổi; tạo lượt dịch mới nếu cần.';}catch(e){alert(e.message);}};
@@ -3185,7 +3214,7 @@
                     cancel:dir.fsName+'/cancel',progress:dir.fsName+'/progress.json',heavyPages:heavyPages,settings:{pdfLayers:(easyPdfKind.selection?easyPdfKind.selection.index:0)===0,
                     psd:easyKeepPsd.value===true,color:easyColor.selection?easyColor.selection.index:0,png:png.value,jpg:jpg.value,
                     dialogue:fontIds[font.selection.index],box:fontIds[boxFont.selection.index],shout:fontIds[shoutFont.selection.index],
-                    automatic:autoRoles.value,uppercase:uppercaseText.value,autoSize:autoSize.value,sizePolicy:options().sizePolicy,standardSize:standardSize.text,min:minSize.text,max:maxSize.text,
+                    automatic:autoRoles.value,uppercase:uppercaseText.value,autoSize:autoSize.value,multiLobe:multiLobe.value===true,sizePolicy:options().sizePolicy,standardSize:standardSize.text,min:minSize.text,max:maxSize.text,
                     styleProfile:selectedStyleProfile()?MTAStyles.copy(selectedStyleProfile()):null,
                     autoLeading:leadingAuto.value,leading:leading.text,detail:detailChoice.selection.index,hardware:hwChoice.selection.index,
                     magi:magiOrder.value,koharu:koharuOrder.value,alreadyClean:alreadyClean.value}};
@@ -3224,6 +3253,7 @@
                     supervisedStyleProfile=st.styleProfile?MTAStyles.profile(st.styleProfile):null;
                     if(!chooseFontById(font,st.dialogue)||!chooseFontById(boxFont,st.box)||!chooseFontById(shoutFont,st.shout))throw Error('Thiếu font đã dùng cho lượt chạy.');
                     autoRoles.value=st.automatic;uppercaseText.value=st.uppercase;autoSize.value=st.autoSize;sizePolicy.selection={adaptive:0,uniform:1,fixed:2}[st.sizePolicy||'adaptive'];standardSize.text=String(st.standardSize||18);
+                    multiLobe.value=st.multiLobe===true;
                     minSize.text=st.min;maxSize.text=st.max;leadingAuto.value=st.autoLeading;leading.text=st.leading;
                     detailChoice.selection=st.detail;hwChoice.selection=st.hardware;magiOrder.value=st.magi;koharuOrder.value=st.koharu;
                     alreadyClean.value=st.alreadyClean;lang.selection=lang.find('jpn_vert');rtl.value=true;

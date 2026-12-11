@@ -257,6 +257,7 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
                     _set_source_exclusion(segment, False)
                 if text != segment.get('jp'):segment.pop('ruby',None)
                 segment.pop('visual_ocr',None)
+                segment.pop('ocr_review',None)
                 segment.update(jp=text, source_revision=revision(text), source_status='verified' if verified else 'user_corrected',
                     source_provenance={'based_on':based_on,'status':'user_reviewed' if verified else 'unverified'})
                 if verified: segment['verified_at']=now()
@@ -348,7 +349,7 @@ def ocr_crop(path, segment_id, candidate=False, cancel=None):
             return envelope('ocr_review', 'review_required', {'segment_id':segment_id,
                 'crop':str(destination.resolve()), 'raw_ocr':segment.get('raw_ocr'),
                 'source':segment.get('jp'), 'source_status':segment.get('source_status'),
-                'ocr_evidence':segment.get('ocr_evidence'), 'candidate':suggestion,
+                'ocr_evidence':segment.get('ocr_evidence'), 'ocr_review':segment.get('ocr_review'), 'candidate':suggestion,
                 'candidate_origin':'baberu' if candidate else None})
     raise ValueError('Không tìm thấy segment')
 
@@ -373,17 +374,41 @@ def auto_ocr_page(path, page_id, cancel=None):
     from PIL import Image
     import numpy as np
     from ..baberu_ocr import read
+    from .. import ocr_refinement
     with Image.open(image_path) as image:
         if image.size!=(manifest['width'],manifest['height']):raise ValueError('Ảnh không khớp manifest')
         pixels=np.asarray(image.convert('RGB'))
-    regions={r['id']:r for r in manifest['regions']};suggestions={}
+    regions = {r['id']: r for r in manifest['regions']}
+    suggestions = {}
+    review = {}
+    languages = (manifest.get('lang') or '').split('+')
+    vertical_japanese = 'jpn_vert' in languages
+    japanese = vertical_japanese or 'jpn' in languages
+    evidence = None
+    evidence_checked = False
     for s in page['segments']:
         check_cancel(cancel)
         if s.get('source_status') in ('user_corrected','verified','excluded'):continue
         region=regions.get(s['region_id'])
         if not region or region['box']!=s['box']:raise ValueError('Vùng đã đổi; index lại')
-        x,y,w,h=region['box'];value=read(pixels[y:y+h,x:x+w], cancel=cancel).strip()
-        if value and value not in SENTINELS:suggestions[s['id']]=value
+        if region.get('ocr_status') == 'printed_text':
+            continue  # Indexing already kept the consensus reading as unreviewed.
+        x,y,w,h=region['box']
+        crop = pixels[y:y+h, x:x+w]
+        value = read(crop, cancel=cancel).strip()
+        if is_sentinel(value):
+            continue
+        if japanese and ocr_refinement.needs_evidence(value, region):
+            if not evidence_checked:
+                evidence = ocr_refinement.page_evidence(pixels)
+                evidence_checked = True
+            check_cancel(cancel)
+            value, finding = ocr_refinement.refine(value, region, crop, evidence,
+                                                   lambda image: read(image, cancel=cancel), vertical=vertical_japanese)
+            if finding:
+                review[s['id']] = finding
+                continue
+        suggestions[s['id']] = ocr_refinement.resolve_common_glyphs(value) if japanese else value
     check_cancel(cancel)
     if sha256_file(image_path)!=page.get('image_digest'):raise ValueError('Ảnh nguồn đã đổi trong khi OCR')
     latest=load(path);target=next(p for p in latest['pages'] if p['page_id']==page_id)
@@ -392,14 +417,21 @@ def auto_ocr_page(path, page_id, cancel=None):
     for s in target['segments']:
         previous=old.get(s['id'])
         if not previous or segment_version(s)!=segment_version(previous):raise ValueError('Nguồn đã thay đổi trong khi OCR')
+        if finding := review.get(s['id']):
+            s.pop('ruby', None)
+            s.pop('visual_ocr', None)
+            s.update(jp=None, source_revision=revision(''), source_status='blocked_source',
+                     ocr_review=finding, source_provenance={'based_on':'baberu','status':'needs_review'})
+            continue
         value=suggestions.get(s['id'])
         if value:
+            s.pop('ocr_review', None)
             if value!=s.get('jp'):
                 s.pop('ruby',None);s.pop('visual_ocr',None)
             s.update(jp=value,source_revision=revision(value),source_status='unreviewed',
                      source_provenance={'based_on':'baberu','status':'unverified'})
     target['baberu_auto_complete']=True;save(path,latest)
-    return envelope('ocr','review_required',{'page_id':page_id,'suggested':len(suggestions),'verified':False})
+    return envelope('ocr','review_required',{'page_id':page_id,'suggested':len(suggestions),'blocked_for_review':len(review),'verified':False})
 
 
 def visual_ocr_page(path, page_id, cancel=None):
@@ -432,6 +464,8 @@ def visual_ocr_reason(segment):
     """
     if segment.get('source_status') in ('verified', 'user_corrected', 'excluded'):
         return None
+    if (segment.get('ocr_review') or {}).get('reason') == 'no_text_evidence':
+        return 'no_text_evidence'
     jp = unicodedata.normalize('NFKC', segment.get('jp') or '').strip()
     raw = unicodedata.normalize('NFKC', segment.get('raw_ocr') or '').strip()
     if is_sentinel(jp):
@@ -775,11 +809,25 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
 
 
 def verify_page(manifest_path, snapshot_path):
-    import numpy as np
-    from ..engine import read_image
-    original = read_image(Path(manifest_path).parent / 'original.png')
-    snapshot = read_image(snapshot_path)
-    if original.shape != snapshot.shape or not np.array_equal(original, snapshot):
+    from PIL import Image, ImageChops
+
+    original_path = Path(manifest_path).parent / 'original.png'
+    with Image.open(original_path) as original, Image.open(snapshot_path) as snapshot:
+        rgb_pair = all(image.mode == 'RGB' and 'transparency' not in image.info and
+                       image.getexif().get(274, 1) == 1 for image in (original, snapshot))
+        if rgb_pair:
+            width, height = original.size
+            equal = original.size == snapshot.size
+            for top in range(0, height, 256):
+                if not equal:
+                    break
+                box = (0, top, width, min(height, top + 256))
+                equal = ImageChops.difference(original.crop(box), snapshot.crop(box)).getbbox() is None
+    if not rgb_pair:
+        import numpy as np
+        from ..engine import read_image
+        equal = np.array_equal(read_image(original_path), read_image(snapshot_path))
+    if not equal:
         raise ValueError('Trang đang mở không khớp ảnh đã scan; hãy dùng đúng trang hoặc scan lại')
     return envelope('verify_page', 'completed')
 

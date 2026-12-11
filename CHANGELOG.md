@@ -1,5 +1,35 @@
 # Changelog
 
+## MMT V6.0.0 · 2026-12-11
+
+### Có trong bản phát hành
+
+- OCR tiếng Nhật có thêm bước kiểm những ký tự dễ nhầm như `口` và `ロ`, hỗ trợ nhận diện chữ in ngoài bóng. Vùng mới cần được duyệt trước khi làm căn cứ cho clean.
+- Clean dùng bằng chứng nhận diện chữ để xử lý nét mực còn sót gần viền. Các vùng thiếu bằng chứng phân biệt chữ và nét tranh tiếp tục được đánh dấu để xử lý tay.
+- Khi việc lưu bị gián đoạn, bộ giám sát kiểm tra PDF, sidecar và checkpoint trước khi tiếp tục. macOS có thêm tín hiệu swap để thu nhỏ lô ở checkpoint. Bước đối chiếu ảnh nguồn và một số phép đo trong dàn chữ dùng ít bộ đệm hơn.
+- Translation V4 cập nhật prompt hội thoại và QA hậu tố tên. Series Memory lưu dữ kiện cùng bằng chứng và mốc xuất hiện. Story RAG và pre-scan dùng theo lựa chọn. Local/Hybrid yêu cầu endpoint và model hợp lệ. Đối chiếu bản tham chiếu vẫn là tính năng beta.
+- Dàn theo thùy xếp dọc là tùy chọn thử nghiệm, mặc định tắt. Hai hoặc ba đoạn đã xuống dòng có thể được dàn trong một layer chữ chỉnh sửa được khi hình học và biên chữ đạt kiểm tra.
+
+### Kết quả kiểm chứng
+
+| Đối chứng | Kết quả |
+| --- | --- |
+| Clean Vol 27 | Số trang cần xử lý giảm từ 64 xuống 36 trên 187 trang. Tập số liệu gồm các trang chạy lại và kết quả đã lưu cho phần còn lại. |
+| OCR Vol 35 | Giảm từ 24 xuống 22 lỗi trên 1.518 ký tự thuộc 13 trang kiểm chứng. Tìm lại nội dung chính ở 7/14 trang trước đó chưa có vùng OCR. |
+| Khôi phục Vol 27 | Thử ngắt Photoshop lúc lưu, mất worker và hết dung lượng. Phép kiểm riêng ở bước công bố đầu ra dùng PDF đã lưu, tiếp tục đến 187/187 và giữ nguyên hash cùng ba sửa chữ đã duyệt. |
+| Vol 27 dưới tải RAM 3,5 GiB | Xuất 12 PDF trong 327,7 giây so với 332,9 giây và ghi ít hơn 223 MiB swap. Photoshop mở lại đủ 66 layer chữ. Đỉnh RAM gộp tăng từ 3.084 lên 3.400 MiB ở bước clean trang 042. Hai lượt có mức swap đầu khác nhau. |
+| Bật/tắt nhiều thùy trên Vol 22 | Đủ 199 PDF và 1.177 layer chữ. Cả hai cấu hình còn 53 trang cần xử lý, gồm 31 trang có bóng không vừa và 25 trang có câu chưa ghép. Mapping lưu sẵn có 0 vùng đủ điều kiện kích hoạt, nên hai bộ PDF trùng mã SHA-256. |
+
+### Lỗi còn lại và việc sẽ cải thiện
+
+- **OCR và clean.** Tiếp tục kiểm chữ Nhật mờ, nhỏ, nghiêng, dấu câu, số trong tiêu đề và chữ ngoài bóng. Giảm số ca clean tay khi chữ chạm viền, đè nét tranh hoặc nằm trên screentone.
+- **Tốc độ, RAM và recovery.** Giảm đỉnh bộ nhớ ở worker clean, đo lặp thời gian và swap khi chạy cả tập. Tiếp tục kiểm phục hồi, scratch disk và xuất Photoshop native trên Windows.
+- **Chất lượng dịch.** Đo lại đúng nghĩa, tên và xưng hô với OCR và model cố định. Cải thiện nhận diện người nói và người nghe có editor xác nhận. So Story RAG exact với lượt tắt trước khi đo lợi ích thêm của E5 trên mẫu mới. Chất lượng model dịch local vẫn cần nghiệm thu.
+- **Dàn chữ và ghép vùng.** Đo trên tập có đoạn đã gán đúng thùy. Cải thiện bóng lệch trục, câu không vừa cỡ tối thiểu và câu chưa ghép vùng.
+- **Cài đặt.** Kiểm lại bộ cài và tải model trên máy mới. Quyền phân phối lại và quyền thương mại của một số model cần được xác minh riêng.
+
+[Hướng dẫn nâng cấp và thiết lập mặc định](docs/runtime/upgrade-status.md)
+
 ## 1107-ui.6 — 2026-11-14
 
 - Thêm style theo bộ truyện, nhập JSON TypeR và lựa chọn xuống dòng trong Rà soát nhanh; tự xếp hạng phương án khi typeset.

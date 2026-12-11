@@ -1,6 +1,7 @@
 import errno
 import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -131,6 +132,47 @@ class OutputIntegrityTests(unittest.TestCase):
         first = read_json(log['path'])
         self.call('checkpoint', value={**first, 'pages': [{'page': '001.jpg'}]})
         self.assertEqual(read_json(log['path'] + '.bak'), first)
+
+    def test_crash_between_pdf_and_sidecar_recovers_after_photoshop_cleans_stage(self):
+        self.fixture()
+        real_link = os.link
+
+        def interrupted_link(source, target):
+            if target.resolve() == self.sidecar.resolve():
+                raise SystemExit(33)
+            real_link(source, target)
+
+        with patch('manga_ai.translation.output_integrity.os.link', side_effect=interrupted_link):
+            with self.assertRaises(SystemExit):
+                self.commit()
+        self.assertTrue(self.pdf.exists())
+        self.assertFalse(self.sidecar.exists())
+        saved = self.pdf.read_bytes(), self.pdf.stat().st_ino
+        shutil.rmtree(self.stage)
+        for _ in range(2):
+            self.assertEqual(self.call('inspect')['state'], 'verified')
+            self.assertEqual((self.pdf.read_bytes(), self.pdf.stat().st_ino), saved)
+        self.assertTrue(self.sidecar.exists())
+        self.assertEqual(list(self.pdf.parent.glob('*.pdf')), [self.pdf])
+
+    def test_resume_leaves_a_manually_replaced_artifact_untouched(self):
+        self.fixture()
+        real_link = os.link
+
+        def interrupted_link(source, target):
+            if target.resolve() == self.sidecar.resolve():
+                raise SystemExit(33)
+            real_link(source, target)
+
+        with patch('manga_ai.translation.output_integrity.os.link', side_effect=interrupted_link):
+            with self.assertRaises(SystemExit):
+                self.commit()
+        edited = self.root / 'manual.pdf'
+        edited.write_bytes(b'manual correction')
+        edited.replace(self.pdf)
+        self.assertEqual(self.call('inspect')['state'], 'attention')
+        self.assertEqual(self.pdf.read_bytes(), b'manual correction')
+        self.assertFalse(self.sidecar.exists())
 
     def test_retried_publish_after_lost_ack_does_not_replace_verified_output(self):
         self.fixture()

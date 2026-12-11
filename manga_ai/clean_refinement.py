@@ -190,14 +190,21 @@ def local_inpaint(rgb, mask, infer, cancel=None):
     result = rgb.copy()
     h, w = mask.shape
     # Cluster nearby glyphs into text blocks before choosing bounded crops.
-    cluster = cv2.dilate(mask, np.ones((49, 49), np.uint8))
+    reach = 24
+    left, top, width, height = cv2.boundingRect(mask)
+    if not width or not height:
+        return result
+    ox, oy = max(0, left-reach), max(0, top-reach)
+    right, bottom = min(w, left+width+reach), min(h, top+height+reach)
+    cluster = cv2.dilate(mask[oy:bottom, ox:right], np.ones((2*reach+1, 2*reach+1), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(cluster, 8)
     for label in range(1, count):
         x, y, bw, bh, _ = map(int, stats[label])
+        x, y = x + ox, y + oy
         for cy in range(y, y+bh, 512):
             for cx in range(x, x+bw, 512):
                 ey, ex = min(cy+512, y+bh), min(cx+512, x+bw)
-                core = (mask[cy:ey, cx:ex] > 0) & (labels[cy:ey, cx:ex] == label)
+                core = (mask[cy:ey, cx:ex] > 0) & (labels[cy-oy:ey-oy, cx-ox:ex-ox] == label)
                 if not np.any(core):
                     continue
                 check_cancel(cancel)

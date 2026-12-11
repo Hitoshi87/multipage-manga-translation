@@ -28,6 +28,7 @@ except ImportError:  # The rest of the application also runs on Windows.
 
 RECYCLE_RSS_KIB = int(4.5 * 1024**2)
 RECYCLE_FREE_PERCENT = 25
+RECYCLE_SWAP_GROWTH_MIB = 768
 
 
 def photoshop_processes():
@@ -69,6 +70,15 @@ def system_free_percent():
         return None
 
 
+def system_swap_used_mib():
+    try:
+        output = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'vm.swapusage'], text=True, timeout=2)
+        match = re.search(r'\bused\s*=\s*([\d.]+)\s*([KMG])', output)
+        return float(match[1]) * {'K': 1/1024, 'M': 1, 'G': 1024}[match[2]] if match else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def applescript(script, *args, timeout=None):
     return subprocess.run(['/usr/bin/osascript', '-e', script, *map(str, args)],
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
@@ -99,6 +109,7 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
     stalled = False
     peak_rss_kib, next_sample, next_system_sample = 0, 0, 0
     min_system_free_percent = None
+    start_swap = peak_swap = None
     progress_path = Path(progress) if progress else None
     last_progress_mtime = progress_path.stat().st_mtime if progress_path and progress_path.exists() else None
     last_progress_at = time.monotonic()
@@ -111,6 +122,11 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
             free = system_free_percent()
             if free is not None:
                 min_system_free_percent = free if min_system_free_percent is None else min(min_system_free_percent, free)
+            swap = system_swap_used_mib()
+            if swap is not None:
+                if start_swap is None:
+                    start_swap = peak_swap = swap
+                peak_swap = max(peak_swap, swap)
             next_system_sample = now + 10
         if progress_path is not None and progress_path.exists():
             try:
@@ -120,8 +136,11 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
                     last_progress_at = now
             except OSError:
                 pass
-        if pressure is not None and ((memory_limit_kib and peak_rss_kib >= memory_limit_kib) or
-                                     (min_system_free_percent is not None and min_system_free_percent < RECYCLE_FREE_PERCENT)):
+        swap_growth = peak_swap - start_swap if start_swap is not None else 0
+        if pressure is not None and not pressure.exists() and (
+                (memory_limit_kib and peak_rss_kib >= memory_limit_kib)
+                or (min_system_free_percent is not None and min_system_free_percent < RECYCLE_FREE_PERCENT)
+                or swap_growth >= RECYCLE_SWAP_GROWTH_MIB):
             try:
                 pressure.touch()
             except OSError:
@@ -153,6 +172,7 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
     result.stalled = stalled
     result.peak_rss_kib = peak_rss_kib
     result.min_system_free_percent = min_system_free_percent
+    result.swap_growth_mib = round(peak_swap - start_swap, 2) if start_swap is not None else None
     return result
 
 
@@ -371,9 +391,14 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                                 progress=job.get('progress'))
         peak = max(0, int(getattr(result, 'peak_rss_kib', 0) or 0))
         min_free = getattr(result, 'min_system_free_percent', None)
+        swap_growth = getattr(result, 'swap_growth_mib', None)
+        swap_pressure = swap_growth is not None and swap_growth >= RECYCLE_SWAP_GROWTH_MIB
         state['last_photoshop_rss_kib'] = peak
         state['peak_photoshop_rss_kib'] = max(state['peak_photoshop_rss_kib'], peak)
         state['last_min_system_free_percent'] = min_free
+        state['last_swap_growth_mib'] = swap_growth
+        if swap_growth is not None:
+            state['peak_attempt_swap_growth_mib'] = max(state.get('peak_attempt_swap_growth_mib', 0), swap_growth)
         if min_free is not None:
             previous_min = state.get('min_system_free_percent')
             state['min_system_free_percent'] = min_free if previous_min is None else min(previous_min, min_free)
@@ -430,7 +455,7 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             if peak >= state['memory_limit_kib'] or (min_free is not None and min_free < 20):
                 state['batch_size'] = 1
                 low_memory_batches = 0
-            elif peak >= recycle_rss_limit or (min_free is not None and min_free < RECYCLE_FREE_PERCENT):
+            elif swap_pressure or peak >= recycle_rss_limit or (min_free is not None and min_free < RECYCLE_FREE_PERCENT):
                 state['batch_size'] = min(state['batch_size'], 2)
                 low_memory_batches = 0
             elif peak and state['batch_size'] < batch_cap:
@@ -441,7 +466,7 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             else:
                 low_memory_batches = 0
             # A live pressure marker can still stop a longer attempt at a page checkpoint.
-            state['batches_per_attempt'] = (2 if state['batch_size'] == 4 and
+            state['batches_per_attempt'] = (2 if not swap_pressure and state['batch_size'] == 4 and
                                             0 < peak < recycle_rss_limit and
                                             min_free is not None and min_free >= RECYCLE_FREE_PERCENT else 1)
             state.update(state='restarting')

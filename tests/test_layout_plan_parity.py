@@ -17,8 +17,11 @@ const ctx={};vm.createContext(ctx);vm.runInContext(fs.readFileSync('scripts/core
 const cases=JSON.parse(fs.readFileSync(0,'utf8'));
 const out=cases.map(c=>{
   const u=s=>s.length*.5;
+  const ranked=c.options.autoLayout?ctx.MTA.layoutCandidates(c.shape,c.paragraphs,u,c.ref,c.options):[];
   const p=ctx.MTA.planLayout(c.shape,c.paragraphs,u,c.ref,c.options);
-  return p?{size:p.size,lines:Array.from(p.lines),axis:p.axis,baseline:p.baseline,fill:p.fill,score:p.selectionScore}:null;
+  return p?{size:p.size,lines:Array.from(p.lines),axis:p.axis,baseline:p.baseline,fill:p.fill,score:p.selectionScore,
+    ranked:ranked.map(candidate=>({lines:candidate.lines,size:candidate.size,axis:candidate.axis,
+      baseline:candidate.baseline,score:candidate.selectionScore}))}:null;
 });
 console.log(JSON.stringify(out));
 """
@@ -72,6 +75,12 @@ class ParityTests(unittest.TestCase):
                                        case['ref'], case['options'])
             self.assertEqual(py['lines'], ranked[0]['lines'])
             self.assertEqual([p['selectionScore'] for p in ranked], sorted(p['selectionScore'] for p in ranked))
+            self.assertEqual(len(ranked), len(js['ranked']))
+            for expected, candidate in zip(ranked, js['ranked']):
+                self.assertEqual(expected['lines'], candidate['lines'])
+                for prop in ('size', 'axis', 'baseline'):
+                    self.assertAlmostEqual(expected[prop], candidate[prop], places=6)
+                self.assertAlmostEqual(expected['selectionScore'], candidate['score'], places=6)
         self.assertEqual(py['size'], 18)
         self.assertIn('Cậu đang nói cái gì vậy hả', '\n'.join(py['lines']).replace('\n', ' '))
         first_paragraph_words = len(cases[-1]['paragraphs'][0].split())
