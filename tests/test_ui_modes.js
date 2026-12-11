@@ -1,6 +1,22 @@
 const fs=require('fs'), vm=require('vm'), assert=require('assert');
 const source=fs.readFileSync('Photoshop_Typeset.jsx','utf8');
 const core=fs.readFileSync('scripts/core.jsxinc','utf8');
+{
+  let choice=2;
+  const calls=[];
+  const picker={Window:function(){this.add=()=>({});this.show=()=>choice;},
+    File:{openDialog(){calls.push('open');return {name:'project.json',exists:true};},
+          saveDialog(){calls.push('save');return {name:'project.json',exists:true};}}};
+  vm.createContext(picker);
+  vm.runInContext(source.slice(source.indexOf('        function selectTranslationProject('),source.indexOf('        var translationSetup = ')),picker);
+  assert.strictEqual(picker.selectTranslationProject(),null,'Escape in ScriptUI returns 2 and must not open a Save dialog');
+  assert.deepStrictEqual(calls,[]);
+  choice=1;
+  assert.strictEqual(picker.selectTranslationProject().name,'project.json');
+  choice=3;
+  assert.throws(()=>picker.selectTranslationProject(),/đã tồn tại/);
+  assert.deepStrictEqual(calls,['open','save']);
+}
 function useVolumeSources(context){
   const mock=context.MTA;
   vm.runInContext(core,context);

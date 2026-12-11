@@ -2173,11 +2173,25 @@
         };
         setOutput.onClick = function () { var f = Folder.selectDialog('Thư mục lưu file kết quả'); if (f) { outputFolder = f; outInfo.text = f.fsName; restoreLatestQueue(); } };
         check.onClick = function () { run(function () { var r = rpc({operation: 'doctor'}); alert(MJSON.stringify(r)); }); };
+        function selectTranslationProject(){
+            var picker=new Window('dialog','Project dịch');
+            var openProject=picker.add('button',undefined,'Mở project có sẵn…');
+            var createProject=picker.add('button',undefined,'Tạo project mới…');
+            picker.add('button',undefined,'Hủy',{name:'cancel'});
+            openProject.onClick=function(){picker.close(1);};
+            createProject.onClick=function(){picker.close(3);};
+            var choice=picker.show();if(choice!==1&&choice!==3)return null;
+            var projectFile=choice===1?File.openDialog('Mở project dịch (.json)','*.json'):
+                File.saveDialog('Chọn tên mới cho project dịch (.json)','*.json');
+            if(!projectFile)return;
+            if(choice===3&&projectFile.exists)throw Error('Tên project đã tồn tại. Chọn Mở project có sẵn để tiếp tục.');
+            if(decodeURI(projectFile.name).toLowerCase()==='key.json')throw Error('Hãy chọn Project JSON.');
+            return projectFile;
+        }
         var translationSetup = sourceTools.add('button', undefined, 'Dịch AI / project');
         controls.push(translationSetup);
         translationSetup.onClick = function () { run(function () {
-            var projectFile=File.saveDialog('Chọn hoặc tạo project dịch (.json)', '*.json');
-            if(!projectFile)return;
+            var projectFile=selectTranslationProject();if(!projectFile)return;
             var project=projectFile.fsName, stored=rpc({operation:'translation_load',project:project});
             var prior=stored.profiles.length ? stored.profiles[stored.profiles.length-1].values : {};
             var dlg=new Window('dialog','Dịch Nhật → Việt — '+projectFile.name);dlg.orientation='column';dlg.alignChildren='fill';
