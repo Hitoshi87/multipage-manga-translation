@@ -148,6 +148,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     if not fits():
         review_profile, review_payload = _compact_review(review_profile, review_payload)
     if not fits():
+        review_payload.pop('story_rag', None)
+    if not fits():
         _warn(rows, 'dialogue_review_skipped')
         return rows, {'status': 'skipped_input_limit', 'changed_ids': []}
     if integrated and positions:

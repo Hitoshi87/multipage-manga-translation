@@ -1,9 +1,11 @@
 """Offline pre-scan reconciliation for candidate scene and speaker metadata."""
 
 from dataclasses import dataclass
+import re
 
 from ..held_out import is_held_out, protected_pages
 from .series_memory import Position, Scope
+from .story_retrieval import contains, normalized
 
 
 @dataclass(frozen=True)
@@ -92,3 +94,42 @@ def reconcile(scope, observations, targets, revisions):
     chapter = (earliest.volume, earliest.chapter)
     return {'context': {'prior': prior, 'roles': roles, 'prior_scene_id': scene.get(chapter)},
             'editor_only': {'new': new, 'future': future, 'candidates': candidates}}
+
+
+_LABEL = re.compile(r'^([^:、。！？\n]{1,22}):\s*(.+)$', re.DOTALL)
+_VOCATIVE = re.compile(r'^([^、。！？,:\n]{1,22})[、,]')
+_HONORIFICS = ('ちゃん', 'くん', 'さま', 'さん', '先生', '君', '様')
+
+
+def character_candidates(text, aliases):
+    """Collect mentions and explicit labels. Names in dialogue alone do not assign roles."""
+    names = {}
+    for spelling, identities in aliases.items():
+        names.setdefault(normalized(spelling), set()).update(identities)
+
+    def candidate(label, reason):
+        if not label:
+            return None
+        label = label.strip()
+        identities = names.get(label)
+        if identities is None:
+            identities = set().union(*(names.get(label[:-len(suffix)], set()) for suffix in _HONORIFICS
+                                       if label.endswith(suffix)))
+        return {'label': label, 'id': next(iter(identities)) if len(identities) == 1 else None,
+                'reason': reason, 'status': 'candidate' if len(identities) == 1 else 'unknown'}
+
+    line = normalized(text)
+    labelled = _LABEL.match(line)
+    dialogue = labelled[2] if labelled else line
+    addressed = _VOCATIVE.match(dialogue)
+    label = addressed[1].strip() if addressed else ''
+    vocative = label if label in names or label.endswith(_HONORIFICS) else None
+    def mentioned(name):
+        if len(name) == 1 and not name.isascii():
+            return bool(re.search(re.escape(name) + r'(?:さん|くん|君|様|先生|の|を|が|は|、)', dialogue))
+        return contains(dialogue, name)
+
+    return {'speaker': candidate(labelled[1], 'speaker_label') if labelled else None,
+            'addressee': candidate(vocative, 'leading_vocative'),
+            'mentions': [{'spelling': name, 'ids': sorted(names[name])}
+                         for name in sorted(names) if mentioned(name)][:8]}

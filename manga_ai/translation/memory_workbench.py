@@ -5,14 +5,14 @@ from uuid import uuid4
 from ..held_out import is_held_out, protected_pages
 from ..io import write_json
 from . import series_context as context, service
-from .evidence import is_sentinel
-from .series_memory import Evidence, Fact, Position, Scope, SeriesMemory
+from .evidence import is_sentinel, revision
+from .series_memory import Evidence, Fact, Position, Scope, SeriesMemory, STORY_KINDS
 
 
 def _registered(root, binding, reference):
     entry = binding['sources'][reference]
     path, _, expected = context._source_entry(root, entry)
-    if expected != reference:
+    if expected != reference or is_held_out(protected_pages(), entry['position'][0], entry['source_page']):
         raise ValueError('Định danh nguồn không khớp')
     page = next((p for p in service.load(path)['pages'] if p['page_id'] == entry['page_id']), None)
     if page is None or page['ordinal'] != entry['ordinal']:
@@ -47,7 +47,12 @@ def _register(project, binding, request, root):
     if not track.volume or not track.chapter:
         raise ValueError('Volume và chương phải từ 1 trở lên')
     root_project = project.relative_to(root).as_posix()
-    pages = service.load(project)['pages']
+    state = service.load(project)
+    from ..feedback_importer import _infer_volume
+    known_volume = _infer_volume(project, state)
+    if known_volume and str(int(known_volume)) != str(track.volume):
+        raise ValueError('Tập đăng ký không khớp thông tin nguồn project')
+    pages = state['pages']
     if not pages:
         raise ValueError('Index các trang trước khi đăng ký timeline')
     policy = protected_pages()
@@ -102,9 +107,17 @@ def _list(store, binding, root, query):
             WHERE e.series=? AND e.edition=? AND e.order_revision=? AND (f.subject LIKE ? OR f.value LIKE ?)
             ORDER BY (f.status='proposed') DESC, f.known_from DESC, f.id LIMIT 150
             """, (*params, pattern, pattern))]
+        has_story = store._has_story_sources()
+        for fact in facts:
+            sources = store.story_sources(fact['id'], exists=has_story) if fact['kind'] in STORY_KINDS else []
+            if sources:
+                fact['object'] = sources[0]['cue']
+                fact['story_source_count'] = len(sources)
     # Load the few source projects once, then expose only their verified OCR metadata.
     active = context._evidence_revisions(root, binding, service.load)
+    timeline = {tuple(page['position'][:2]) for page in binding['pages'].values()}
     return {'revision': revision, 'counts': counts, 'facts': facts, 'scope': vars(scope),
+            'volume_chapter': list(next(iter(timeline))) if len(timeline) == 1 else None,
             'source_count': len(active), 'registered_pages': len(binding['pages']),
             'pages': sorted(binding['pages'], key=lambda key: binding['pages'][key]['ordinal'])}
 
@@ -128,25 +141,43 @@ def _changes(request):
 
 
 def _propose(store, root, binding, request):
-    entry, row = _registered(root, binding, request['source_ref'])
-    if row['source_status'] != 'verified' or row['source_revision'] != request['source_revision'] or is_sentinel(row['jp']):
-        raise ValueError('Cần xác nhận lại OCR trước khi tạo đề xuất')
-    position = Position(*entry['position'])
     scope = _scope(binding)
-    # Include the OCR revision so a correction gets distinct, auditable evidence.
-    evidence_id = service.digest([request['source_ref'], row['source_revision'], vars(scope)])
     change = _changes(request)
     if store.revision != change['expected_revision']:
         raise ValueError('Bộ nhớ đã thay đổi; tải lại danh sách')
-    prior = store.db.execute('SELECT active FROM evidence WHERE id=?', (evidence_id,)).fetchone()
-    if prior is None:
-        evidence = Evidence(evidence_id, scope.series, scope.edition, position, entry['source_page'],
-                            row['source_revision'], scope.order_revision, request['source_ref'])
-        change['expected_revision'] = store.add_evidence(evidence, **{**change, 'operation_id': change['operation_id'] + '-source'})
-    fact = Fact(request.get('fact_id') or uuid4().hex, evidence_id, request['kind'], request['subject'],
-                request.get('object', ''), request['value'], position, Position(*request['valid_from']),
+    references = [{'reference': request['source_ref'], 'revision': request['source_revision']}]
+    is_story = request['kind'] in STORY_KINDS
+    supporting = request.get('supporting_sources', [])
+    if not isinstance(supporting, list) or len(supporting) > 7 or (supporting and not is_story):
+        raise ValueError('Nguồn bổ sung chỉ áp dụng cho fact truyện, tối đa 7 nguồn')
+    evidence = {}
+    for source in references + supporting:
+        reference = source['reference']
+        entry, row = _registered(root, binding, reference)
+        if (row['source_status'] != 'verified' or row['source_revision'] != source['revision']
+                or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
+            raise ValueError('Cần xác nhận lại OCR trước khi tạo đề xuất')
+        position = Position(*entry['position'])
+        evidence_id = service.digest([reference, row['source_revision'], vars(scope)])
+        evidence.setdefault(reference, Evidence(evidence_id, scope.series, scope.edition, position, entry['source_page'],
+                                                row['source_revision'], scope.order_revision, reference))
+    primary = evidence[request['source_ref']]
+    if request['kind'] == 'chapter_summary':
+        positions = {item.position for item in evidence.values()}
+        if len(positions) < 2 or len({(position.volume, position.chapter) for position in positions}) != 1:
+            raise ValueError('Tóm tắt chương cần ít nhất hai trang đã xác nhận thuộc cùng chương')
+    fact = Fact(request.get('fact_id') or uuid4().hex, primary.id, request['kind'], request['subject'],
+                request.get('object', ''), request['value'], max(item.position for item in evidence.values()),
+                Position(*request['valid_from']),
                 Position(*request['valid_until']) if request.get('valid_until') else None)
-    return {'revision': store.propose(fact, **change), 'fact_id': fact.id}
+    for index, item in enumerate(evidence.values()):
+        prior = store.db.execute('SELECT active FROM evidence WHERE id=?', (item.id,)).fetchone()
+        if prior is None:
+            change['expected_revision'] = store.add_evidence(item, **{**change, 'operation_id': change['operation_id'] + f'-source-{index}'})
+        elif not prior['active']:
+            raise ValueError('Nguồn đã bị thu hồi')
+    return {'revision': store.propose(fact, story_sources=[item.id for item in evidence.values()] if is_story else None,
+                                      **change), 'fact_id': fact.id}
 
 
 def _alter(store, root, binding, request):
@@ -159,19 +190,19 @@ def _alter(store, root, binding, request):
         raise ValueError('Fact không thuộc series/edition đang mở')
     action = request['action']
     if action in {'approved', 'edit'}:
-        entry, row = _registered(root, binding, fact['source_ref'])
-        if row['source_revision'] != fact['source_revision'] or row['source_status'] != 'verified' or is_held_out(
-            protected_pages(), entry['position'][0], entry['source_page']
-        ):
-            raise ValueError('Evidence không còn đủ điều kiện')
+        for source in store.story_sources(request['fact_id']) or [fact]:
+            _, row = _registered(root, binding, source['source_ref'])
+            if (row['source_revision'] != source['source_revision'] or row['source_status'] != 'verified'
+                    or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
+                raise ValueError('Evidence không còn đủ điều kiện')
     change = _changes(request)
     if action == 'edit':
-        revision = store.revise_proposal(request['fact_id'], request['value'], Position(*request['known_from']),
-                                         Position(*request['valid_from']),
-                                         Position(*request['valid_until']) if request.get('valid_until') else None, **change)
+        new_revision = store.revise_proposal(request['fact_id'], request['value'], Position(*request['known_from']),
+                                             Position(*request['valid_from']),
+                                             Position(*request['valid_until']) if request.get('valid_until') else None, **change)
     else:
-        revision = store.decide(request['fact_id'], action, **change)
-    return {'revision': revision}
+        new_revision = store.decide(request['fact_id'], action, **change)
+    return {'revision': new_revision}
 
 
 
@@ -181,11 +212,17 @@ def _assign_roles(project, binding, request):
     if page is None:
         raise ValueError('Không tìm thấy trang để gán vai')
     row = _segment(page, request['segment_id'])
-    if row['source_revision'] != request['source_revision'] or row.get('source_status') != 'verified':
+    if (row['source_revision'] != request['source_revision'] or row.get('source_status') != 'verified'
+            or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
         raise ValueError('OCR đã đổi hoặc chưa được xác nhận')
     location = binding['pages'][page['page_id']]
+    if location['revisions'].get(row['id']) != row['source_revision'] or location['ordinal'] != page['ordinal']:
+        raise ValueError('Nguồn đã đổi; cần đăng ký lại trang')
     if is_held_out(protected_pages(), location['position'][0], location['source_page']):
         raise ValueError('Không chỉnh vai từ màn hình Memory cho trang held-out')
+    if request.get('prescan_revision') is not None and request.get('previous_roles') != [
+            context._confirmed(row, field) for field in ('speaker', 'addressee')]:
+        raise ValueError('Vai OCR đã đổi; chạy lại pre-scan trước khi xác nhận')
     actor = request['editor'].strip()
     if not actor:
         raise ValueError('Cần tên người đối chiếu')
@@ -197,6 +234,42 @@ def _assign_roles(project, binding, request):
                       'source_revision': row['source_revision']} if value else {'status': 'unknown'})
     service.save(project, state)
     return {'status': 'saved'}
+
+
+def _prescan(store, project, root, binding, request):
+    from .scene_context import character_candidates
+    state = service.load(project)
+    scope = _scope(binding)
+    protected = protected_pages()
+    revisions = context._evidence_revisions(root, binding, service.load, verified_only=True)
+    pages = sorted((page for page in state['pages'] if page['page_id'] in binding['pages']), key=lambda page: page['ordinal'])
+    start = request.get('start', 0)
+    if type(start) is not int or not 0 <= start <= len(pages):
+        raise ValueError('Vị trí bắt đầu pre-scan không hợp lệ')
+    results = []
+    page_batch = pages[start:start + 12]
+    with store.transaction():
+        memory_revision = store.revision
+        for page in page_batch:
+            registered = binding['pages'][page['page_id']]
+            position = Position(*registered['position'])
+            if page['ordinal'] != registered['ordinal'] or is_held_out(protected, position.volume, registered['source_page']):
+                continue
+            aliases = store.character_names(scope, position, revisions, protected)
+            for row in page['segments']:
+                if (row.get('source_status') != 'verified' or is_sentinel(row.get('jp'))
+                        or row['source_revision'] != registered['revisions'].get(row['id'])
+                        or row['source_revision'] != revision(row['jp'])):
+                    continue
+                hints = character_candidates(row['jp'], aliases)
+                if not any(hints.values()):
+                    continue
+                results.append({'page_id':page['page_id'], 'region_id':row['region_id'], 'segment_id':row['id'],
+                                'source_revision': row['source_revision'], 'text':row['jp'], 'hints':hints,
+                                'speaker':context._confirmed(row, 'speaker'), 'addressee':context._confirmed(row, 'addressee')})
+    next_start = start + len(page_batch)
+    return {'revision': memory_revision, 'rows':results, 'page_count':len(page_batch),
+            'next_start':next_start if next_start < len(pages) else None}
 
 def dispatch(request):
     project = Path(request['project']).resolve()
@@ -229,7 +302,11 @@ def dispatch(request):
         if action == 'sources':
             return _candidates(root, binding, request.get('source_project') or project.name, request['page_id'])
         if action == 'roles':
+            if request.get('prescan_revision') is not None and request['prescan_revision'] != store.revision:
+                raise ValueError('Series Memory đã đổi; chạy lại pre-scan')
             return _assign_roles(project, binding, request)
+        if action == 'prescan':
+            return _prescan(store, project, root, binding, request)
         if action == 'propose':
             return _propose(store, root, binding, request)
         if action in {'edit', 'approved', 'rejected', 'revoked'}:

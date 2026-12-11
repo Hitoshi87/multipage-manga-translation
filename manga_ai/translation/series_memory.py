@@ -16,6 +16,7 @@ FACT_TYPES = frozenset({
     'relationship', 'address', 'event', 'scene', 'chapter_summary',
 })
 APPROVAL_TRANSITIONS = {'approved': 'proposed', 'rejected': 'proposed', 'revoked': 'approved'}
+STORY_KINDS = frozenset({'scene', 'chapter_summary', 'event'})
 SCHEMA_VERSION = 2
 
 
@@ -222,10 +223,16 @@ class SeriesMemory:
 
         return self._change('evidence', fields, apply=apply, **change)
 
-    def propose(self, fact, **change):
-        fields = (fact.id, fact.evidence_id, fact.kind, fact.subject, fact.object, fact.value,
+    def propose(self, fact, *, story_sources=None, **change):
+        # Old clients can open this database. Keep story cues out of their single-source matcher.
+        fields = (fact.id, fact.evidence_id, fact.kind, fact.subject, fact.object if story_sources is None else '', fact.value,
                   fact.known_from.key(), fact.valid_from.key(),
                   fact.valid_until.key() if fact.valid_until else None, fact.confidence)
+        if story_sources is not None:
+            story_sources = tuple(dict.fromkeys((fact.evidence_id, *story_sources)))
+            if (fact.kind not in STORY_KINDS or not 1 <= len(story_sources) <= 8
+                    or (fact.kind == 'chapter_summary' and len(story_sources) < 2)):
+                raise ValueError('Story Memory requires registered evidence for the story fact')
 
         def apply(revision):
             evidence = self.db.execute('SELECT position,active FROM evidence WHERE id=?',
@@ -234,8 +241,24 @@ class SeriesMemory:
                 raise MemoryConflict('Fact requires active evidence at or before known-from')
             self.db.execute('INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                             (*fields, 'proposed', revision))
+            if story_sources is not None:
+                self.db.execute('''CREATE TABLE IF NOT EXISTS story_facts (
+                    id TEXT PRIMARY KEY REFERENCES facts(id), cue TEXT NOT NULL)''')
+                self.db.execute('''CREATE TABLE IF NOT EXISTS story_sources (
+                    fact_id TEXT NOT NULL REFERENCES story_facts(id), evidence_id TEXT NOT NULL REFERENCES evidence(id),
+                    PRIMARY KEY (fact_id,evidence_id))''')
+                self.db.execute('INSERT INTO story_facts VALUES (?,?)', (fact.id, fact.object))
+                primary = self.db.execute('SELECT series,edition,order_revision FROM evidence WHERE id=?',
+                                          (fact.evidence_id,)).fetchone()
+                for identifier in story_sources:
+                    item = self.db.execute('''SELECT series,edition,order_revision,position,active
+                                               FROM evidence WHERE id=?''', (identifier,)).fetchone()
+                    if not item or tuple(item)[:3] != tuple(primary) or not item['active'] or item['position'] > fields[6]:
+                        raise MemoryConflict('Story fact requires live evidence within its scope and known-from')
+                    self.db.execute('INSERT INTO story_sources VALUES (?,?)', (fact.id, identifier))
 
-        return self._change('propose', fields, apply=apply, **change)
+        return self._change('propose', fields if story_sources is None else (*fields, fact.object, story_sources),
+                            apply=apply, **change)
 
     def revise_proposal(self, fact_id, value, known_from, valid_from, valid_until, **change):
         """Edit an existing proposal without changing evidence or approval status."""
@@ -245,6 +268,8 @@ class SeriesMemory:
         fields = (value, known_from.key(), valid_from.key(), valid_until.key() if valid_until else None)
 
         def apply(revision):
+            if any(not row['active'] or row['position'] > fields[1] for row in self.story_sources(fact_id)):
+                raise MemoryConflict('Story fact cannot be known before its latest evidence')
             result = self.db.execute(
                 """UPDATE facts SET value=?,known_from=?,valid_from=?,valid_until=?,revision=?
                    WHERE id=? AND status='proposed'
@@ -261,6 +286,8 @@ class SeriesMemory:
             raise ValueError('An editor must explicitly approve, reject or revoke a fact')
 
         def apply(revision):
+            if status == 'approved' and any(not row['active'] for row in self.story_sources(fact_id)):
+                raise MemoryConflict('Story evidence is no longer active')
             result = self.db.execute(
                 """UPDATE facts SET status=?,revision=? WHERE id=? AND status=?
                    AND evidence_id IN (SELECT id FROM evidence WHERE active=1)""",
@@ -282,6 +309,9 @@ class SeriesMemory:
                 raise MemoryConflict('Evidence revision is stale')
             self.db.execute("UPDATE facts SET status='revoked',revision=? WHERE evidence_id=?",
                             (revision, evidence_id))
+            if self._has_story_sources():
+                self.db.execute("""UPDATE facts SET status='revoked',revision=? WHERE id IN
+                                   (SELECT fact_id FROM story_sources WHERE evidence_id=?)""", (revision, evidence_id))
 
         return self._change('invalidate', (evidence_id, source_revision), apply=apply, **change)
 
@@ -317,7 +347,7 @@ class SeriesMemory:
             destination.unlink()
             raise
 
-    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None, explain=False):
+    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None, explain=False, story=False):
         """Return approved exact matches enforceable across the entire target group."""
         if not targets or not 1 <= limit <= 32:
             raise ValueError('Invalid Series Memory request')
@@ -329,9 +359,19 @@ class SeriesMemory:
         with self.transaction(write=audit_id is not None):
             revision = self.revision
             matches = {}
+            narratives = []
             if not any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
                 rows = self._eligible(scope, earliest, latest, evidence_revisions, protected)
+                has_story_sources = self._has_story_sources()
                 for row in rows:
+                    sources = self.story_sources(row['id'], exists=has_story_sources) if row['kind'] in STORY_KINDS else []
+                    if sources or (story and row['kind'] in STORY_KINDS):
+                        if story and sources and all(self._evidence_current(source, evidence_revisions, protected)
+                                                     and source['active'] and source['evidence_position'] <= row['known_from']
+                                                     for source in sources):
+                            narratives.append({**dict(row), 'object': sources[0]['cue'],
+                                               'sources': [dict(source) for source in sources]})
+                        continue
                     for target in targets:
                         position = target.position.key()
                         if (row['valid_from'] <= position
@@ -356,12 +396,36 @@ class SeriesMemory:
                     provenance[row['id']] = {key: row[key] for key in ('source_ref', 'source_revision',
                                                                       'page_id', 'evidence_position')}
             snapshot = {'revision': revision, 'facts': list(selected.values())[:limit]}
+            if story:
+                snapshot['story'] = narratives
             if explain:
                 snapshot['inspection'] = {'provenance': {row['id']: provenance[row['id']] for row in snapshot['facts']},
                                           'conflicting_matches': conflicts, 'over_fact_limit': max(0, len(selected) - limit)}
             if audit_id is not None:
                 self._record_retrieval(audit_id, scope, earliest, latest, snapshot)
             return snapshot
+
+    def _has_story_sources(self):
+        return bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_sources'").fetchone())
+
+    def story_sources(self, fact_id, *, exists=None):
+        if not (self._has_story_sources() if exists is None else exists):
+            return []
+        return self.db.execute('''SELECT e.source_ref,e.source_revision,e.page_id,e.position,e.active,f.cue,
+                                         e.position AS evidence_position
+                                  FROM story_sources s JOIN evidence e ON e.id=s.evidence_id
+                                  JOIN story_facts f ON f.id=s.fact_id
+                                  WHERE s.fact_id=? ORDER BY e.position,e.source_ref''', (fact_id,)).fetchall()
+
+    @staticmethod
+    def _evidence_current(row, revisions, protected):
+        current = revisions.get(row['source_ref'])
+        if isinstance(current, dict):
+            matches = current == {'revision': row['source_revision'], 'position': row['evidence_position'],
+                                  'page_id': page_key(row['page_id'])}
+        else:
+            matches = current == row['source_revision']
+        return matches and not is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id'])
 
     def _eligible(self, scope, earliest, latest, revisions, protected):
         rows = self.db.execute(
@@ -374,13 +438,7 @@ class SeriesMemory:
             (scope.series, scope.edition, scope.order_revision, earliest, latest, earliest),
         )
         for row in rows:
-            current = revisions.get(row['source_ref'])
-            if isinstance(current, dict):
-                matches = current == {'revision': row['source_revision'], 'position': row['evidence_position'],
-                                      'page_id': page_key(row['page_id'])}
-            else:
-                matches = current == row['source_revision']
-            if matches and not is_held_out(protected, int(row['evidence_position'].split(':')[0]), row['page_id']):
+            if self._evidence_current(row, revisions, protected):
                 yield row
 
     def candidate_terms(self, scope, target, evidence_revisions, *, limit=64):
@@ -397,6 +455,15 @@ class SeriesMemory:
                 if row['kind'] in {'term', 'glossary'}:
                     by_subject.setdefault(row['subject'], {}).setdefault(row['value'], row)
         return [dict(next(iter(values.values()))) for values in by_subject.values() if len(values) == 1][:limit]
+
+    def character_names(self, scope, position, revisions, protected):
+        """Aliases eligible strictly before the OCR page being scanned."""
+        when = position.key()
+        aliases = {}
+        for row in self._eligible(scope, when, when, revisions, protected):
+            if row['kind'] in {'character', 'alias'} and row['object']:
+                aliases.setdefault(row['object'], set()).add(row['subject'])
+        return aliases
 
     def _record_retrieval(self, audit_id, scope, earliest, latest, snapshot):
         """Explicit offline audit. Record IDs and time interval without dialogue text."""

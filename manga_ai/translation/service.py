@@ -141,6 +141,8 @@ def save_profile(path, profile):
         validate_setting(defaults['series_memory'])
         if defaults['series_memory'] is False:
             defaults.pop('series_memory')
+        elif defaults['series_memory'].get('story_mode') == 'off':
+            defaults['series_memory'] = {key: value for key, value in defaults['series_memory'].items() if key != 'story_mode'}
     if 'forbidden_terms' in defaults:
         from .dialogue import is_latin_name
         terms = defaults['forbidden_terms']
@@ -1081,12 +1083,18 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
         if selected:payload['dialogue_memory']=selected
     memory_settings = profile.get('series_memory') if run.get('translation_quality_version', 0) >= 4 else None
     memory_snapshot = None
+    story_inspection = None
     if memory_settings:
         from . import series_context
         memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load, explain=explain)
         if memory_snapshot is not None:
-            series_context.add_context(payload, memory_snapshot[0]['facts'], fits)
-    return payload, plan, selected_terms, memory_settings, memory_snapshot
+            memory = memory_snapshot[0]
+            series_context.add_context(payload, memory['facts'], fits)
+            if 'story' in memory:
+                from .story_retrieval import add
+                story_inspection = add(payload, memory['story'], memory['story_targets'], fits,
+                                       semantic=memory_settings.get('story_mode') == 'semantic')
+    return payload, plan, selected_terms, memory_settings, memory_snapshot, story_inspection
 
 
 def preview_group(path, run_id, group_id, *, semantic_terms=False):
@@ -1103,8 +1111,8 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
     if not _group_sources_current(group, current, allow_excluded_targets=group['status'] == 'completed'):
         raise ValueError('Nguồn đã thay đổi; tạo run mới')
     refresh_stream_profile(run, profile_record)
-    payload, _, _, settings, snapshot = _group_context(path, state, run, group, current, positions, profile,
-                                                       explain=True)
+    payload, _, _, settings, snapshot, story = _group_context(path, state, run, group, current, positions, profile,
+                                                              explain=True)
     memory = {'status': 'off' if not settings else 'fallback'}
     if snapshot is not None:
         selected = payload.get('series_memory', {}).get('facts', [])
@@ -1123,6 +1131,8 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
     if semantic_terms:
         from .series_context import suggest_terms
         result['semantic_terms'] = suggest_terms(path, settings, group, current, load)
+    if story is not None:
+        result['story_rag'] = story
     return result
 
 
@@ -1163,7 +1173,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
     refreshed = refresh_stream_profile(run, profile_record)
     revision = run['profile_revision']
     prompt_revision = run['compiled_system_revision']
-    payload, plan, selected_terms, memory_settings, memory_snapshot = _group_context(
+    payload, plan, selected_terms, memory_settings, memory_snapshot, story = _group_context(
         path, state, run, group, current, positions, profile)
     mode = profile.get('vision_mode', 'off')
     call_profile = profile
@@ -1214,6 +1224,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                                      'fact_count': len(payload.get('series_memory', {}).get('facts', []))}
             if memory_snapshot is not None:
                 meta['series_memory']['revision'] = memory_snapshot[0]['revision']
+        if story is not None:
+            meta['story_rag'] = {key: story[key] for key in ('status', 'selected')}
         if rereview_only:
             # Retain the first draft's cost in the original attempt.
             meta.pop('usage', None)

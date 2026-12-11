@@ -2353,6 +2353,7 @@
                 function showContext(semantic){try{
                     var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:run.groups[groups.selection.index].id,semantic_terms:semantic===true});
                     t.text='SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':'');
+                    if(p.story_rag)t.text+='\n\nStory RAG và bằng chứng:\n'+MJSON.stringify(p.story_rag);
                     if(p.semantic_terms)t.text+='\n\nGợi ý thuật ngữ E5 cho câu đầu, chỉ để duyệt:\n'+MJSON.stringify(p.semantic_terms);
                 }catch(error){if(semantic)t.text+='\n\nE5: '+String(error.message||error);else t.text=String(error.message||error);}}
                 groups.onChange=function(){showContext(false);};

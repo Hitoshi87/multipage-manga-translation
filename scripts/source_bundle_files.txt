@@ -137,6 +137,7 @@ manga_ai/translation/scene_context.py
 manga_ai/translation/series_context.py
 manga_ai/translation/series_memory.py
 manga_ai/translation/service.py
+manga_ai/translation/story_retrieval.py
 manga_ai/translation/shorten.py
 manga_ai/translation/textnorm.py
 manga_ai/translation/triage.py
@@ -302,6 +303,7 @@ tests/test_separator_split.py
 tests/test_scene_context.py
 tests/test_series_context.py
 tests/test_series_memory.py
+tests/test_story_memory.py
 tests/test_series_styles.js
 tests/test_shadow_color_audit.py
 tests/test_shadow_small_bubble.py

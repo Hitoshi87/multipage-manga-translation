@@ -8,6 +8,7 @@ import sqlite3
 
 from ..held_out import is_held_out, page_key, protected_pages
 from ..project_lock import project_lock
+from .evidence import is_sentinel, revision
 from .series_memory import MemoryConflict, Position, Scope, SeriesMemory, Target
 
 
@@ -32,10 +33,13 @@ def _relative_path(name):
 def validate_setting(value):
     if value is False:
         return
-    if not isinstance(value, dict) or set(value) != {'binding', 'database'}:
+    required = {'binding', 'database'}
+    if not isinstance(value, dict) or not required <= value.keys() <= required | {'story_mode'}:
         raise ValueError('Series Memory requires a project-relative binding and database')
-    for name in value.values():
-        _relative_path(name)
+    if value.get('story_mode', 'off') not in ('off', 'exact', 'semantic'):
+        raise ValueError('Invalid Story RAG mode')
+    for key in required:
+        _relative_path(value[key])
 
 
 def _resolve(root, name):
@@ -95,23 +99,31 @@ def _source_entry(root, entry):
     return path, locator, reference
 
 
-def _evidence_revisions(root, binding, load_project):
+def _evidence_revisions(root, binding, load_project, *, verified_only=False):
+    from ..feedback_importer import _infer_volume
+    protected = protected_pages()
     projects = {}
     revisions = {}
+    statuses = {'verified'} if verified_only else {'verified', 'user_corrected'}
     for reference, entry in binding['sources'].items():
         try:
             path, locator, expected = _source_entry(root, entry)
-            if reference != expected:
+            volume = entry['position'][0]
+            if reference != expected or is_held_out(protected, volume, locator['page_id']):
                 continue
             if path not in projects:
                 project = load_project(path)
-                projects[path] = {page['page_id']: page for page in project['pages']}
-            page = projects[path][entry['page_id']]
+                projects[path] = _infer_volume(path, project), {page['page_id']: page for page in project['pages']}
+            known_volume, pages = projects[path]
+            if known_volume and int(known_volume) != volume:
+                continue
+            page = pages[entry['page_id']]
             segments = [row for row in page['segments'] if row['id'] == entry['segment_id']]
             if len(segments) != 1 or page['ordinal'] != entry['ordinal']:
                 continue
             segment = segments[0]
-            if (segment.get('source_status') in {'verified', 'user_corrected'}
+            if (segment.get('source_status') in statuses
+                    and not is_sentinel(segment.get('jp')) and segment['source_revision'] == revision(segment['jp'])
                     and not segment.get('exclusion') and segment.get('page_id') == entry['page_id']):
                 revisions[reference] = {**locator, 'revision': segment['source_revision']}
         except UNAVAILABLE:
@@ -135,7 +147,8 @@ def _targets(group, current, binding):
         live = current[segment['id']]
         page = binding['pages'][live['page_id']]
         if (page['revisions'][live['id']] != live['source_revision']
-                or page['ordinal'] != live['page_ordinal']):
+                or page['ordinal'] != live['page_ordinal'] or is_sentinel(live.get('jp'))
+                or live['source_revision'] != revision(live['jp'])):
             raise MemoryConflict('Series Memory target binding is stale')
         position = Position(*page['position'])
         locator = _page_locator(position, page['source_page'])
@@ -152,7 +165,8 @@ def _inputs(path, settings, group, current, load_project):
     targets = list(_targets(group, current, binding))
     if any(right.position < left.position for left, right in zip(targets, targets[1:])):
         raise ValueError('Series Memory page order conflicts with project order')
-    revisions = _evidence_revisions(root, binding, load_project)
+    revisions = _evidence_revisions(root, binding, load_project,
+                                    verified_only=settings.get('story_mode', 'off') != 'off')
     return database_path, scope, targets, revisions, binding_digest
 
 
@@ -160,8 +174,11 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
     """Return no memory on invalid or unavailable configuration, with an audit status."""
     try:
         database_path, scope, targets, revisions, binding_digest = _inputs(path, settings, group, current, load_project)
+        story = settings.get('story_mode', 'off') != 'off'
         with SeriesMemory(database_path) as store:
-            result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain)
+            result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain, story=story)
+        if story:
+            result['story_targets'] = targets
     except UNAVAILABLE:
         return None
     return result, binding_digest, revisions
