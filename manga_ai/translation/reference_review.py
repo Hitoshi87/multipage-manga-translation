@@ -13,7 +13,10 @@ from . import service
 
 
 def _project(path):
-    path = Path(path).resolve(strict=True)
+    selected = Path(path)
+    path = selected.resolve(strict=True)
+    if any(item.name.casefold() == 'key.json' for item in (selected, path)):
+        raise ValueError('Hãy chọn Project JSON, không dùng file key.json')
     state = service.load(path)
     volume = str(_infer_volume(path, state))
     if not volume.isascii() or not volume.isdecimal():
@@ -161,7 +164,7 @@ def record(request):
     receipt.update(schema=1, kind='reference_review_record_only', reviewer=reviewer.strip(),
                    decisions=list(reviewed.values()))
     output = Path(request['output'])
-    if output.suffix.lower() != '.json':
+    if output.suffix.lower() != '.json' or output.name.casefold() == 'key.json':
         raise ValueError('Biên nhận phải có đuôi .json')
     # Publish a complete file exclusively. A failed retry cannot overwrite an older review.
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent, prefix='.reference-') as staged:

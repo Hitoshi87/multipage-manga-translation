@@ -103,3 +103,13 @@ class ReferenceReviewTest(unittest.TestCase):
         service.save(self.target, state)
         with self.assertRaisesRegex(ValueError, 'volume'):
             cli.dispatch(self.request)
+
+    def test_blind_key_is_refused_before_project_load(self):
+        key = self.root / 'key.json'
+        key.touch()
+        alias = self.root / 'reference-alias.json'
+        alias.symlink_to(key)
+        with patch.object(service, 'load', side_effect=AssertionError('Unexpected file read')):
+            for path in (key, alias):
+                with self.assertRaisesRegex(ValueError, 'Project JSON'):
+                    cli.dispatch({**self.request, 'project': str(path)})
