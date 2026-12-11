@@ -27,6 +27,12 @@ class StoryRetrievalTest(unittest.TestCase):
             report = story_retrieval.add(payload, [fact], targets, lambda _: True, semantic=True)
         self.assertEqual(payload['story_rag']['facts'][0]['target_ids'], ['A', 'B'])
         self.assertEqual(report['evidence']['f']['reasons'], {'A': 'role_or_cue', 'B': 'semantic'})
+        for invalid in (np.full((1, 1), .95), np.full((3, 1), np.nan)):
+            payload = {}
+            with self.subTest(matrix=invalid), patch.object(story_retrieval, '_semantic', return_value=invalid):
+                report = story_retrieval.add(payload, [fact], targets, lambda _: True, semantic=True)
+                self.assertEqual(report['status'], 'exact_fallback')
+                self.assertEqual(payload['story_rag']['facts'][0]['target_ids'], ['A'])
 
 
 class StoryMemoryTest(unittest.TestCase):
@@ -182,6 +188,11 @@ class StoryMemoryTest(unittest.TestCase):
                 group = service.run_group(project, run['id'], run['groups'][0]['id'])['data']
             self.assertEqual(provider.call_count, 2)
             self.assertEqual(group['attempts'][-1]['story_rag']['selected'], len(story))
+            recorded = self.preview(project, run)['api_context']
+            for stage, request in [(recorded['draft'], provider.call_args_list[0]),
+                                   (recorded['review_requests'][0], provider.call_args_list[1])]:
+                for section in ('series_memory', 'story_rag'):
+                    self.assertEqual(stage['facts'][section], request.args[2][section]['facts'])
             output = group['results'][0]['semantic_translation']
             self.assertIn('Mio, Ren, tinh đồ', output)
             self.assertIn(expected_address, output)
@@ -241,6 +252,15 @@ class StoryMemoryTest(unittest.TestCase):
         changed = service.edit_source(self.chapter2, end['segment_id'], end['text'], verified=False)['data']
         self.assertEqual(changed['source_revision'], end['revision'])
         self.assertNotIn('Mio đã mở khóa hải đăng.', self.values(self.preview(self.volume2, run), 'story_rag'))
+
+    def test_story_toggle_preserves_exact_names_on_corrected_sources(self):
+        source = self.rows(self.first, '001.png')[0]
+        service.edit_source(self.first, source['segment_id'], source['text'], verified=False)
+        for mode in ('off', 'exact'):
+            run = self.prepare(self.chapter2, mode)
+            view = self.preview(self.chapter2, run)
+            self.assertEqual(self.values(view, 'series_memory'), {'Ren', 'Mio', 'tinh đồ'})
+            self.assertFalse(self.values(view, 'story_rag'))
 
     def test_changing_a_supporting_source_during_draft_does_not_publish_stale_context(self):
         from manga_ai.translation.series_memory import MemoryConflict
@@ -337,4 +357,8 @@ class StoryMemoryTest(unittest.TestCase):
         hints = self.memory(self.chapter2, 'prescan')['rows'][0]['hints']
         self.assertIsNone(hints['speaker']['id'])
         run = self.prepare(self.chapter2, 'exact')
-        self.assertFalse(self.values(self.preview(self.chapter2, run), 'story_rag'))
+        view = self.preview(self.chapter2, run)
+        self.assertFalse(self.values(view, 'story_rag'))
+        self.assertNotIn('Khác', self.values(view, 'series_memory'))
+        self.assertNotIn('Ren', self.values(view, 'series_memory'))
+        self.assertIn('Mio', self.values(view, 'series_memory'))

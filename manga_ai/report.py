@@ -37,6 +37,8 @@ REASONS = {
     'no_dialogue': (LOOK, 'Máy đề xuất bỏ trống vùng này; đối chiếu ảnh gốc trước khi chèn chữ'),
     'speaker_unclear': (LOOK, 'Chưa rõ ai nói với ai (cách xưng hô)'),
     'address_terms_changed': (LOOK, 'Lượt kiểm tra ngữ cảnh đã sửa cách xưng hô; cần duyệt quan hệ người nói/người nghe'),
+    'meaning_adoption_added': (FIX, 'Kiểm nghĩa 引き取る: câu Việt có thể đã thêm ý nhận làm con nuôi'),
+    'meaning_temporary_care': (FIX, 'Kiểm nghĩa 預かる: trông nom tạm đến khi người thân đón về'),
     'dialogue_review_failed': (LOOK, 'Lượt kiểm tra xưng hô chưa chạy được; bản dịch ban đầu được giữ lại'),
     'bilingual_backup_failed': (LOOK, 'Chưa xuất được bản đối chiếu Nhật–Việt riêng; bản nháp và bản sửa vẫn nằm trong project'),
     'dialogue_review_skipped': (LOOK, 'Nhóm quá dài để kiểm tra xưng hô thêm; cần rà soát bản dịch'),

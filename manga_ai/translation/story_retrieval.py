@@ -66,7 +66,10 @@ def add(payload, rows, targets, fits, *, semantic=False):
                          if any(row['id'] in needed for needed in pending.values())][:MAX_SEMANTIC_ITEMS]
         if semantic_rows and semantic_targets:
             try:
-                matrix = _semantic(semantic_rows, semantic_targets)
+                import numpy as np
+                matrix = np.asarray(_semantic(semantic_rows, semantic_targets), dtype=float)
+                if matrix.shape != (len(semantic_targets), len(semantic_rows)) or not np.isfinite(matrix).all():
+                    raise ValueError('Invalid semantic score matrix')
             except Exception:
                 # Missing weights, platform-dependent ONNX failures and bad optional model outputs all keep exact results.
                 status = 'exact_fallback'
@@ -99,4 +102,5 @@ def add(payload, rows, targets, fits, *, semantic=False):
             }
     if inspection:
         payload['story_rag'] = context
-    return {'status': status, 'selected': len(inspection), 'evidence': inspection}
+    return {'status': status, 'selected': len(inspection), 'evidence': inspection,
+            'omitted_by_budget': [row['id'] for row in ranked if row['id'] not in inspection]}

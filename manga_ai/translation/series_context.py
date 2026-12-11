@@ -13,6 +13,9 @@ from .series_memory import MemoryConflict, Position, Scope, SeriesMemory, Target
 
 
 GUIDANCE = ('Use these approved facts only for their target IDs and only as context. '
+            'For address and relationship facts, subject speaks to object for that target only. '
+            'Do not reverse the pair or apply it to a speaker inside a quotation. '
+            'A listed name is a spelling, not an assignment of speaker. '
             'Keep source meaning. Do not add story facts to the dialogue.')
 UNAVAILABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 MAX_FACTS = 12
@@ -99,7 +102,7 @@ def _source_entry(root, entry):
     return path, locator, reference
 
 
-def _evidence_revisions(root, binding, load_project, *, verified_only=False):
+def _evidence_revisions(root, binding, load_project, *, verified_only=False, verified_refs=None):
     from ..feedback_importer import _infer_volume
     protected = protected_pages()
     projects = {}
@@ -126,6 +129,8 @@ def _evidence_revisions(root, binding, load_project, *, verified_only=False):
                     and not is_sentinel(segment.get('jp')) and segment['source_revision'] == revision(segment['jp'])
                     and not segment.get('exclusion') and segment.get('page_id') == entry['page_id']):
                 revisions[reference] = {**locator, 'revision': segment['source_revision']}
+                if verified_refs is not None and segment['source_status'] == 'verified':
+                    verified_refs.add(reference)
         except UNAVAILABLE:
             continue
     return revisions
@@ -165,18 +170,20 @@ def _inputs(path, settings, group, current, load_project):
     targets = list(_targets(group, current, binding))
     if any(right.position < left.position for left, right in zip(targets, targets[1:])):
         raise ValueError('Series Memory page order conflicts with project order')
-    revisions = _evidence_revisions(root, binding, load_project,
-                                    verified_only=settings.get('story_mode', 'off') != 'off')
-    return database_path, scope, targets, revisions, binding_digest
+    verified_refs = set()
+    revisions = _evidence_revisions(root, binding, load_project, verified_refs=verified_refs)
+    return database_path, scope, targets, revisions, binding_digest, verified_refs
 
 
 def snapshot(path, settings, group, current, load_project, *, explain=False):
     """Return no memory on invalid or unavailable configuration, with an audit status."""
     try:
-        database_path, scope, targets, revisions, binding_digest = _inputs(path, settings, group, current, load_project)
+        database_path, scope, targets, revisions, binding_digest, verified_refs = _inputs(
+            path, settings, group, current, load_project)
         story = settings.get('story_mode', 'off') != 'off'
         with SeriesMemory(database_path) as store:
-            result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain, story=story)
+            result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain,
+                                    story=story, verified_story_refs=verified_refs)
         if story:
             result['story_targets'] = targets
     except UNAVAILABLE:
@@ -188,7 +195,7 @@ def suggest_terms(path, settings, group, current, load_project):
     """Rank prior approved terms against the first target for editor review only."""
     if not settings:
         return {'status': 'memory_off', 'candidates': []}
-    database, scope, targets, revisions, _ = _inputs(path, settings, group, current, load_project)
+    database, scope, targets, revisions, _, _ = _inputs(path, settings, group, current, load_project)
     protected = protected_pages()
     if not targets or any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
         return {'status': 'not_eligible', 'candidates': []}

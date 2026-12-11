@@ -1019,7 +1019,7 @@ def _confirmed_speaker(segment):
 def _apply_text_qa(rows, group, run, sources, positions, profile):
     from .dialogue import glossary_replacements, replace_glossary_aliases, strip_honorifics
     from .grouping import completed_before
-    from .qa import qa_warnings
+    from .qa import SEMANTIC_REVIEW_CHECKS, qa_warnings
 
     terms = profile.get('forbidden_terms', [])
     replacements = glossary_replacements(profile.get('glossary', ''), terms) if terms else {}
@@ -1059,9 +1059,12 @@ def _apply_text_qa(rows, group, run, sources, positions, profile):
         if adjustments:
             existing = [w for w in existing if w.startswith('dialogue_') or w == 'address_terms_changed']
         else:
-            existing = [w for w in existing if w not in ('honorific_left', 'choppy_commas', 'ai_appositive', 'repeated_particle')]
+            existing = [w for w in existing if w not in SEMANTIC_REVIEW_CHECKS
+                        and w not in ('honorific_left', 'choppy_commas', 'ai_appositive', 'repeated_particle')]
         warnings = qa_warnings(target['jp'], clean, forbidden_terms=terms, speaker=speaker,
                                previous_text=previous_text, previous_speaker=previous_speaker, check_honorifics=strip_suffixes)
+        if SEMANTIC_REVIEW_CHECKS.keys() & set(warnings) and 'needs_review' not in row['flags']:
+            row['flags'].append('needs_review')
         if glossary_changed:
             warnings.append('glossary_leftover')
         if existing or warnings:
@@ -1156,7 +1159,17 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
     profile_record = effective_profile(state, run)
     profile = profile_record['values']
     current, positions = reading_order(state)
+    last = next((attempt for attempt in reversed(group.get('attempts', []))
+                 if 'draft_context' in attempt or 'context_requests' in attempt.get('dialogue_review', {})), None)
+    recorded = None if last is None else {
+        'at': last.get('at'), 'model': last.get('model_returned') or last.get('model_requested'),
+        'draft': last.get('draft_context'),
+        'review_status': last.get('dialogue_review', {}).get('status'),
+        'review_requests': last.get('dialogue_review', {}).get('context_requests', []),
+    }
     if not _group_sources_current(group, current, allow_excluded_targets=group['status'] == 'completed'):
+        if recorded is not None:
+            return {'api_context': recorded, 'preview_unavailable': 'Nguồn đã thay đổi'}
         raise ValueError('Nguồn đã thay đổi; tạo run mới')
     refresh_stream_profile(run, profile_record)
     payload, _, _, settings, snapshot, story = _group_context(path, state, run, group, current, positions, profile,
@@ -1175,7 +1188,7 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
             'input_chars': len(run['compiled_system']) + len(json.dumps(payload, ensure_ascii=False)),
             'max_input_chars': int(profile.get('max_input_chars', 24000)),
             'omitted_context_count': group.get('omitted_context_count', 0), 'memory': memory,
-            'historical_group': group['status'] == 'completed'}
+            'historical_group': group['status'] == 'completed', 'api_context': recorded}
     if semantic_terms:
         from .series_context import suggest_terms
         result['semantic_terms'] = suggest_terms(path, settings, group, current, load)
@@ -1235,6 +1248,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         save(path, state)
     meta = None
     raw = None
+    draft_context = None
     stage_seconds = {}
     try:
         started_draft=time.monotonic()
@@ -1259,6 +1273,11 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             elif rereview_only:
                 raise ValueError('Không có bản nháp đã lưu khớp chữ ký payload')
             else:
+                if memory_settings:
+                    from .continuity import request_facts
+                    draft_context = {'status': 'attempted', 'facts': request_facts(payload)}
+                    if story is not None:
+                        draft_context['story_omitted_by_budget'] = story['omitted_by_budget']
                 raw, meta = call_provider(call_profile, run['compiled_system'], payload)
         finally:
             stage_seconds['draft_seconds'] = 0 if rereview_only else time.monotonic()-started_draft
@@ -1266,6 +1285,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         rows = validate_response(raw, group['targets'], notes=notes, check_honorifics=profile.get('strip_honorifics', True))
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
+        if draft_context is not None:
+            meta['draft_context'] = {**draft_context, 'status': 'completed'}
         meta.update(stage_seconds)
         if memory_settings:
             meta['series_memory'] = {'status': 'fallback' if memory_snapshot is None else 'resolved',
@@ -1279,7 +1300,10 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             meta.pop('usage', None)
             meta.pop('latency_ms', None)
             meta['rereview_only'] = True
-        if cached:meta['draft_reused']=True
+        if cached:
+            meta['draft_reused'] = True
+            if 'draft_context' in meta:
+                meta['draft_context'] = {**meta['draft_context'], 'status': 'reused'}
         elif run.get('translation_quality_version',0)>=4:
             try:save_draft(path,run,group,draft_signature,raw,meta)
             except OSError as checkpoint_error:meta['draft_checkpoint_error']=str(checkpoint_error)[:300]
@@ -1432,6 +1456,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         target = next(g for g in current_run['groups'] if g['id'] == group_id)
         if target['status']!='completed':
             failure_meta = {**(getattr(exc, 'metadata', None) or meta or {}), **stage_seconds}
+            if draft_context is not None:
+                failure_meta.setdefault('draft_context', draft_context)
             if str(exc) == 'Invalid translation JSON' and isinstance(raw, str):
                 # Keep bounded evidence of a malformed provider response so a
                 # resumed run can be diagnosed without repeating paid requests.

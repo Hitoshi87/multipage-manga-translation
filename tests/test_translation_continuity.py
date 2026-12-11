@@ -211,6 +211,66 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(meta['status'], 'skipped_input_limit')
         self.assertIn('dialogue_review_skipped', result[0]['_qa_warnings'])
 
+    def test_meaning_review_flags_added_adoption_and_records_actual_context(self):
+        from manga_ai.translation.continuity import INTEGRATED_REVIEW
+        from manga_ai.translation.qa import adds_adoption
+
+        target = {'id': 'a', 'jp': 'その子を引き取って財産を譲るつもりだ'}
+        draft = [{'id': 'a', 'vi': 'Tôi định nhận đứa bé làm con và để lại tài sản.', 'flags': []}]
+        fact = {'id': 'f', 'kind': 'scene', 'value': 'Bối cảnh trước đó.' * 60, 'target_ids': ['a']}
+        payload = {'segments': [target], 'story_rag': {'facts': [fact]}}
+        self.assertTrue(adds_adoption(target['jp'], draft[0]['vi']))
+        self.assertFalse(adds_adoption('養子としてその子を引き取る', draft[0]['vi']))
+
+        full_limit = len(INTEGRATED_REVIEW) + 650
+        with patch.object(service, 'call_provider', side_effect=lambda _p, _s, b:
+                          self.answer(b, 'Tôi định đón đứa bé về và để lại tài sản.')) as send:
+            rows, meta = review({'max_input_chars': full_limit}, 'system', payload, draft, [target],
+                                send, integrated=True)
+        sent = send.call_args.args[2]
+        self.assertEqual(sent['meaning_checks'][0]['id'], 'a')
+        self.assertNotIn('story_rag', sent)
+        self.assertEqual(meta['context_requests'][0]['facts']['story_rag'], [])
+        self.assertEqual(meta['context_requests'][0]['omitted_from_draft'], {'story_rag': ['f']})
+        self.assertFalse(adds_adoption(target['jp'], rows[0]['vi']))
+
+    def test_review_distinguishes_temporary_care_from_adoption(self):
+        from manga_ai.translation.qa import qa_warnings
+
+        source = '引き取ってくれる親族が決まるまでという事で預かったのだけれど'
+        target = {'id': 'care', 'jp': source}
+        draft = [{'id': 'care', 'vi': 'Chúng tôi nhận nuôi cháu cho đến khi tìm được người thân nhận nuôi...', 'flags': []}]
+        corrected = 'Chúng tôi trông nom cháu tạm thời, cho đến khi có người thân đón cháu về. Nhưng...'
+        self.assertIn('meaning_temporary_care', qa_warnings(source, draft[0]['vi']))
+        self.assertNotIn('meaning_temporary_care', qa_warnings(source, corrected))
+        self.assertNotIn('meaning_temporary_care', qa_warnings('養子に引き取るまで預かる', draft[0]['vi']))
+        draft[0]['_qa_warnings'] = ['meaning_temporary_care']
+        with patch.object(service, 'call_provider', side_effect=lambda _p, _s, payload:
+                          self.answer(payload, corrected)) as send:
+            rows, meta = review({}, 'system', {'segments': [target]}, draft, [target], send, integrated=True)
+        checks = send.call_args.args[2]['meaning_checks']
+        self.assertIn('temporarily looking after', checks[0]['check'])
+        self.assertEqual(meta['changed_ids'], ['care'])
+        self.assertEqual(rows[0]['vi'], corrected)
+        service._apply_text_qa(rows, {'targets': [target]}, {}, {'care': target}, {'care': 0}, {})
+        self.assertNotIn('meaning_temporary_care', rows[0].get('_qa_warnings', []))
+
+    def test_over_budget_review_trims_old_sources_and_keeps_confirmed_name(self):
+        from manga_ai.translation.continuity import INTEGRATED_REVIEW
+
+        target = {'id': 'a', 'jp': '味沢さん'}
+        draft = [{'id': 'a', 'vi': 'Chào ông Ajisawa.', 'flags': []}]
+        name = {'id': 'name-fact', 'kind': 'alias', 'value': 'Ajisawa', 'target_ids': ['a']}
+        payload = {'segments': [target], 'series_memory': {'facts': [name]},
+                   'context_only': [{'id': 'old', 'jp': '昔' * 1000}, {'id': 'latest', 'jp': '先ほど'}]}
+        with patch.object(service, 'call_provider', side_effect=lambda _p, _s, body:
+                          self.answer(body, draft[0]['vi'])) as send:
+            _, meta = review({'max_input_chars': len(INTEGRATED_REVIEW) + 700}, 'system',
+                             payload, draft, [target], send, integrated=True)
+        self.assertEqual(meta['status'], 'completed')
+        self.assertEqual([row['id'] for row in send.call_args.args[2]['context_only']], ['latest'])
+        self.assertEqual(meta['context_requests'][0]['facts']['series_memory'], [name])
+
     def test_cancel_between_passes_does_not_save_a_partial_group(self):
         run = service.prepare(self.project)['data']
         cancel = self.root / 'cancel'

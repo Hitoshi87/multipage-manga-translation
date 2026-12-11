@@ -28,7 +28,7 @@ var MTAMemory = (function () {
         var order = field(scope, 'Timeline', 'v1', 7);
         var volume = field(scope, 'Tập', '1', 4);
         var chapter = field(scope, 'Chương', '1', 4);
-        var origin = field(line(), 'Binding tập trước (cùng thư mục project)', '', 38);
+        var origin = field(line(), 'Binding tùy chọn (để trống để tự nối)', '', 38);
         var actions = line();
         var storyRow = line();
         storyRow.add('statictext', undefined, 'Story RAG');
@@ -86,8 +86,15 @@ var MTAMemory = (function () {
         function refresh() { refill(invoke('status',{query:query.text})); }
         function register(create) {
             supporting=[];evidenceNote.text='0 nguồn bổ sung';
-            refill(invoke('register',{series:series.text, edition:edition.text, order_revision:order.text,
-                volume:Number(volume.text), chapter:Number(chapter.text), create:create, import_binding:origin.text}));
+            var imported=origin.text.replace(/^\s+|\s+$/g,'');
+            var data=invoke('register',{series:series.text, edition:edition.text, order_revision:order.text,
+                volume:Number(volume.text), chapter:Number(chapter.text), create:create,
+                import_binding:imported});
+            refill(data);
+            if(data.auto_link && data.auto_link.source_count)
+                hint.text='Đã tự nối '+data.auto_link.source_count+' nguồn từ tập '+data.auto_link.volumes.join(', ')+'.';
+            else if(!imported && !create)
+                hint.text='Chưa tìm thấy nguồn trước đó trong cùng SQLite, series, edition và timeline.';
         }
         function position(input, required) {
             if (!input.text && !required) return null;
@@ -108,7 +115,7 @@ var MTAMemory = (function () {
             return {revision:snapshot.revision, editor:editor.text};
         }
         button(actions,'Tạo SQLite',function () { register(true); });
-        button(actions,'Đăng ký trang / nhập nguồn',function () { register(false); });
+        button(actions,'Đăng ký tập/chương',function () { register(false); });
         button(actions,'Mở / tải lại',refresh);
         button(actions,'Kiểm tra',function () { var r=invoke('check',{}); hint.text=r.issues.join(', '); });
         function copy(action) {
