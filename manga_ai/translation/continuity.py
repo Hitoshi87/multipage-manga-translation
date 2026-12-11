@@ -6,7 +6,7 @@ import time
 from .dialogue import ADDRESS
 from .grouping import completed_before, reading_order
 from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError, is_payment_required
-from .qa import validate_response
+from .qa import SEMANTIC_REVIEW_CHECKS, semantic_warning, validate_response
 
 REVIEW_INSTRUCTION = '''DIALOGUE CONSISTENCY REVIEW:
 Review draft_translations against the Japanese targets, the supplied context and the explicit series address policy.
@@ -97,6 +97,10 @@ def _compact_review(profile, payload):
 INTEGRATED_REVIEW = '''INTEGRATED JAPANESE–VIETNAMESE EDIT:
 You are the dialogue editor. First establish the meaning of each Japanese target independently of the draft.
 Check omissions, additions, negation, subject and agent, quotations, terminology and references against the source.
+Keep intentions, promises and possibilities distinct from completed events. Before keeping or adding any claim
+about legal status or kinship, locate wording that makes the claim explicit in the Japanese target.
+In particular, 引き取る can mean taking someone in or bringing them home. Keep that practical meaning unless
+the source explicitly says adoption. A family relationship or inheritance in the background is insufficient.
 Then rewrite literal translations, comma-spliced appositives and choppy comma chains into natural spoken Vietnamese.
 The rule to keep a correct sentence unchanged does not apply to stiff dialogue, calques or written-style phrasing.
 Keep distinct voices, deliberate pauses and all source meaning. Aim for at most 110% of the draft's character count.
@@ -126,6 +130,12 @@ def _adjacent_question_replies(payload, positions):
     ]
 
 
+def request_facts(payload):
+    """Copy only the facts present at dispatch, with their target IDs."""
+    return {section: [dict(fact) for fact in payload.get(section, {}).get('facts', [])]
+            for section in ('series_memory', 'story_rag')}
+
+
 def review(profile, system, payload, rows, targets, call, cancel=None, integrated=False, *, positions=None):
     """Retry timeout or invalid JSON once with less context; keep the draft on failure."""
     check = lambda: cancel and Path(cancel).exists()
@@ -133,6 +143,12 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
         raise ValueError('Đã hủy')
     review_system = system + '\n\n' + (INTEGRATED_REVIEW if integrated else REVIEW_INSTRUCTION)
     review_payload = {**payload, 'draft_translations': [{'id': r['id'], 'vi': r['vi'], 'flags': r['flags']} for r in rows]}
+    meaning_checks = []
+    if integrated:
+        for row, target in zip(rows, targets):
+            warning = semantic_warning(target['jp'], row['vi'])
+            if warning:
+                meaning_checks.append({'id': target['id'], 'check': SEMANTIC_REVIEW_CHECKS[warning]})
     review_profile = {**profile, 'timeout': min(max(int(profile.get('timeout', 90)), 120), 180),
                       'retries': 1}
     limit = int(profile.get('max_input_chars', 24000))
@@ -149,9 +165,15 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
         review_profile, review_payload = _compact_review(review_profile, review_payload)
     if not fits():
         review_payload.pop('story_rag', None)
+    while review_payload.get('context_only') and not fits():
+        review_payload['context_only'] = review_payload['context_only'][1:]
     if not fits():
         _warn(rows, 'dialogue_review_skipped')
-        return rows, {'status': 'skipped_input_limit', 'changed_ids': []}
+        return rows, {'status': 'skipped_input_limit', 'changed_ids': [], 'context_requests': []}
+    if meaning_checks:
+        review_payload['meaning_checks'] = meaning_checks
+        if not fits():
+            review_payload.pop('meaning_checks')
     if integrated and positions:
         pairs = _adjacent_question_replies(review_payload, positions)
         if pairs:
@@ -164,10 +186,21 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     first_error = None
     usage = {}
     usage_complete = True
+    context_requests = []
+    draft_facts = request_facts(payload)
     for attempt in range(review_profile['retries'] + 1):
         meta = {}
         error = None
         retryable = False
+        review_facts = request_facts(review_payload)
+        omitted = {}
+        for section, facts in draft_facts.items():
+            included = {fact['id'] for fact in review_facts[section]}
+            removed = [fact['id'] for fact in facts if fact['id'] not in included]
+            if removed:
+                omitted[section] = removed
+        receipt = {'facts': review_facts, 'omitted_from_draft': omitted, 'status': 'attempted'}
+        context_requests.append(receipt)
         try:
             # Reserve part of the transport budget for the smaller request.
             attempt_deadline = deadline - 20 if attempt == 0 else deadline
@@ -198,11 +231,14 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
                 meta['usage'] = usage
             meta['usage_complete'] = usage_complete
         if error is None:
+            receipt['status'] = 'completed'
             break
+        receipt['status'] = 'failed'
         reason = str(error) or type(error).__name__
         if not retryable or attempt == review_profile['retries']:
             _warn(rows, 'dialogue_review_failed')
-            return rows, {**meta, 'status': 'failed', 'error': reason[:300], 'changed_ids': []}
+            return rows, {**meta, 'status': 'failed', 'error': reason[:300], 'changed_ids': [],
+                          'context_requests': context_requests}
         first_error = reason[:300]
         review_profile, review_payload = _compact_review(review_profile, review_payload)
     changed = []
@@ -232,7 +268,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
             new_terms = [m.group().casefold() for m in ADDRESS.finditer(new['vi'])]
             if old_terms != new_terms:
                 _warn([new], 'address_terms_changed')
-    return revised, {**(meta or {}), 'status': 'completed', 'changed_ids': changed}
+    return revised, {**(meta or {}), 'status': 'completed', 'changed_ids': changed,
+                     'context_requests': context_requests}
 
 
 def combined_usage(first, second):

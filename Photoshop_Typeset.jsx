@@ -2366,10 +2366,42 @@
                     if(selected<0&&group.status!=='completed')selected=n;
                 }
                 var t=d.add('edittext',undefined,'',{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];
+                function formatApiContext(audit,group){
+                    var targets={},lines=['Dữ kiện trong yêu cầu API',audit.at||'',audit.model||''];
+                    for(var i=0;i<group.targets.length;i++){
+                        var target=group.targets[i];
+                        targets['$'+target.id]=target.page_id+'/'+target.region_id;
+                    }
+                    function append(label,record){
+                        lines.push('',label+' · '+record.status);
+                        var sections=['series_memory','story_rag'];
+                        for(var j=0;j<sections.length;j++){
+                            var key=sections[j],facts=record.facts[key]||[];
+                            lines.push(key==='story_rag'?'Story RAG ('+facts.length+')':'Series Memory ('+facts.length+')');
+                            for(var f=0;f<facts.length;f++){
+                                var fact=facts[f],where=[];
+                                for(var n=0;n<fact.target_ids.length;n++)where.push(targets['$'+fact.target_ids[n]]||fact.target_ids[n]);
+                                lines.push('  '+where.join(', ')+' · '+fact.kind+' · '+fact.subject+
+                                    (fact.object?' → '+fact.object:'')+' · '+fact.value+' ['+fact.id+']');
+                            }
+                            var omitted=record.omitted_from_draft&&record.omitted_from_draft[key];
+                            if(omitted&&omitted.length)lines.push('  Đã bỏ khi thu gọn Review: '+omitted.join(', '));
+                        }
+                        if(record.story_omitted_by_budget&&record.story_omitted_by_budget.length)
+                            lines.push('Story RAG vượt giới hạn Draft: '+record.story_omitted_by_budget.join(', '));
+                    }
+                    if(audit.draft)append('Draft',audit.draft);
+                    if(audit.review_status)lines.push('', 'Trạng thái Review · '+audit.review_status);
+                    for(var r=0;r<audit.review_requests.length;r++)append('Review '+(r+1),audit.review_requests[r]);
+                    return lines.join('\n');
+                }
                 function showContext(semantic){try{
-                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:run.groups[groups.selection.index].id,semantic_terms:semantic===true});
-                    t.text='SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':'');
-                    if(p.story_rag)t.text+='\n\nStory RAG và bằng chứng:\n'+MJSON.stringify(p.story_rag);
+                    var inspected=run.groups[groups.selection.index];
+                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:inspected.id,semantic_terms:semantic===true});
+                    t.text=p.api_context?formatApiContext(p.api_context,inspected):'Chưa có bản ghi ngữ cảnh API cho nhóm này.';
+                    if(p.preview_unavailable){t.text+='\n\n'+p.preview_unavailable;return;}
+                    t.text+='\n\nXem trước Draft theo dữ liệu hiện tại\nSYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory);
+                    if(p.story_rag)t.text+='\n\nStory RAG xem trước và bằng chứng:\n'+MJSON.stringify(p.story_rag);
                     if(p.semantic_terms)t.text+='\n\nGợi ý thuật ngữ E5 cho câu đầu, chỉ để duyệt:\n'+MJSON.stringify(p.semantic_terms);
                 }catch(error){if(semantic)t.text+='\n\nE5: '+String(error.message||error);else t.text=String(error.message||error);}}
                 groups.onChange=function(){showContext(false);};

@@ -90,6 +90,40 @@ def _register(project, binding, request, root):
     return {**binding, 'pages': targets, 'sources': references}
 
 
+def _auto_link_sources(store, project, binding_path, root, binding):
+    """Recover earlier source locators for this SQLite and scope from sibling bindings."""
+    scope = _scope(binding)
+    earliest = min(Position(*page['position']) for page in binding['pages'].values())
+    registered = {row[0] for row in store.db.execute(
+        """SELECT DISTINCT source_ref FROM evidence
+           WHERE series=? AND edition=? AND order_revision=? AND active=1 AND position<?""",
+        (scope.series, scope.edition, scope.order_revision, earliest.key()))}
+    if not registered:
+        return {}
+    candidates = {}
+    paths = set(root.glob('*.json')) | set(binding_path.parent.glob('*.json'))
+    for path in sorted(paths - {binding_path, project}):
+        try:
+            if (path.name.casefold() == 'key.json' or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > context.BINDING_LIMIT):
+                continue
+            prior = context._binding(path)[0]
+            if _scope(prior) != scope:
+                continue
+        except context.UNAVAILABLE:
+            continue
+        for reference in prior['sources'].keys() & registered:
+            entry = prior['sources'][reference]
+            try:
+                source, _, expected = context._source_entry(root, entry)
+                if source != project and expected == reference and Position(*entry['position']) < earliest:
+                    candidates[reference] = entry
+            except context.UNAVAILABLE:
+                continue
+    live = context._evidence_revisions(root, {'sources': candidates}, service.load)
+    return {reference: candidates[reference] for reference in live}
+
+
 def _list(store, binding, root, query):
     scope = _scope(binding)
     pattern = '%' + str(query or '')[:120] + '%'
@@ -284,8 +318,12 @@ def dispatch(request):
             raise ValueError('Project, database và binding cần là ba file riêng')
         binding = _register(project, _project_binding(binding_path, request), request, root)
         with SeriesMemory(database_path, create=request.get('create') is True) as store:
+            linked = {} if request.get('import_binding') else _auto_link_sources(store, project, binding_path, root, binding)
+            binding['sources'].update(linked)
             write_json(binding_path, binding)
-            return _list(store, binding, root, None)
+            return {**_list(store, binding, root, None),
+                    'auto_link': {'source_count': len(linked),
+                                  'volumes': sorted({entry['position'][0] for entry in linked.values()})}}
     if action == 'restore':
         source = context._resolve(root, request['copy_name'])
         SeriesMemory.restore(source, database_path)
@@ -297,8 +335,9 @@ def dispatch(request):
             store.backup(context._resolve(root, request['copy_name']))
             return {'revision': store.revision}
         if action == 'check':
-            rows = [row[0] for row in store.db.execute('PRAGMA quick_check')]
-            return {'revision': store.revision, 'ok': rows == ['ok'], 'issues': rows}
+            with store.transaction():
+                issues = store.integrity_issues(store.db)
+                return {'revision': store.revision, 'ok': not issues, 'issues': issues or ['ok']}
         if action == 'sources':
             return _candidates(root, binding, request.get('source_project') or project.name, request['page_id'])
         if action == 'roles':

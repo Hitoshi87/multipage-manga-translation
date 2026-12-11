@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import os
 import sqlite3
+import unicodedata
 import uuid
 
 from ..held_out import is_held_out, page_key, protected_pages
@@ -17,6 +18,7 @@ FACT_TYPES = frozenset({
 })
 APPROVAL_TRANSITIONS = {'approved': 'proposed', 'rejected': 'proposed', 'revoked': 'approved'}
 STORY_KINDS = frozenset({'scene', 'chapter_summary', 'event'})
+NAME_KINDS = frozenset({'character', 'alias'})
 SCHEMA_VERSION = 2
 
 
@@ -122,6 +124,16 @@ class SeriesMemory:
         row = connection.execute('SELECT revision FROM memory_state WHERE id=1').fetchone()
         if not row or not isinstance(row[0], str) or not row[0]:
             raise ValueError('Invalid Series Memory state')
+
+    @staticmethod
+    def integrity_issues(connection, *, full=False):
+        pragma = 'PRAGMA integrity_check' if full else 'PRAGMA quick_check'
+        issues = [row[0] for row in connection.execute(pragma) if row[0] != 'ok']
+        for table, rowid, parent, _ in connection.execute('PRAGMA foreign_key_check'):
+            issues.append(f'Mất liên kết {table} → {parent} (rowid {rowid})')
+            if len(issues) >= 100:
+                break
+        return issues
 
     def _initialize(self):
         self.db.executescript("""
@@ -334,8 +346,10 @@ class SeriesMemory:
         destination = Path(destination).resolve()
         uri = Path(backup).resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as previous:
-            if previous.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
-                raise ValueError('Series Memory backup failed integrity check')
+            previous.execute('BEGIN')
+            issues = cls.integrity_issues(previous, full=True)
+            if issues:
+                raise ValueError('Series Memory backup failed integrity check: ' + issues[0])
             if previous.execute('PRAGMA user_version').fetchone()[0] not in (1, SCHEMA_VERSION):
                 raise ValueError('Unsupported Series Memory backup schema')
             cls._copy(previous, destination)
@@ -347,7 +361,8 @@ class SeriesMemory:
             destination.unlink()
             raise
 
-    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None, explain=False, story=False):
+    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None, explain=False, story=False,
+                 verified_story_refs=None):
         """Return approved exact matches enforceable across the entire target group."""
         if not targets or not 1 <= limit <= 32:
             raise ValueError('Invalid Series Memory request')
@@ -366,7 +381,8 @@ class SeriesMemory:
                 for row in rows:
                     sources = self.story_sources(row['id'], exists=has_story_sources) if row['kind'] in STORY_KINDS else []
                     if sources or (story and row['kind'] in STORY_KINDS):
-                        if story and sources and all(self._evidence_current(source, evidence_revisions, protected)
+                        if story and sources and all((verified_story_refs is None or source['source_ref'] in verified_story_refs)
+                                                     and self._evidence_current(source, evidence_revisions, protected)
                                                      and source['active'] and source['evidence_position'] <= row['known_from']
                                                      for source in sources):
                             narratives.append({**dict(row), 'object': sources[0]['cue'],
@@ -377,8 +393,14 @@ class SeriesMemory:
                         if (row['valid_from'] <= position
                                 and (row['valid_until'] is None or row['valid_until'] > position)
                                 and target.matches(row)):
-                            key = target.id, row['kind'], row['subject'], row['object']
-                            matches.setdefault(key, {}).setdefault(row['value'], row)
+                            cue = target.name_cue(row)
+                            if cue:
+                                key = target.id, 'name_mention', cue
+                                value = row['subject'], row['value']
+                            else:
+                                key = target.id, row['kind'], row['subject'], row['object']
+                                value = row['value']
+                            matches.setdefault(key, {}).setdefault(value, row)
             selected = {}
             provenance = {}
             conflicts = 0
@@ -504,12 +526,22 @@ class Target:
     speaker: str = ''
     addressee: str = ''
 
+    def name_cue(self, row):
+        if row['kind'] in NAME_KINDS and row['object']:
+            cue = unicodedata.normalize('NFKC', row['object'])
+            if cue in unicodedata.normalize('NFKC', self.source):
+                return cue
+        return ''
+
     def matches(self, row):
         subject = row['subject']
         object_id = row['object']
         if row['kind'] in {'address', 'relationship'}:
-            return (subject, object_id) == (self.speaker, self.addressee)
-        if row['kind'] in {'character', 'alias', 'title', 'role'}:
+            return bool(self.speaker and self.addressee and
+                        (subject, object_id) == (self.speaker, self.addressee))
+        if row['kind'] in NAME_KINDS:
+            return subject in (self.speaker, self.addressee) or bool(self.name_cue(row))
+        if row['kind'] in {'title', 'role'}:
             return subject in (self.speaker, self.addressee) or bool(object_id and object_id in self.source)
         if row['kind'] in {'term', 'glossary'}:
             return subject in self.source

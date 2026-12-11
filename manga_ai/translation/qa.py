@@ -24,6 +24,45 @@ AI_APPOSITIVE = re.compile(
 FINAL_PARTICLE = re.compile(r'\b(đấy|nhỉ)[\s.!?…’”"»)\]]*$', re.IGNORECASE)
 FLAGS = frozenset(('ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'needs_review', 'no_dialogue'))
 
+TAKE_IN = re.compile(r'引き?取|引きと[らりるれろっ]')
+EXPLICIT_ADOPTION = re.compile(r'養[子女]|ようし縁組|縁組|養親')
+ADOPTION_ADDED = re.compile(
+    r'\b(?:con\s+nuôi|nhận\s+(?:[^,.!?…\n]{1,50}?\s+)?làm\s+con)\b', re.IGNORECASE)
+ENTRUSTED_CARE = re.compile(r'預か|あずか')
+ADOPTION_WORDING = re.compile(r'\bnhận\s+nuôi\b', re.IGNORECASE)
+SEMANTIC_REVIEW_CHECKS = {
+    'meaning_temporary_care': (
+        'The Japanese describes temporary care until a relative can take the child in. '
+        'Translate 預かる as temporarily looking after the child and 引き取る as the relative taking the child in. '
+        'Keep the time limit and the unfinished ending if present. Avoid the ambiguous Vietnamese phrase '
+        '“nhận nuôi” here. Do not imply adoption.'),
+    'meaning_adoption_added': (
+        'Verify whether the Japanese explicitly asserts adoption. '
+        'If it only says taking the child in or bringing the child home, remove the added adoption claim.'),
+}
+
+
+def adds_adoption(source, translation):
+    """Flag an explicit family-status claim introduced when rendering 引き取る."""
+    source = unicodedata.normalize('NFKC', source)
+    return bool(TAKE_IN.search(source) and not EXPLICIT_ADOPTION.search(source)
+                and ADOPTION_ADDED.search(unicodedata.normalize('NFC', translation)))
+
+
+def semantic_warning(source, translation):
+    """Distinguish an ambiguous placement translation from an explicit adoption claim."""
+    source = unicodedata.normalize('NFKC', source)
+    translation = unicodedata.normalize('NFC', translation)
+    if not TAKE_IN.search(source) or EXPLICIT_ADOPTION.search(source):
+        return None
+    explicit = ADOPTION_ADDED.search(translation)
+    if ENTRUSTED_CARE.search(source) and 'まで' in source:
+        if ADOPTION_WORDING.search(translation) or explicit:
+            return 'meaning_temporary_care'
+    if explicit:
+        return 'meaning_adoption_added'
+    return None
+
 
 def term_matches(jp, vi, source, translation):
     source = unicodedata.normalize('NFKC', source)
@@ -146,6 +185,9 @@ def qa_warnings(source, text, *, forbidden_terms=(), previous_text='', speaker=N
                 check_honorifics=True):
     """Deterministic hints for review; they do not judge translation quality."""
     result = []
+    meaning = semantic_warning(source, text)
+    if meaning:
+        result.append(meaning)
     if JAPANESE.search(text):
         result.append('japanese_left')
     # Very short interjections inflate the ratio, so require some source text.

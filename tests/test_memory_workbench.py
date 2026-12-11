@@ -6,12 +6,65 @@ from unittest.mock import patch
 import numpy as np
 
 from manga_ai.cli import dispatch
-from manga_ai.io import write_json
+from manga_ai.io import read_json, write_json
 from manga_ai.translation import service
 from tests import test_translation_continuity as fixtures
 
 
 class MemoryWorkbenchTests(unittest.TestCase):
+    def test_register_auto_links_earlier_evidence_only_in_matching_sqlite_scope(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def make_project(name, volume, series='The Chef', edition='ja', create=False):
+                project = root / (name + '.json')
+                manifest = root / name / 'manifest.json'
+                write_json(manifest, {'schema': 1, 'width': 10, 'height': 10, 'regions': [
+                    {'id': 'B001', 'box': [1, 1, 8, 8], 'safe': [1, 1, 8, 8],
+                     'fill': [255, 255, 255], 'auto_clean': False, 'source': '味沢さん'}]})
+                settings = {'binding': name + '.binding.json', 'database': 'shared.sqlite3'}
+                service.save_profile(project, {'series_memory': settings, 'vision_mode': 'off'})
+                page = service.index_page(project, manifest, '001.png', 1)['data']
+                service.edit_source(project, page['segments'][0]['id'], '味沢さん', verified=True)
+
+                def call(action, **fields):
+                    return dispatch({'operation': 'translation_memory', 'project': str(project),
+                                     'settings': settings, 'action': action, **fields})
+
+                registered = call('register', series=series, edition=edition, order_revision='v1',
+                                  volume=volume, chapter=1, create=create)
+                source, = call('sources', page_id='001.png')
+                return project, call, source, registered
+
+            def add(call, source, value, *, approved=True):
+                fact = call('propose', revision=call('status')['revision'], editor='fixture',
+                            source_ref=source['reference'], source_revision=source['revision'],
+                            kind='alias', subject='chef', object='味沢', value=value, valid_from=[1, 1, 1])
+                if approved:
+                    call('approved', fact_id=fact['fact_id'], revision=fact['revision'], editor='fixture')
+
+            _, previous, source, _ = make_project('previous', 27, create=True)
+            add(previous, source, 'Ajisawa')
+            add(previous, source, 'Pending', approved=False)
+            for name, volume, series, edition in [('other', 28, 'Other Series', 'ja'),
+                                                   ('edition', 29, 'The Chef', 'en'),
+                                                   ('future', 36, 'The Chef', 'ja')]:
+                _, call, reference, _ = make_project(name, volume, series, edition)
+                add(call, reference, name)
+
+            project, call, current, registered = make_project('current', 35)
+            self.assertEqual(registered['auto_link'], {'source_count': 1, 'volumes': [27]})
+            self.assertEqual(set(read_json(root / 'current.binding.json')['sources']),
+                             {source['reference'], current['reference']})
+            self.assertEqual(registered['revision'], previous('status')['revision'])
+            self.assertIn('Pending', [f['value'] for f in registered['facts'] if f['status'] == 'proposed'])
+
+            run = service.prepare(project)['data']
+            group = run['groups'][0]
+            preview = service.preview_group(project, run['id'], group['id'])
+            facts = preview['payload']['series_memory']['facts']
+            self.assertEqual([fact['value'] for fact in facts], ['Ajisawa'])
+
     def test_beta_workflow_and_inspector_match_draft(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -63,6 +116,19 @@ class MemoryWorkbenchTests(unittest.TestCase):
             self.assertEqual(call_provider.call_args_list[0].args[2], preview['payload'])
             self.assertEqual(call_provider.call_args_list[1].args[2]['series_memory'],
                              preview['payload']['series_memory'])
+
+            import sqlite3
+            with sqlite3.connect(root / 'backup.sqlite3') as db:
+                db.execute('PRAGMA foreign_keys=OFF')
+                db.execute("DELETE FROM evidence")
+            bad = {**settings, 'database': 'backup.sqlite3'}
+            checked = dispatch({'operation': 'translation_memory', 'project': str(project),
+                                'action': 'check', 'settings': bad})
+            self.assertFalse(checked['ok'])
+            with self.assertRaises(ValueError):
+                dispatch({'operation': 'translation_memory', 'project': str(project), 'action': 'restore',
+                          'settings': {**settings, 'database': 'invalid.sqlite3'}, 'copy_name': 'backup.sqlite3'})
+            self.assertFalse((root / 'invalid.sqlite3').exists())
 
             def approve_term(source, subject):
                 term = call('propose', revision=call('status')['revision'], editor='fixture',
