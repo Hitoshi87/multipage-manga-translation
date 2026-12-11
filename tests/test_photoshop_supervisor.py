@@ -220,6 +220,33 @@ class SupervisorTest(unittest.TestCase):
                 self.assertEqual(launch.call_count,1)
                 restart.assert_not_called()
 
+    def test_apple_event_timeout_never_replays_a_started_or_acknowledged_export(self):
+        for mode in ('started', 'checkpoint_written', 'queued'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                job = self.make_job(tmp)
+                attempts = []
+
+                def attempt(app, wrapper, **kwargs):
+                    attempts.append(Path(wrapper))
+                    if mode != 'queued':
+                        kwargs['started'].touch()
+                    if mode == 'checkpoint_written' or len(attempts) == 2:
+                        write_json(Path(wrapper).with_suffix('.json'), {'state': 'complete'})
+                    return SimpleNamespace(stderr='execution error: AppleEvent timed out. (-1712)')
+
+                with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                        patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
+                        patch.object(supervisor, 'process_alive', return_value=True), \
+                        patch.object(supervisor, 'javascript_barrier', return_value=True) as barrier:
+                    if mode == 'started':
+                        with self.assertRaisesRegex(RuntimeError, 'biên nhận'):
+                            supervisor.run_job(job, sleep=lambda _: None)
+                    else:
+                        self.assertEqual(supervisor.run_job(job, sleep=lambda _: None)['state'], 'complete')
+                    self.assertEqual(len(attempts), 2 if mode == 'queued' else 1)
+                    self.assertEqual(attempts[0].with_suffix('.revoked').exists(), mode == 'queued')
+                    self.assertEqual(barrier.call_count, 1 if mode == 'queued' else 0)
+
     def test_crash_loop_is_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = self.make_job(tmp)

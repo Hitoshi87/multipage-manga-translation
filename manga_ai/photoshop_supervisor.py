@@ -485,18 +485,20 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         if cancel_path.exists():
             state.update(state='cancelled')
             break
-        # Photoshop can briefly exist before its Apple-event endpoint is ready.
-        # Only retry -600 when our script has not started. Revoke this wrapper,
+        # An Apple Event can fail before delivery or time out while queued.
+        # Retry only when our script has not started. Revoke this wrapper,
         # then send a harmless JS barrier; if the old event was queued or active,
         # the barrier cannot pass it unnoticed. Never replay an active script.
         error_text = str(getattr(result, 'stderr', '') or '')
-        if '(-600)' in error_text and not started.exists() and process_alive(pid, app_path):
+        apple_event_timeout = '(-1712)' in error_text
+        if (apple_event_timeout or '(-600)' in error_text) and not started.exists() and process_alive(pid, app_path):
             revoked.touch()
             launch_failures += 1
             if launch_failures > 3:
                 raise RuntimeError('Photoshop chưa sẵn sàng nhận lệnh sau 3 lần thử; checkpoint vẫn được giữ.')
             state.update(state='waiting_photoshop', launch_retries=launch_failures,
-                         message='Photoshop đang khởi động; chờ kết nối lại an toàn.')
+                         message=('Apple Events hết thời gian phản hồi; đang kiểm tra lệnh cũ.' if apple_event_timeout
+                                  else 'Photoshop đang khởi động; chờ kết nối lại an toàn.'))
             write_json(status_path, state)
             sleep(3 * launch_failures)
             if cancel_path.exists():
@@ -518,6 +520,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             raise RuntimeError('Không xác minh được lệnh trước đã dừng; đã giữ checkpoint và không chạy trùng.')
         # Never replay a possibly running AppleScript against a live Photoshop.
         if process_alive(pid, app_path):
+            if apple_event_timeout:
+                raise RuntimeError('Apple Events hết thời gian phản hồi sau khi script đã bắt đầu. '
+                                   'Hãy kiểm tra Photoshop, checkpoint và biên nhận trước khi chạy lại.')
             raise RuntimeError('Photoshop còn chạy nhưng tác vụ không trả checkpoint: ' + result.stderr.strip())
         state['crashes'] += 1
         state['total_crashes'] += 1
