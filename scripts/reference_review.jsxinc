@@ -31,6 +31,7 @@ var MTAReference = (function () {
         var referencePage = field(ref, 'Trang', '', 15);
         var rights = dialog.add('checkbox', undefined, 'Tôi có quyền dùng project tham chiếu và đã kiểm tra cặp trang');
         var actions = dialog.add('group');
+        var semantic = actions.add('checkbox', undefined, 'Thêm điểm E5 trên máy');
         var list = dialog.add('listbox', undefined, []);
         list.preferredSize = [710, 180];
         var evidence = dialog.add('edittext', undefined, '', {multiline:true,readonly:true,scrolling:true});
@@ -51,11 +52,12 @@ var MTAReference = (function () {
         series.onChange = targetEdition.onChange = targetPage.onChange = function () {
             if (proposal) reset();
         };
-        referenceEdition.onChange = referencePage.onChange = rights.onClick = series.onChange;
+        referenceEdition.onChange = referencePage.onChange = rights.onClick = semantic.onClick = series.onChange;
         function currentInputs() {
             return {operation:'translation_reference_propose', project:project, reference:reference.fsName,
                 series:series.text, target_edition:targetEdition.text, reference_edition:referenceEdition.text,
-                target_page:targetPage.text, reference_page:referencePage.text, authorized:rights.value===true};
+                target_page:targetPage.text, reference_page:referencePage.text, authorized:rights.value===true,
+                semantic:semantic.value===true};
         }
         function selected() {
             return proposal && list.selection ? proposal.pairs[list.selection.index] : null;
@@ -75,7 +77,7 @@ var MTAReference = (function () {
                 var row = proposal.pairs[i];
                 list.add('item', row.target_region+'   '+row.score+(row.ambiguous?'   · cần đối chiếu split/merge':''));
             }
-            status.text = proposal.pairs.length+' cặp · '+proposal.unmatched_targets.length+' vùng đích chưa ghép · '
+            status.text = (proposal.matcher==='ocr_e5'?'OCR + E5':'OCR')+' · '+proposal.pairs.length+' cặp · '+proposal.unmatched_targets.length+' vùng đích chưa ghép · '
                 +proposal.unmatched_references.length+' vùng tham chiếu chưa ghép · '+proposal.needs_split_merge_review.length+' vùng cần đối chiếu';
             if (proposal.pairs.length) { list.selection = 0; list.onChange(); }
         });

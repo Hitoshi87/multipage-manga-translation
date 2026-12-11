@@ -78,6 +78,18 @@ class ReferenceReviewTest(unittest.TestCase):
                           'revision': proposal['revision'], 'output': str(output)})
         self.assertFalse(output.exists())
 
+    def test_e5_is_opt_in_and_adds_evidence_to_review_only(self):
+        import numpy as np
+        self.approve_fixture()
+        with patch('manga_ai.alignment_assist.encode', return_value=np.array([[1.0, 0.0], [1.0, 0.0]])) as encode:
+            exact = cli.dispatch(self.request)
+            encode.assert_not_called()
+            semantic = cli.dispatch({**self.request, 'semantic': True})
+        self.assertEqual(semantic['matcher'], 'ocr_e5')
+        self.assertEqual(len(semantic['pairs']), 1)
+        self.assertIn('embedding', semantic['pairs'][0]['evidence'])
+        self.assertNotEqual(exact['revision'], semantic['revision'])
+
     def test_held_out_and_unknown_volume_fail_closed(self):
         volume, pages = next(iter(protected_pages().items()))
         protected = next(iter(pages))

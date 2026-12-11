@@ -94,6 +94,15 @@ def propose(request):
     right = [row for row in right if row['id'] in approved]
     if not approved:
         raise ValueError('Trang tham chiếu không có bản dịch đã được editor xác nhận và còn khớp nguồn')
+    similarity = None
+    if request.get('semantic') is True and left:
+        if len(left) + len(right) > 128:
+            raise ValueError('E5 nhận tối đa 128 vùng cho một cặp trang; có thể đối chiếu bằng OCR')
+        from ..alignment_assist import encode
+        vectors = encode([row['jp'] for row in left + right])
+        scores = vectors[:len(left)] @ vectors[len(left):].T
+        similarity = {(a['id'], b['id']): float(scores[i, j].clip(-1, 1))
+                      for i, a in enumerate(left) for j, b in enumerate(right)}
 
     def items(project, page, segments, edition):
         return [ReferenceItem(id=row['id'], series=series, edition=edition, level='region',
@@ -104,7 +113,8 @@ def propose(request):
     proposal = propose_alignment(items(target, target_page, left, target_edition),
                                  items(reference, reference_page, right, reference_edition),
                                  series=series, target_edition=target_edition, reference_edition=reference_edition,
-                                 level='region', parent_pairs={target_page['page_id']: reference_page['page_id']})
+                                 level='region', parent_pairs={target_page['page_id']: reference_page['page_id']},
+                                 similarity=similarity)
     source = {row['id']: row for row in left}
     texts = {row['id']: row['jp'] for row in right}
     for pair in proposal['pairs']:
@@ -114,7 +124,7 @@ def propose(request):
         pair['translation'] = approved[pair['reference_id']]
     proposal.update(target_page=target_page['page_id'], reference_page=reference_page['page_id'],
                     reference_run=run['id'], series=series, target_edition=target_edition,
-                    reference_edition=reference_edition)
+                    reference_edition=reference_edition, matcher='ocr_e5' if similarity is not None else 'ocr')
     proposal['revision'] = service.digest([
         proposal, target_page['image_digest'], reference_page['image_digest'],
         target_manifest, reference_manifest,
@@ -146,7 +156,7 @@ def record(request):
             raise ValueError('Nội dung ứng viên không hợp lệ')
         reviewed[candidate['target_id']] = {**candidate, 'action': action,
                                              'text': text.strip() if action == 'accept' else None}
-    receipt = {key: proposal[key] for key in ('revision', 'series', 'target_edition', 'reference_edition',
+    receipt = {key: proposal[key] for key in ('revision', 'series', 'target_edition', 'reference_edition', 'matcher',
                                               'target_page', 'reference_page', 'reference_run')}
     receipt.update(schema=1, kind='reference_review_record_only', reviewer=reviewer.strip(),
                    decisions=list(reviewed.values()))
