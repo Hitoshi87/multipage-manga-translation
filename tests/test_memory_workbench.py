@@ -50,6 +50,10 @@ class MemoryWorkbenchTests(unittest.TestCase):
             preview = dispatch({'operation': 'translation_preview_group', 'project': str(project),
                                 'run_id': run['id'], 'group_id': group['id']})
             self.assertEqual(preview['memory']['selected'], 1)
+            evidence = preview['memory']['included_evidence'][proposed['fact_id']]
+            self.assertEqual(evidence['source_ref'], first['reference'])
+            self.assertEqual(evidence['source_revision'], first['revision'])
+            self.assertNotIn('source_ref', preview['payload']['series_memory']['facts'][0])
             self.assertEqual(preview['payload']['series_memory']['facts'][0]['value'], 'anh')
             with patch.object(service, 'call_provider', side_effect=lambda profile, prompt, payload:
                               fixtures.ContinuityTests.answer(payload)) as call_provider:

@@ -317,7 +317,7 @@ class SeriesMemory:
             destination.unlink()
             raise
 
-    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None):
+    def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None, explain=False):
         """Return approved exact matches enforceable across the entire target group."""
         if not targets or not 1 <= limit <= 32:
             raise ValueError('Invalid Series Memory request')
@@ -340,8 +340,11 @@ class SeriesMemory:
                             key = target.id, row['kind'], row['subject'], row['object']
                             matches.setdefault(key, {}).setdefault(row['value'], row)
             selected = {}
+            provenance = {}
+            conflicts = 0
             for (target_id, *_), values in matches.items():
                 if len(values) != 1:
+                    conflicts += 1
                     continue
                 row = next(iter(values.values()))
                 item = selected.setdefault(row['id'], {
@@ -349,7 +352,13 @@ class SeriesMemory:
                     'object': row['object'], 'value': row['value'], 'target_ids': [],
                 })
                 item['target_ids'].append(target_id)
+                if explain:
+                    provenance[row['id']] = {key: row[key] for key in ('source_ref', 'source_revision',
+                                                                      'page_id', 'evidence_position')}
             snapshot = {'revision': revision, 'facts': list(selected.values())[:limit]}
+            if explain:
+                snapshot['inspection'] = {'provenance': {row['id']: provenance[row['id']] for row in snapshot['facts']},
+                                          'conflicting_matches': conflicts, 'over_fact_limit': max(0, len(selected) - limit)}
             if audit_id is not None:
                 self._record_retrieval(audit_id, scope, earliest, latest, snapshot)
             return snapshot

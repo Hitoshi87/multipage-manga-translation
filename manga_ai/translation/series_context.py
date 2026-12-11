@@ -143,7 +143,7 @@ def _targets(group, current, binding):
                      _confirmed(live, 'speaker'), _confirmed(live, 'addressee'))
 
 
-def snapshot(path, settings, group, current, load_project):
+def snapshot(path, settings, group, current, load_project, *, explain=False):
     """Return no memory on invalid or unavailable configuration, with an audit status."""
     root = Path(path).resolve().parent
     try:
@@ -157,7 +157,7 @@ def snapshot(path, settings, group, current, load_project):
             raise ValueError('Series Memory page order conflicts with project order')
         revisions = _evidence_revisions(root, binding, load_project)
         with SeriesMemory(database_path) as store:
-            result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS)
+            result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain)
     except UNAVAILABLE:
         return None
     return result, binding_digest, revisions

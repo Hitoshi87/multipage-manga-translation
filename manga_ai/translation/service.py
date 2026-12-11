@@ -1018,7 +1018,7 @@ def _apply_text_qa(rows, group, run, sources, positions, profile):
             row['_qa_warnings'] = list(dict.fromkeys(existing + warnings))
 
 
-def _group_context(path, state, run, group, current, positions, profile):
+def _group_context(path, state, run, group, current, positions, profile, *, explain=False):
     from .grouping import completed_before, payload_for_group, prior_readings
     from .ledger import causal_ledger
     from .prompts import LEDGER_OUTPUT, VISION_LABELS
@@ -1083,7 +1083,7 @@ def _group_context(path, state, run, group, current, positions, profile):
     memory_snapshot = None
     if memory_settings:
         from . import series_context
-        memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load)
+        memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load, explain=explain)
         if memory_snapshot is not None:
             series_context.add_context(payload, memory_snapshot[0]['facts'], fits)
     return payload, plan, selected_terms, memory_settings, memory_snapshot
@@ -1103,12 +1103,18 @@ def preview_group(path, run_id, group_id):
     if not _group_sources_current(group, current, allow_excluded_targets=group['status'] == 'completed'):
         raise ValueError('Nguồn đã thay đổi; tạo run mới')
     refresh_stream_profile(run, profile_record)
-    payload, _, _, settings, snapshot = _group_context(path, state, run, group, current, positions, profile)
+    payload, _, _, settings, snapshot = _group_context(path, state, run, group, current, positions, profile,
+                                                       explain=True)
     memory = {'status': 'off' if not settings else 'fallback'}
     if snapshot is not None:
         selected = payload.get('series_memory', {}).get('facts', [])
+        inspection = snapshot[0]['inspection']
         memory = {'status': 'ready', 'revision': snapshot[0]['revision'],
-                  'selected': len(selected), 'eligible': len(snapshot[0]['facts'])}
+                  'selected': len(selected), 'eligible': len(snapshot[0]['facts']),
+                  'over_input_budget': len(snapshot[0]['facts']) - len(selected),
+                  'over_fact_limit': inspection['over_fact_limit'],
+                  'conflicting_matches': inspection['conflicting_matches'],
+                  'included_evidence': {fact['id']: inspection['provenance'][fact['id']] for fact in selected}}
     return {'system': run['compiled_system'], 'payload': payload,
             'input_chars': len(run['compiled_system']) + len(json.dumps(payload, ensure_ascii=False)),
             'max_input_chars': int(profile.get('max_input_chars', 24000)),

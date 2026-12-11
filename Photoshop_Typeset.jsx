@@ -2314,11 +2314,22 @@
                 var d=new Window('dialog','Prompt đã ghép');var t=d.add('edittext',undefined,p.prompt,{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];d.add('button',undefined,'Đóng',{name:'ok'});d.show();
             }catch(e){alert(e.message);}};
             previewGroup.onClick=function(){try{
-                var run=latestRun(loadProject()),selected=null;
-                for(var n=0;n<run.groups.length;n++)if(run.groups[n].status!=='completed'){selected=run.groups[n];break;}
-                if(!selected && run.groups.length)selected=run.groups[0];if(!selected)throw Error('Lượt này không có nhóm.');
-                var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:selected.id});
-                var d=new Window('dialog','Prompt + dữ liệu nhóm');var t=d.add('edittext',undefined,'SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':''),{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];d.add('button',undefined,'Đóng',{name:'ok'});d.show();
+                var run=latestRun(loadProject()),selected=-1;
+                if(!run.groups.length)throw Error('Lượt này không có nhóm.');
+                var d=new Window('dialog','Context Inspector');
+                var groups=d.add('dropdownlist',undefined,[]);
+                for(var n=0;n<run.groups.length;n++){
+                    var group=run.groups[n];
+                    groups.add('item','Nhóm '+(n+1)+' · '+group.status+' · '+(group.targets.length?group.targets[0].page_id:''));
+                    if(selected<0&&group.status!=='completed')selected=n;
+                }
+                var t=d.add('edittext',undefined,'',{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];
+                groups.onChange=function(){try{
+                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:run.groups[groups.selection.index].id});
+                    t.text='SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':'');
+                }catch(error){t.text=String(error.message||error);}};
+                groups.selection=Math.max(0,selected);groups.onChange();
+                d.add('button',undefined,'Đóng',{name:'ok'});d.show();
             }catch(e){alert(e.message);}};
             indexPages.onClick=function(){try{
                 var sources=inputFolder?inputFolder.getFiles(function(f){return f instanceof File && MTA.sourceNameAllowed(f.name);}):docs.slice(0);
