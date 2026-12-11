@@ -26,6 +26,12 @@ profileContext.rpc=()=>({profiles:[{values:{group_size:7,max_input_chars:24000,m
 const existing=profileContext.easyProfile('old.json',0);
 assert.strictEqual(existing.group_size,7);assert.strictEqual(existing.max_input_chars,24000);assert.strictEqual(existing.max_tokens,24576);
 assert.strictEqual(existing.timeout,150);assert.strictEqual(existing.context_segments,6);assert.strictEqual(existing.retries,1);
+profileContext.rpc=()=>({profiles:[{values:{provider_kind:'local_openai_compatible',base_url:'http://127.0.0.1:8080/v1',model:'local'}}],runs:[]});
+const local=profileContext.easyProfile('local.json',1);
+assert.strictEqual(local.model,'local');assert.strictEqual(local.base_url,'http://127.0.0.1:8080/v1');
+assert.strictEqual(local.vision_mode,'off');
+profileContext.rpc=()=>{throw new Error('profile unavailable');};
+assert.throws(()=>profileContext.easyProfile('broken.json',0),/profile unavailable/);
 function run(action){
     const controls=[],calls=[],alerts=[];
     let current={exists:false};

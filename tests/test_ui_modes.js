@@ -166,7 +166,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
       aiDetector:{value:true},lang:{find:()=>({text:'jpn_vert'})},rtl:{},savePdf:{},pdfLayers:{},savePsd:{},colorMode:{},
       easyPdfKind:{selection:{index:0}},easyKeepPsd:{value:false},easyColor:{selection:{index:0}},fontSettingsFile:{exists:true},
       easyOutFolder:()=>folder,outInfo:{},easyMode:{selection:{index:0}},easyEngine:()=>({id:'baseline'}),
-      easyProfile:()=>({}),easyName:{text:'test'},easySay(){},easyReport:{},lastReportHtml:null,alert(){},
+      easyProfile:()=>({}),easyName:{text:'test'},easySay(){},easyReport:{},lastReportHtml:null,alert(){},MJSON:JSON,
       File:function(p){this.fsName=p;},
       rpc(){throw Error('direct run must not call preflight RPC');},
       runStreamingVolume(cfg){calls.push('volume');assert.strictEqual(cfg.folder.fsName,'/input');assert.deepStrictEqual(cfg.pageNames,['1.png']);return {summary:{pages:1,ok:1,look:0,fix:0}};}
@@ -176,6 +176,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     directCtx.easyRunBody('direct');
     assert.deepStrictEqual(calls,['save-api','volume'],'direct action runs the volume once without a trial');
     directCtx.easyEnvCheck=()=>({bad:[]});
+    directCtx.easyProfile=()=>({provider_kind:'local_openai_compatible',series_memory:{binding:'series.json'}});
     directCtx.MTA.unique=()=>1;
     directCtx.rpc=req=>{
       if(req.operation==='translation_preflight_pick'){assert.strictEqual(req.count,1);return {indices:[0]};}
@@ -183,6 +184,8 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     };
     directCtx.runVolume=cfg=>{
       assert.deepStrictEqual(cfg.pageNames,['1.png']);assert.deepStrictEqual(cfg.indices,[0]);
+      assert.strictEqual(cfg.profile.provider_kind,'local_openai_compatible');
+      assert.strictEqual(cfg.profile.series_memory,undefined);
       calls.push('trial');return {log:[{}]};
     };
     calls.length=0;

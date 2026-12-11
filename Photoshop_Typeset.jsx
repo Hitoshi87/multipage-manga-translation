@@ -2179,7 +2179,7 @@
             var project=projectFile.fsName, stored=rpc({operation:'translation_load',project:project});
             var prior=stored.profiles.length ? stored.profiles[stored.profiles.length-1].values : {};
             var dlg=new Window('dialog','Dịch Nhật → Việt — '+projectFile.name);dlg.orientation='column';dlg.alignChildren='fill';
-            dlg.add('statictext',undefined,'OCR/ngữ cảnh được gửi tới API; nếu bật vision, ảnh truyện cũng được gửi. API key lấy từ môi trường Photoshop.');
+            dlg.add('statictext',undefined,'Cloud gửi OCR và ngữ cảnh tới API. Vision gửi thêm ảnh. Local chỉ dùng endpoint loopback.');
             function field(label,value,multi){
                 dlg.add('statictext',undefined,label);
                 var e=dlg.add('edittext',undefined,value || '',multi?{multiline:true,scrolling:true}:{});
@@ -2226,8 +2226,10 @@
             var localModel=providerRow.add('edittext',undefined,prior.local_model || '');
             localModel.characters=18;
             var probe=providerRow.add('button',undefined,'Kiểm tra model local');
-            var consent=dlg.add('checkbox',undefined,'Hybrid: cho phép gửi thoại và context tới Cloud nếu model local không khả dụng');
+            var providerOptions=dlg.add('group');
+            var consent=providerOptions.add('checkbox',undefined,'Hybrid: cho phép Cloud khi model local không khả dụng');
             consent.value=prior.allow_cloud_fallback===true;
+            var localStream=providerOptions.add('checkbox',undefined,'Local: nhận SSE');localStream.value=prior.local_stream===true;
             var cloudUrl=currentProvider===1?'https://api.vilao.ai/v1':url.text;
             var cloudModel=currentProvider===1?'':model.text;
             var soloUrl=currentProvider===1?url.text:'http://127.0.0.1:8080/v1';
@@ -2235,6 +2237,7 @@
             function syncProvider(){
                 var mode=providerChoice.selection.index;
                 localUrl.enabled=localModel.enabled=consent.enabled=mode===2;probe.enabled=mode!==0;
+                localStream.enabled=mode!==0;
                 vision.enabled=mode===0;
                 if(mode!==0)vision.selection=0;
             }
@@ -2290,7 +2293,7 @@
                 if(providerMode===1 || providerMode===2){
                     value.provider_kind=providerMode===1?'local_openai_compatible':'hybrid_openai_compatible';
                     value.vision_mode='off';
-                    if(prior.local_stream!==undefined)value.local_stream=prior.local_stream;
+                    value.local_stream=localStream.value===true;
                 }
                 if(providerMode===2){
                     value.local_base_url=localUrl.text;value.local_model=localModel.text;
@@ -2867,7 +2870,8 @@
         function easyProfile(project,mode){
             if(dialogueLoadError)throw Error('Không đọc được thư viện văn phong/xưng hô: '+dialogueLoadError);
             var prior={},st,k;
-            if((new File(project)).exists){st=rpc({operation:'translation_load',project:project});if(st.profiles.length)prior=st.profiles[st.profiles.length-1].values;}
+            st=rpc({operation:'translation_load',project:project});
+            if(st.profiles.length)prior=st.profiles[st.profiles.length-1].values;
             var seriesName=dialogueSeriesName(),saved=MTADialogue.find(dialogueLibrary,seriesName);
             var p=MTADialogue.merge(prior,!!(st&&st.runs&&st.runs.length),saved);
             p.series_name=seriesName;
