@@ -148,6 +148,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     if not fits():
         review_profile, review_payload = _compact_review(review_profile, review_payload)
     if not fits():
+        review_payload.pop('story_rag', None)
+    if not fits():
         _warn(rows, 'dialogue_review_skipped')
         return rows, {'status': 'skipped_input_limit', 'changed_ids': []}
     if integrated and positions:
@@ -179,7 +181,7 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
                 isinstance(exc, ProviderResponseError) and meta.get('finish_reason') == 'length')
         else:
             try:
-                revised = validate_response(raw, targets)
+                revised = validate_response(raw, targets, check_honorifics=profile.get('strip_honorifics', True))
             except (ValueError, TypeError) as exc:
                 error = exc
                 retryable = True

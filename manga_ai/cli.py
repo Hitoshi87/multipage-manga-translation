@@ -194,6 +194,15 @@ def _dispatch(request):
     if isinstance(operation, str) and operation.startswith('translation_'):
         from .translation import service
         action = operation[len('translation_'):]
+        if action == 'local_models':
+            from .translation.local_provider import inspect
+            return inspect(request['base_url'], request.get('model'))
+        if action == 'reference_propose' or action == 'reference_record':
+            from .translation import reference_review
+            return (reference_review.propose if action == 'reference_propose' else reference_review.record)(request)
+        if action == 'memory':
+            from .translation.memory_workbench import dispatch as memory_dispatch
+            return memory_dispatch(request)
         if action == 'bilingual_overview':
             from .translation.bilingual import overview
             return overview(request['project'], request.get('run_id'))
@@ -268,20 +277,8 @@ def _dispatch(request):
         if action == 'resume_or_prepare':
             return service.resume_or_prepare(request['project'])
         if action == 'preview_group':
-            from .translation.grouping import payload_for_group, input_chars
-            state=service.load(request['project'])
-            run=next((r for r in state['runs'] if r['id']==request['run_id']),None)
-            group=next((g for g in run['groups'] if g['id']==request['group_id']),None) if run else None
-            if not group or not run.get('compiled_system'): raise ValueError('Không tìm thấy nhóm hoặc prompt snapshot')
-            payload=payload_for_group(group)
-            profile=next(p['values'] for p in state['profiles'] if p['revision']==run['profile_revision'])
-            if profile.get('vision_mode','off')!='off':
-                from .translation.vision import image_plan, public_plan
-                payload['image_context']=public_plan(image_plan(state,group,profile['vision_mode']))
-            import json
-            return {'system':run['compiled_system'], 'payload':payload,
-                    'input_chars':len(run['compiled_system'])+len(json.dumps(payload,ensure_ascii=False)),
-                    'omitted_context_count':group.get('omitted_context_count',0)}
+            return service.preview_group(request['project'], request['run_id'], request['group_id'],
+                                         semantic_terms=request.get('semantic_terms') is True)
         if action == 'autopilot':
             from .translation import autopilot
             def translate(before_last_group=None):
@@ -303,7 +300,8 @@ def _dispatch(request):
             return {'marked': mark_reviewed(request['state'], request['keys'], request.get('status', 'done'))}
         if action == 'env_check':
             from .environment import check_auto_flow
-            return check_auto_flow(key_env=request.get('key_env','MANGA_TRANSLATION_API_KEY'))
+            return check_auto_flow(key_env=request.get('key_env','MANGA_TRANSLATION_API_KEY'),
+                                   skip_cloud_key=request.get('skip_cloud_key') is True)
         if action == 'key_status':
             from .translation.providers import key_status
             return key_status(request.get('key_env','MANGA_TRANSLATION_API_KEY'))

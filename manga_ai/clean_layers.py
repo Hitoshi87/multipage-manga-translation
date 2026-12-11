@@ -134,7 +134,7 @@ def attach_from_manifest(result, manifest_path, *, experimental_p5=False):
         attach_region_layers(result, manifest_path, regions)
         # Balloon extents measured from the cleaned page, for centring the lettering (never raises).
         from .shape_refine import attach_refined_shapes
-        attach_refined_shapes(result, manifest_path, regions)
+        attach_refined_shapes(result, manifest_path, regions, skip=original_shapes)
         # The unmodified source cannot have been enlarged by a mistaken clean.
         result.setdefault('refined_shapes', {}).update(original_shapes)
         return result
@@ -142,6 +142,61 @@ def attach_from_manifest(result, manifest_path, *, experimental_p5=False):
         result['layer_split'] = 'single'
         result['layer_split_error'] = str(exc)[:160]
         return result
+
+
+def _boundary_text_support(rgb):
+    from .engine import analysis_image
+    from .model_preview import ctd_mask
+
+    reduced = analysis_image(rgb, 'ai')
+    try:
+        mask = ctd_mask(reduced)
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error):
+        return None
+    height, width = rgb.shape[:2]
+    radius = max(2, round(2 * width / reduced.shape[1]))
+    full = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
+    return cv2.dilate(full, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) > 0
+
+
+def _restore_seeded_boundary(gray, region, root, outside, dark, brightness, painted, text):
+    """Retain seeded text inside the white shape and keep unsupported art clipped."""
+    from .shape_refine import refine_shape
+
+    x, y, w, h = region['box']
+    shape = refine_shape(gray, {**region, 'safe': None}, None, inset=2)
+    if shape is None or brightness is None or shape.get('brightness') != brightness:
+        return outside, dark
+    path = root / 'masks' / (region['id'] + '.png')
+    try:
+        with Image.open(path) as image:
+            seed = np.asarray(image.convert('L')) > 0
+    except OSError:
+        return outside, dark
+    if seed.shape != outside.shape:
+        return outside, dark
+
+    interior = np.zeros_like(outside)
+    for yy, left, right in shape['rows']:
+        if y <= yy < y + h and right > x and left < x + w:
+            interior[yy-y, max(0, left-x):min(w, right-x)] = True
+    clipped = outside & ~(seed & interior & text)
+    known_ink = interior & dark & text
+    safe = region.get('safe')
+    if not safe or np.count_nonzero(known_ink & seed & painted) < 24:
+        return clipped, dark
+    # Drop a dark-ink alert for unsupported pixels well away from the
+    # lettering only after the overlay covers all measurable enclosed text.
+    if np.count_nonzero(known_ink & (~painted | clipped)) >= 8:
+        return clipped, dark
+    near_text = text.copy()
+    sx, sy, sw, sh = safe
+    margin = min(40, max(6, round(min(w, h) * .08)))
+    left, right = max(0, sx - x - margin), min(w, sx + sw - x + margin)
+    top, bottom = max(0, sy - y - margin), min(h, sy + sh - y + margin)
+    if right > left and bottom > top:
+        near_text[top:bottom, left:right] = True
+    return clipped, dark & near_text
 
 
 def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimental_p5=False):
@@ -173,15 +228,24 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
     shapes={}; clipped={}; ink_clipped=[]
     rgb = None
     heads = None
+    text_support = None
+    checked_heads = False
+    checked_text_support = False
 
-    def has_head_evidence():
-        nonlocal rgb, heads
+    def original_rgb():
+        nonlocal rgb
         if rgb is None:
-            from .flat_ink import detect_heads
             with Image.open(root/'original.png') as image:
                 rgb = np.asarray(image.convert('RGB'))
-            heads = detect_heads(rgb)
-        return heads is not None
+        return rgb
+
+    def page_heads():
+        nonlocal heads, checked_heads
+        if not checked_heads:
+            from .flat_ink import detect_heads
+            heads = detect_heads(original_rgb())
+            checked_heads = True
+        return heads
 
     restored = False
     for region in eligible:
@@ -212,7 +276,7 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
         residual = outside | ((allowed > 0) & ~painted)
         method = region.get('clean_method')
         if (method == 'japanese_bubble_components' and np.count_nonzero(residual & dark) >= 8
-                and has_head_evidence()):
+                and page_heads() is not None):
             from .flat_ink import flat_ink_mask
             # Lettering rows can shrink around the safe text box and clip a
             # valid ink mask. Recheck the original pixels before retaining
@@ -226,12 +290,23 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
                     target[missing, :3] = paper
                     target[missing, 3] = 255
                     restored = True
+        review_dark = dark
+        if (method in ('japanese_bubble_components', 'model_supported_text', 'punctuation_components')
+                and np.count_nonzero(outside & dark) >= 8):
+            if not checked_text_support:
+                text_support = _boundary_text_support(original_rgb())
+                checked_text_support = True
+            if text_support is not None and outside.shape == (h, w):
+                outside, review_dark = _restore_seeded_boundary(
+                    gray, region, root, outside, dark, clean_shape.get('brightness'),
+                    target[:, :, 3] > 0, text_support[y0:y1, x0:x1],
+                )
         adaptive = experimental_p5 is True and method in ('japanese_bubble_components', 'model_supported_text')
-        lost = outside & dark if adaptive else None
+        lost = outside & review_dark if adaptive else None
         if lost is not None and np.count_nonzero(lost) >= 8:
             proof = None
             try:
-                if has_head_evidence():
+                if page_heads() is not None:
                     from .flat_ink import refine_clipped_ink
                     with Image.open(root/'masks'/f'{rid}.png') as image:
                         seed = np.asarray(image.convert('L')) > 0
@@ -247,7 +322,7 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
                 outside &= ~glyphs
                 restored = True
         if outside.any():
-            if np.count_nonzero(outside & dark) >= 8:
+            if np.count_nonzero(outside & review_dark) >= 8:
                 ink_clipped.append(rid)
             clipped[rid]=int(outside.sum());target[outside]=0
     if clipped or restored:

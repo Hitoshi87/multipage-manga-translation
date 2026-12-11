@@ -23,14 +23,22 @@ PAD = 6
 def cleaned_gray(original_path, overlay_path):
     """Gray image of the page with the clean overlay applied."""
     with Image.open(original_path) as image:
-        base = np.asarray(image.convert('RGB')).astype(np.float32)
+        base = np.asarray(image if image.mode == 'RGB' else image.convert('RGB'))
     if overlay_path:
         with Image.open(overlay_path) as image:
-            over = np.asarray(image.convert('RGBA')).astype(np.float32)
+            over = np.asarray(image if image.mode == 'RGBA' else image.convert('RGBA'))
         if over.shape[:2] == base.shape[:2]:
-            alpha = over[:, :, 3:4] / 255.0
-            base = base * (1 - alpha) + over[:, :, :3] * alpha
-    return cv2.cvtColor(np.clip(base, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+            gray = np.empty(base.shape[:2], np.uint8)
+            for top in range(0, len(gray), 128):
+                rows = slice(top, top + 128)
+                # Match the previous float32 blend and truncation before
+                # conversion to gray, with only a few rows of float buffers.
+                band = over[rows].astype(np.float32)
+                alpha = band[:, :, 3:4] / 255.0
+                combined = base[rows] * (1 - alpha) + band[:, :, :3] * alpha
+                gray[rows] = cv2.cvtColor(np.clip(combined, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+            return gray
+    return cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
 
 
 def _rows_area(rows):
@@ -70,15 +78,13 @@ def _refine_shape(gray, region, mask_shape, brightness, inset_override=None):
         return None
     # Fill bounded interior holes left by old text remnants without bridging over exterior dark strokes.
     inv = (comp == 0).astype(np.uint8)
-    nh, hlabels, hstats, _ = cv2.connectedComponentsWithStats(inv, 8)
-    filled = comp.copy()
+    _, hlabels, hstats, _ = cv2.connectedComponentsWithStats(inv, 8)
     max_hole = max(250, int(comp.sum() * .08))
-    for hlbl in range(1, nh):
-        hc = hlabels == hlbl
-        if np.any(hc[0, :]) or np.any(hc[-1, :]) or np.any(hc[:, 0]) or np.any(hc[:, -1]):
-            continue
-        if hstats[hlbl, cv2.CC_STAT_AREA] <= max_hole:
-            filled[hc] = 1
+    left, top, box_width, box_height, area = hstats.T
+    interior_holes = ((area <= max_hole) & (left > 0) & (top > 0) &
+                      (left + box_width < crop.shape[1]) & (top + box_height < crop.shape[0]))
+    interior_holes[0] = False
+    filled = comp | interior_holes[hlabels]
     share = filled.sum() / float(w * h)
     if not .35 <= share <= .95:
         return None
@@ -141,19 +147,18 @@ def refine_shape(gray, region, mask_shape, inset=None):
     return None
 
 
-def attach_refined_shapes(result, manifest_path, regions_by_id):
+def attach_refined_shapes(result, manifest_path, regions_by_id, *, skip=()):
     """Add `refined_shapes` (region id -> shape) to an engine result; never raises."""
     ids = list(dict.fromkeys(list(result.get('applied', [])) + list(result.get('art_inpaint_ids', []))))
-    if not ids or not result.get('overlay'):
+    regions = {rid: regions_by_id[rid] for rid in ids if rid not in skip and rid in regions_by_id
+               and regions_by_id[rid].get('detector') in ('ai_balloon', 'hybrid_closed_balloon')}
+    if not regions or not result.get('overlay'):
         return result
     try:
         root = Path(manifest_path).resolve().parent
         gray = cleaned_gray(root / 'original.png', result['overlay'])
         shapes = {}
-        for rid in ids:
-            region = regions_by_id.get(rid)
-            if not region or region.get('detector') not in ('ai_balloon', 'hybrid_closed_balloon'):
-                continue
+        for rid, region in regions.items():
             shape = refine_shape(gray, region, region.get('shape'))
             if shape:
                 shapes[rid] = shape

@@ -1,0 +1,24 @@
+# MMT · Kế thừa công nghệ
+
+| Nguồn và bằng chứng | Năng lực đối chiếu | Quyết định trong MMT | Mức chứng minh |
+|---|---|---|---|
+| MangaT `918c65f`, `mangat_store.py`, `mangat_continuation.py` | Knowledge theo chapter và provenance, ngữ cảnh sớm hơn, xưng hô theo hướng, ghép trang reference | **Adapted implementation.** P6 dùng SQLite độc lập, thêm cutoff trang trong nhóm, effective interval, edition, explicit approval và kiểm lại revision. P8 ghép trong cặp cha đã duyệt. [MangaT](https://github.com/TaiThanDen/MangaT) | Prototype upstream ở clone đã ghim. MMT kiểm logic synthetic, chưa đánh giá trên corpus thật. |
+| MangaT và Runtime `aded1be`, `mangat_rag.py`, `ballon_fill.py` | Ranking ngữ cảnh/mẫu văn phong và inpaint theo block | **Experimental.** Đo E5 hiện có sau bộ lọc causal, tách story context khỏi style bank. P9 đo crop của engine MMT. **Deferred** dùng source GPL trực tiếp. [MangaT Runtime](https://github.com/TaiThanDen/manga-translator-ui) | E5 thật trên ba truy vấn synthetic. Một candidate crop CPU làm xấu sai số screentone dù giảm công việc infer. |
+| MangaT Reader, library, Chrome companion | Quản lý thư viện, tiến độ đọc, bridge và dịch tab | **Deferred.** Reader/thư viện không thuộc workflow Photoshop hiện tại. Nguyên lý SQLite được dùng cho evidence P6. [MangaT](https://github.com/TaiThanDen/MangaT) | Tính năng/roadmap upstream theo clone, chưa benchmark đối đầu. |
+| Lilybeta `3f75b9b`, `vi_words.py`, `semantic_match.py`, `semantic_review.py` | Ghép lời và ngắt từ/cụm tiếng Việt | **Direct inheritance** có attribution MIT ở P4-A cho phần từ ghép và quy tắc ngắt. **Adapted implementation** ở P8, H0/P2 dùng revision và editor queue. [Lilybeta](https://github.com/surinatheworld/lilybeta) | P4-A 118/118 parity và 229/230 native lịch sử. P8 mới kiểm offline. |
+| Lilybeta `screentone.py`, `balloon_layout.py` | FFT xoay/tần số, texture, seam và nhiều thùy | **Experimental/Deferred.** Bộ R03 có cả tín hiệu FFT synthetic và đối chứng mất nét. Thiếu 20 crop screentone & 20 đối chứng thật có nhãn. Multi-lobe/fallback font cần native bounds trên bộ font Việt. | Giữ P4-A freeze cùng tiêu chuẩn P5. |
+| Lilyzono Web, quan sát 11/12 | Reader/Studio, pre-scan cả chương, sổ tay xưng hô, numbered image, TXT/DOCX/XLSX, model offline | **Adapted implementation.** Prototype phân loại pre-scan với evidence timeline, adapter loopback độc lập. **Existing MMT** đã có import và chữ editable qua Photoshop. **Deferred** Reader, Studio và tích hợp web. [Lilyzono](https://lilyzono.pages.dev/) | Xác minh affordance công khai. Chưa kiểm chất lượng, source và deployment nội bộ của Web. |
+| TypeR, MMT Vision và Export | Style import, OCR provenance, native Photoshop | **Existing MMT** với tích hợp style TypeR. **Independent MMT improvement** gồm H0, P1, P3, Output Integrity Gate và native effect trên group. | Bằng chứng native lịch sử theo từng gói và fixture. |
+| JVR v3, Qwen3, Tencent, IndexTeam | Ứng viên model local | **Experimental**, `MODEL_REQUIRED`. Hy-MT3 1.8B Q4_K_M được Tencent niêm yết Apache-2.0, 1,35 GB. Index-Translate 2B Q4_K_M ghi Apache-2.0, 1,31 GB. Base Qwen3-4B-Instruct-2507 có Apache-2.0. JVR v3 công bố checkpoint `c50ac2a`, 2.497.278.912 byte, SHA-256 `d2a6cf745cfa721a29bd0e0dc3b8e9a32015dc2a4575dddf0749a7d8b35198f6`, và kèm license upstream. Provenance dữ liệu fine-tune JVR chưa xác minh. [Hy-MT3](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) · [Index](https://huggingface.co/IndexTeam/Index-Translate-2B-GGUF) · [JVR](https://huggingface.co/surinatheworld/JVR-v3-Qwen3-4B-Manga-Ja-Vi-GGUF/commits/main) · [Qwen](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) | Đối chiếu model card và lịch sử, không tải weights. Dung lượng file không dự đoán RAM hoặc tốc độ M4. |
+
+Mốc nghiên cứu MangaT/Runtime/Lilybeta lấy từ clone ghim. Công cụ web chưa trả được SHA HEAD từ GitHub API ở lần kiểm này. Quyết định license balloon model của MMT tiếp tục **UNRESOLVED** cho thương mại và phân phối lại.
+
+
+## Bổ sung từ Release Candidate
+
+| Hạng mục | Cách đưa vào RC | Bằng chứng và giới hạn |
+|---|---|---|
+| Series Memory và timeline kiểu MangaT | Tiếp tục P6 SQLite tự triển khai, thêm công cụ editor giới hạn trên pack development | Xem ảnh, OCR, provenance, known-at và duyệt có revision. Demo chưa có fact duyệt. Story RAG và semantic ranking chưa nối vào production. |
+| Ghép reference từ MangaT/Lilybeta | Dùng matcher P8 hiện hữu để sinh hàng chờ read-only | Có candidate, unmatched, score, ambiguity và revision hai phía. Chờ corpus và nhãn thật. |
+| Pre-scan và local translation từ Lilyzono | Giữ pre-scan candidate offline và local adapter opt-in | Chưa có model đã đủ điều kiện chạy benchmark lần này. |
+| Quality guard, typesetting và clean MMT | Giữ P4-A và Output Integrity Gate nguyên bản | Snapshot, clean và replay synthetic xác minh được. Native PDF export timeout phiên RC; P5/P9 không promote. |

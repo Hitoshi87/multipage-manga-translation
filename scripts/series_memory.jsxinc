@@ -1,0 +1,223 @@
+/* Series Memory, using the project-scoped worker bridge. ExtendScript ES3. */
+var MTAMemory = (function () {
+    function open(project, initial, rpc, seriesName) {
+        var dlg = new Window('dialog', 'Series Memory · Beta');
+        dlg.orientation = 'column';
+        dlg.alignChildren = 'fill';
+        function line() { return dlg.add('group'); }
+        function field(group, label, value, width) {
+            group.add('statictext', undefined, label);
+            var input = group.add('edittext', undefined, value || '');
+            input.characters = width;
+            return input;
+        }
+        function button(group, label, callback) {
+            var item = group.add('button', undefined, label);
+            item.onClick = function () {
+                try { callback(); } catch (error) { hint.text = String(error.message || error); }
+            };
+            return item;
+        }
+        var files = line();
+        var binding = field(files, 'Binding', initial && initial.binding, 24);
+        if (!binding.text) binding.text = decodeURI(new File(project).name).replace(/\.json$/i, '') + '.memory.json';
+        var database = field(files, 'SQLite', initial && initial.database || 'series-memory.sqlite3', 24);
+        var scope = line();
+        var series = field(scope, 'Series ID', seriesName, 16);
+        var edition = field(scope, 'Edition', 'ja', 8);
+        var order = field(scope, 'Timeline', 'v1', 7);
+        var volume = field(scope, 'Tập', '1', 4);
+        var chapter = field(scope, 'Chương', '1', 4);
+        var origin = field(line(), 'Binding tập trước (cùng thư mục project)', '', 38);
+        var actions = line();
+        var storyRow = line();
+        storyRow.add('statictext', undefined, 'Story RAG');
+        var storyModes = ['off','exact','semantic'];
+        var storyMode = storyRow.add('dropdownlist', undefined, ['Tắt','Theo tên và cụm từ','Theo tên, cụm từ và E5 offline']);
+        storyMode.selection = initial && initial.story_mode==='semantic'?2:(initial && initial.story_mode==='exact'?1:0);
+        var query = field(line(), 'Tìm fact', '', 28);
+        var factList = dlg.add('dropdownlist', undefined, []);
+        var info = dlg.add('edittext', undefined, '', {readonly:true,multiline:true,scrolling:true});
+        info.preferredSize = [660, 90];
+        var sources = line();
+        var pageList = sources.add('dropdownlist', undefined, []);
+        var sourceList = sources.add('dropdownlist', undefined, []);
+        sourceList.preferredSize = [380, 25];
+        var evidenceRow = line();
+        var fields = line();
+        var kinds = ['character','alias','title','role','term','glossary','relationship','address','event','scene','chapter_summary'];
+        var kind = fields.add('dropdownlist', undefined, kinds);
+        kind.selection = 0;
+        var subject = field(fields, 'ID / thuật ngữ', '', 15);
+        var objectId = field(fields, 'ID đối thoại / bí danh JP', '', 15);
+        var value = field(line(), 'Giá trị đề xuất', '', 58);
+        var validity = line();
+        var known = field(validity, 'Biết từ', '', 10);
+        var starts = field(validity, 'Hiệu lực từ', '', 10);
+        var ends = field(validity, 'Hết hiệu lực', '', 10);
+        var editor = field(validity, 'Người duyệt', '', 15);
+        var decisions = line();
+        var footer = line();
+        var hint = dlg.add('statictext', undefined, 'Index và xác nhận OCR trước khi đăng ký. Mốc viết theo tập:chương:trang.', {multiline:true});
+        hint.preferredSize = [660, 36];
+        var snapshot = null, facts = [], pages = [], candidates = [], result, supporting = [];
+        function settings() {
+            var selected={binding:binding.text, database:database.text};
+            if(storyMode.selection.index>0)selected.story_mode=storyModes[storyMode.selection.index];
+            return selected;
+        }
+        function invoke(action, fields) {
+            var req = {operation:'translation_memory', action:action, project:project, settings:settings()};
+            for (var key in fields) if (fields.hasOwnProperty(key)) req[key] = fields[key];
+            return rpc(req);
+        }
+        function refill(data) {
+            snapshot = data;
+            series.text = data.scope.series; edition.text = data.scope.edition; order.text = data.scope.order_revision;
+            if(data.volume_chapter){volume.text=String(data.volume_chapter[0]);chapter.text=String(data.volume_chapter[1]);}
+            facts = data.facts; pages = data.pages;
+            factList.removeAll(); pageList.removeAll(); sourceList.removeAll();
+            for (var i=0;i<facts.length;i++) factList.add('item', facts[i].status+' · '+facts[i].kind+' · '+facts[i].subject);
+            for (var j=0;j<pages.length;j++) pageList.add('item', pages[j]);
+            if (pages.length) pageList.selection = 0;
+            candidates = [];
+            hint.text = 'Revision '+data.revision+' · '+data.source_count+' câu nguồn đã xác nhận · '+MJSON.stringify(data.counts);
+        }
+        function refresh() { refill(invoke('status',{query:query.text})); }
+        function register(create) {
+            supporting=[];evidenceNote.text='0 nguồn bổ sung';
+            refill(invoke('register',{series:series.text, edition:edition.text, order_revision:order.text,
+                volume:Number(volume.text), chapter:Number(chapter.text), create:create, import_binding:origin.text}));
+        }
+        function position(input, required) {
+            if (!input.text && !required) return null;
+            if (!/^\d+:\d+:\d+$/.test(input.text)) throw Error('Viết mốc theo tập:chương:trang');
+            var parts = input.text.split(':');
+            return [Number(parts[0]),Number(parts[1]),Number(parts[2])];
+        }
+        function selectedFact() {
+            if (!factList.selection) throw Error('Chọn một fact trước');
+            return facts[factList.selection.index];
+        }
+        function selectedSource() {
+            if (!sourceList.selection) throw Error('Chọn câu OCR đã xác nhận trước');
+            return candidates[sourceList.selection.index];
+        }
+        function operation() {
+            if (!snapshot || !/\S/.test(editor.text)) throw Error('Mở bộ nhớ và nhập tên người duyệt');
+            return {revision:snapshot.revision, editor:editor.text};
+        }
+        button(actions,'Tạo SQLite',function () { register(true); });
+        button(actions,'Đăng ký trang / nhập nguồn',function () { register(false); });
+        button(actions,'Mở / tải lại',refresh);
+        button(actions,'Kiểm tra',function () { var r=invoke('check',{}); hint.text=r.issues.join(', '); });
+        function copy(action) {
+            var name = prompt('Tên file backup trong cùng thư mục project', 'series-memory.backup.sqlite3');
+            if (name) { invoke(action,{copy_name:name}); refresh(); }
+        }
+        button(actions,'Backup',function () { copy('backup'); });
+        button(actions,'Restore vào SQLite mới',function () { copy('restore'); });
+        button(sources,'Tải OCR',function () {
+            if (!pageList.selection) throw Error('Chọn trang đã đăng ký');
+            candidates=invoke('sources',{page_id:pages[pageList.selection.index]});
+            sourceList.removeAll();
+            for (var i=0;i<candidates.length;i++) sourceList.add('item',candidates[i].region_id+' · '+candidates[i].text);
+            if (candidates.length) { sourceList.selection=0; sourceList.onChange(); }
+            else hint.text='Trang này chưa có OCR đã xác nhận. Xác nhận OCR rồi đăng ký lại.';
+        });
+        button(evidenceRow,'Thêm nguồn cho fact truyện',function(){
+            var row=selectedSource();
+            for(var i=0;i<supporting.length;i++)if(supporting[i].reference===row.reference)return;
+            if(supporting.length>=7)throw Error('Tối đa 7 nguồn bổ sung');
+            supporting.push({reference:row.reference,revision:row.revision});
+            evidenceNote.text=supporting.length+' nguồn bổ sung';
+        });
+        var evidenceNote=evidenceRow.add('statictext',undefined,'0 nguồn bổ sung');
+        button(evidenceRow,'Bỏ danh sách nguồn đã chọn',function(){supporting=[];evidenceNote.text='0 nguồn bổ sung';});
+        sourceList.onChange = function () {
+            if (!sourceList.selection) return;
+            var row=selectedSource();
+            info.text=row.page_id+' / '+row.region_id+'\n'+row.text+'\nOCR revision '+row.revision;
+            known.text=row.position.join(':');starts.text=known.text;ends.text='';
+        };
+        factList.onChange = function () {
+            if (!factList.selection) return;
+            var row=selectedFact();
+            info.text=row.status+' · '+row.kind+' · '+row.subject+' → '+row.object+
+                (row.story_source_count?' · '+row.story_source_count+' nguồn':'')+'\nNguồn '+row.source_ref+'\nOCR revision '+row.source_revision;
+            value.text=row.value;known.text=row.known_from;starts.text=row.valid_from;ends.text=row.valid_until || '';
+        };
+        button(decisions,'Đề xuất',function () {
+            var row=selectedSource(), req=operation();
+            req.source_ref=row.reference;req.source_revision=row.revision;req.kind=kind.selection.text;
+            req.subject=subject.text;req.object=objectId.text;req.value=value.text;
+            req.valid_from=position(starts,true);req.valid_until=position(ends,false);
+            if(req.kind==='event'||req.kind==='scene'||req.kind==='chapter_summary')req.supporting_sources=supporting;
+            invoke('propose',req);refresh();
+            supporting=[];evidenceNote.text='0 nguồn bổ sung';
+        });
+        button(decisions,'Sửa đề xuất',function () {
+            var req=operation();req.fact_id=selectedFact().id;req.value=value.text;
+            req.known_from=position(known,true);req.valid_from=position(starts,true);req.valid_until=position(ends,false);
+            invoke('edit',req);refresh();
+        });
+        function decide(action) {
+            var row=selectedFact(), req=operation();req.fact_id=row.id;
+            if (action==='approved' && !confirm('Xác nhận fact đã lưu cho '+row.subject+': '+row.value+'?')) return;
+            invoke(action,req);refresh();
+        }
+        button(decisions,'Duyệt',function () { decide('approved'); });
+        button(decisions,'Từ chối',function () { decide('rejected'); });
+        button(decisions,'Thu hồi',function () { decide('revoked'); });
+        function confirmRoles(row, speakerHint, addresseeHint, prescanRevision) {
+            var speaker=prompt('ID người nói. Để trống nếu chưa rõ.', speakerHint);
+            if (speaker===null) return;
+            var addressee=prompt('ID người nghe. Để trống nếu chưa rõ.', addresseeHint);
+            if (addressee===null) return;
+            var req=operation();
+            req.page_id=row.page_id;req.segment_id=row.segment_id;req.source_revision=row.source_revision || row.revision;
+            req.speaker=speaker;req.addressee=addressee;
+            if(prescanRevision){req.prescan_revision=prescanRevision;req.previous_roles=[row.speaker,row.addressee];}
+            invoke('roles',req);
+            hint.text='Đã ghi vai theo đúng OCR revision.';
+        }
+        button(decisions,'Xác nhận vai OCR',function () {confirmRoles(selectedSource(),'','',null);});
+        button(storyRow,'Pre-scan nhân vật…',function(){
+            var review=new Window('dialog','Pre-scan nhân vật');review.alignChildren='fill';
+            var list=review.add('listbox',undefined,[]);list.preferredSize=[660,180];
+            var detail=review.add('edittext',undefined,'',{readonly:true,multiline:true,scrolling:true});detail.preferredSize=[660,115];
+            var nav=review.add('group'), data, cursor=0;
+            function showBatch(){
+                data=invoke('prescan',{start:cursor});list.removeAll();
+                for(var i=0;i<data.rows.length;i++)list.add('item',data.rows[i].page_id+' / '+data.rows[i].region_id+'   '+data.rows[i].text.substring(0,55));
+                detail.text=data.page_count+' trang đã quét · '+data.rows.length+' câu có dấu hiệu.';
+                next.enabled=data.next_start!==null;
+            }
+            function suggested(role){return role&&role.id || '';}
+            list.onChange=function(){
+                if(!list.selection)return;
+                var row=data.rows[list.selection.index];
+                detail.text=row.text+'\nVai hiện tại: '+(row.speaker || 'chưa rõ')+' → '+(row.addressee || 'chưa rõ')+
+                    '\nDấu hiệu OCR và gợi ý chưa duyệt:\n'+MJSON.stringify(row.hints);
+            };
+            var next=button(nav,'Quét phần tiếp',function(){cursor=data.next_start;showBatch();});
+            button(nav,'Kiểm tra và xác nhận vai…',function(){
+                try {
+                    if(!list.selection)throw Error('Chọn một câu OCR để kiểm tra');
+                    var row=data.rows[list.selection.index];
+                    confirmRoles(row,row.speaker || suggested(row.hints.speaker),row.addressee || suggested(row.hints.addressee),data.revision);
+                    showBatch();
+                } catch(error) { detail.text=String(error.message || error); }
+            });
+            review.add('button',undefined,'Đóng',{name:'cancel'});
+            showBatch();review.show();
+        });
+        button(footer,'Bật cho lượt mới',function () { refresh();result=settings();dlg.close(1); });
+        button(footer,'Tắt',function () { result=false;dlg.close(1); });
+        footer.add('button',undefined,'Đóng',{name:'cancel'});
+        if (initial) try { refresh(); } catch(error) { hint.text=String(error.message || error); }
+        dlg.show();
+        return result;
+    }
+    return {open:open};
+})();

@@ -17,6 +17,9 @@ class SupervisorTest(unittest.TestCase):
         memory = patch.object(supervisor, 'system_free_percent', return_value=100)
         memory.start()
         self.addCleanup(memory.stop)
+        swap = patch.object(supervisor, 'system_swap_used_mib', return_value=None)
+        swap.start()
+        self.addCleanup(swap.stop)
         total = patch('manga_ai.hardware.total_physical_memory_bytes', return_value=32 * 1024**3)
         total.start()
         self.addCleanup(total.stop)
@@ -220,6 +223,33 @@ class SupervisorTest(unittest.TestCase):
                 self.assertEqual(launch.call_count,1)
                 restart.assert_not_called()
 
+    def test_apple_event_timeout_never_replays_a_started_or_acknowledged_export(self):
+        for mode in ('started', 'checkpoint_written', 'queued'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                job = self.make_job(tmp)
+                attempts = []
+
+                def attempt(app, wrapper, **kwargs):
+                    attempts.append(Path(wrapper))
+                    if mode != 'queued':
+                        kwargs['started'].touch()
+                    if mode == 'checkpoint_written' or len(attempts) == 2:
+                        write_json(Path(wrapper).with_suffix('.json'), {'state': 'complete'})
+                    return SimpleNamespace(stderr='execution error: AppleEvent timed out. (-1712)')
+
+                with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                        patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
+                        patch.object(supervisor, 'process_alive', return_value=True), \
+                        patch.object(supervisor, 'javascript_barrier', return_value=True) as barrier:
+                    if mode == 'started':
+                        with self.assertRaisesRegex(RuntimeError, 'biên nhận'):
+                            supervisor.run_job(job, sleep=lambda _: None)
+                    else:
+                        self.assertEqual(supervisor.run_job(job, sleep=lambda _: None)['state'], 'complete')
+                    self.assertEqual(len(attempts), 2 if mode == 'queued' else 1)
+                    self.assertEqual(attempts[0].with_suffix('.revoked').exists(), mode == 'queued')
+                    self.assertEqual(barrier.call_count, 1 if mode == 'queued' else 0)
+
     def test_crash_loop_is_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = self.make_job(tmp)
@@ -299,6 +329,7 @@ class SupervisorTest(unittest.TestCase):
 
             with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
                  patch.object(supervisor, 'physical_memory_limit_kib', return_value=5500000), \
+                 patch.object(supervisor, 'total_physical_memory_bytes', return_value=24 * 1024**3), \
                  patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
                  patch.object(supervisor, 'system_free_percent', return_value=50), \
                  patch.object(supervisor, 'process_alive', return_value=False), \
@@ -306,6 +337,31 @@ class SupervisorTest(unittest.TestCase):
                 result = supervisor.run_job(job, sleep=lambda _:None)
             self.assertEqual(attempts, [(4,1),(4,2),(2,1),(2,1),(2,1),(4,2)])
             self.assertEqual(result['state'],'complete')
+
+    def test_swap_pressure_lowers_next_batch_despite_free_ram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.make_job(tmp)
+            windows = []
+
+            def attempt(app, wrapper, **kwargs):
+                import re
+                text = Path(wrapper).read_text()
+                windows.append(tuple(int(re.search(key+r'=(\d+)', text)[1])
+                                     for key in ('MTA_SUPERVISED_BATCH_SIZE', 'MTA_SUPERVISED_MAX_BATCHES')))
+                i = len(windows)
+                write_json(Path(wrapper).with_suffix('.json'),
+                           {'state':'recycle','next_cursor':i*4} if i < 3 else {'state':'complete'})
+                return SimpleNamespace(stderr='', peak_rss_kib=800, min_system_free_percent=45,
+                                       swap_growth_mib=900 if i == 2 else 0)
+
+            with (patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')),
+                  patch.object(supervisor, 'total_physical_memory_bytes', return_value=16 * 1024**3),
+                  patch.object(supervisor, 'launch_attempt', side_effect=attempt),
+                  patch.object(supervisor, 'process_alive', return_value=False),
+                  patch.object(supervisor, 'start_photoshop', return_value=12)):
+                result = supervisor.run_job(job, sleep=lambda _: None)
+            self.assertEqual(windows, [(4, 1), (4, 2), (2, 1)])
+            self.assertEqual(result['peak_attempt_swap_growth_mib'], 900)
 
     def test_cancellation_before_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -525,6 +581,32 @@ vm.runInNewContext(source,ctx3);assert.strictEqual(opened,false);assert.deepStri
                                                    cancel=cancel,pid=11,pressure=pressure,memory_limit_kib=1000)
             self.assertTrue(pressure.exists())
             self.assertEqual(result.min_system_free_percent,15)
+
+    def test_swap_growth_signals_checkpoint_even_with_normal_rss(self):
+        class RunningProcess:
+            returncode = 0
+            checks = 0
+
+            def poll(self):
+                self.checks += 1
+                return None if self.checks <= 2 else 0
+
+            def communicate(self, timeout=None):
+                return '', ''
+
+        with tempfile.TemporaryDirectory() as tmp:
+            started, cancel, pressure = (Path(tmp)/n for n in ('started', 'cancel', 'pressure'))
+            started.touch()
+            with (patch.object(supervisor.subprocess, 'Popen', return_value=RunningProcess()),
+                  patch.object(supervisor, 'process_alive', return_value=True),
+                  patch.object(supervisor, 'process_rss_kib', return_value=100),
+                  patch.object(supervisor, 'system_swap_used_mib', side_effect=[1000, 1800]),
+                  patch.object(supervisor.time, 'monotonic', side_effect=[0, 0, 0, 11]),
+                  patch.object(supervisor.time, 'sleep')):
+                result = supervisor.launch_attempt('/Photoshop.app', '/wrapper.jsx', started=started,
+                                                   cancel=cancel, pid=11, pressure=pressure)
+            self.assertTrue(pressure.exists())
+            self.assertEqual(result.swap_growth_mib, 800)
 
     @unittest.skipIf(supervisor.fcntl is None, 'Requires POSIX file locking')
     def test_failed_restart_preserves_last_checkpoint_in_status(self):

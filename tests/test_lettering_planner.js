@@ -118,3 +118,38 @@ console.log('Page size cap PASS');
   });
   console.log('Text normalisation parity PASS ('+cases.length+' cases)');
 }
+
+// A stacked bubble has wide bodies separated by a narrow neck. The
+// editable layer can skip grid slots, but visible lines must stay in their body.
+{
+  const {planStackedLobes,shapeRectFits}=ctx.MTA;
+  const shape=count=>{
+    const height=count*112-42;
+    const rows=Array.from({length:height},(_,y)=>y%112<70?[y,0,130]:[y,58,72]);
+    return {rows,box:[0,0,130,height],center:[65,height/2]};
+  };
+  const options={min:26,max:26,leading:1.3};
+  const paragraphs=['Mời ông.', 'Cảm ơn.', 'Ngày mai?'];
+  for(const count of [2,3]){
+    const balloon=shape(count),text=paragraphs.slice(0,count);
+    const plan=planStackedLobes(balloon,text,unit,1,options);
+    assert(plan && plan.blocks.length===count);
+    const blocks=Array.from(plan.blocks);
+    assert(blocks.every((block,i)=>plan.lines.slice(block.start,block.start+block.count).join(' ')===text[i]));
+    assert(plan.lines.includes(''),'the constricted connector should have no printed line');
+    plan.lines.forEach((line,i)=>{
+      if(!line)return;
+      const y=plan.top+i*plan.lead,half=unit(line)*plan.size/2;
+      assert(shapeRectFits(balloon,plan.axis-half,y,plan.axis+half,y+plan.rh));
+    });
+  }
+  assert.strictEqual(planStackedLobes(shape(2),[paragraphs[0]],unit,1,options),null);
+  assert.strictEqual(planStackedLobes(shape(2),paragraphs,unit,1,options),null);
+  assert.strictEqual(planStackedLobes(shape(4),paragraphs,unit,1,options),null);
+  const disconnected=shape(2);
+  disconnected.rows=disconnected.rows.filter(row=>row[0]<70||row[0]>=112);
+  assert.strictEqual(planStackedLobes(disconnected,paragraphs.slice(0,2),unit,1,options),null);
+  assert.strictEqual(planStackedLobes(shape(2),paragraphs.slice(0,2),unit,1,{...options,lineCount:2}),null);
+  assert.strictEqual(planStackedLobes(ellipse(75,80,70,75),paragraphs.slice(0,2),unit,1,options),null);
+  console.log('Stacked balloon blocks preserve authored order and avoid the neck PASS');
+}

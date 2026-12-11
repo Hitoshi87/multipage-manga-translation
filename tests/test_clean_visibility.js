@@ -59,3 +59,30 @@ const context = {
 vm.createContext(context);
 vm.runInContext(owner + hide + build + '\nMTA.hideUncleanedText = hideUncleanedText; build(state, false, true, false);', context);
 assert.deepStrictEqual(Array.from(context.state.manualText), ['B001', 'B003']);
+
+const order = [];
+context.prepareClean = () => ({applied: [], skipped: []});
+context.MTA.saveCopy = (copy, folder, name, options, kind, files) => {
+    order.push('save');
+    files.pdf = '/out/page.pdf';
+    return {fsName: files.pdf};
+};
+context.MTA.writeCheckpoint = () => order.push('sidecar');
+context.MTA.verifyChapterOutput = (path, expected, width, height, editable) => {
+    order.push('reopen');
+    assert.strictEqual(path, '/out/page.pdf');
+    assert.strictEqual(expected.length, 0);
+    assert.deepStrictEqual([width, height, editable], [200, 400, true]);
+};
+context.File = function(path) { this.fsName = path; };
+context.MJSON = JSON;
+context.state = {
+    chapterIntegrity: true, mapping: [], data: {regions: []},
+    doc: {name: 'page.jpg', duplicate() {
+        return {width: {as: () => 200}, height: {as: () => 400},
+            layerSets: {add: () => ({})}, close() { order.push('close working copy'); }};
+    }},
+};
+vm.runInContext('build(state, false, true, false)', context);
+assert.deepStrictEqual(order, ['save', 'sidecar', 'close working copy', 'reopen']);
+assert.deepStrictEqual(Array.from(context.state.nativeVerified), ['pdf']);

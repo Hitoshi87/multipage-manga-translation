@@ -8,6 +8,7 @@ import re
 import unicodedata
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -114,7 +115,7 @@ def save_profile(path, profile):
                'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
-               'address_policy', 'dialogue_review', 'forbidden_terms')
+               'address_policy', 'dialogue_review', 'forbidden_terms', 'series_memory', 'local_stream', 'local_base_url', 'local_model', 'allow_cloud_fallback')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
@@ -135,6 +136,13 @@ def save_profile(path, profile):
         if state['profiles'] and field not in state['profiles'][-1]['values'] and field not in profile:
             defaults.pop(field)
     defaults.update(profile)
+    if 'series_memory' in defaults:
+        from .series_context import validate_setting
+        validate_setting(defaults['series_memory'])
+        if defaults['series_memory'] is False:
+            defaults.pop('series_memory')
+        elif defaults['series_memory'].get('story_mode') == 'off':
+            defaults['series_memory'] = {key: value for key, value in defaults['series_memory'].items() if key != 'story_mode'}
     if 'forbidden_terms' in defaults:
         from .dialogue import is_latin_name
         terms = defaults['forbidden_terms']
@@ -146,6 +154,21 @@ def save_profile(path, profile):
     compose(defaults)
     from .providers import PROVIDERS
     if defaults['provider_kind'] not in PROVIDERS:raise ValueError('Provider không được hỗ trợ')
+    kind = defaults['provider_kind']
+    if kind in {'local_openai_compatible', 'hybrid_openai_compatible'}:
+        from .local_provider import endpoint
+        endpoint(defaults['base_url'] if kind == 'local_openai_compatible' else defaults.get('local_base_url', ''))
+        if defaults['vision_mode'] != 'off' or type(defaults.get('local_stream', False)) is not bool:
+            raise ValueError('Local/Hybrid cần chế độ chỉ văn bản')
+    elif 'local_stream' in defaults:
+        raise ValueError('Local streaming requires a local provider')
+    hybrid_fields = {'local_base_url', 'local_model', 'allow_cloud_fallback'}
+    if kind == 'hybrid_openai_compatible':
+        if (not isinstance(defaults.get('local_model'), str) or not defaults['local_model'].strip()
+                or type(defaults.get('allow_cloud_fallback', False)) is not bool):
+            raise ValueError('Hybrid cần model local và lựa chọn cloud rõ ràng')
+    elif hybrid_fields.intersection(defaults):
+        raise ValueError('Cấu hình cloud fallback chỉ dành cho Hybrid')
     if defaults['vision_mode'] not in ('off','target_crop','page'):raise ValueError('Chế độ vision không hợp lệ')
     if not (1024 <= int(defaults['max_input_chars']) <= 1000000 and 0 <= int(defaults['context_segments']) <= 20):
         raise ValueError('Giới hạn context không hợp lệ')
@@ -164,9 +187,10 @@ def save_profile(path, profile):
         value=defaults[field]
         if value is not None and (type(value) not in (int,float) or not 0 <= value <= 100000):
             raise ValueError('Giá token không hợp lệ')
-    url = urlsplit(defaults['base_url'])
-    if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
-        raise ValueError('Base URL phải là HTTPS không chứa credential hoặc query')
+    if defaults['provider_kind'] != 'local_openai_compatible':
+        url = urlsplit(defaults['base_url'])
+        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError('Base URL phải là HTTPS không chứa credential hoặc query')
     rev = digest(defaults)
     if not state['profiles'] or state['profiles'][-1]['revision'] != rev:
         state['profiles'].append({'revision':rev, 'created_at':now(), 'values':defaults})
@@ -233,6 +257,7 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
                     _set_source_exclusion(segment, False)
                 if text != segment.get('jp'):segment.pop('ruby',None)
                 segment.pop('visual_ocr',None)
+                segment.pop('ocr_review',None)
                 segment.update(jp=text, source_revision=revision(text), source_status='verified' if verified else 'user_corrected',
                     source_provenance={'based_on':based_on,'status':'user_reviewed' if verified else 'unverified'})
                 if verified: segment['verified_at']=now()
@@ -324,7 +349,7 @@ def ocr_crop(path, segment_id, candidate=False, cancel=None):
             return envelope('ocr_review', 'review_required', {'segment_id':segment_id,
                 'crop':str(destination.resolve()), 'raw_ocr':segment.get('raw_ocr'),
                 'source':segment.get('jp'), 'source_status':segment.get('source_status'),
-                'ocr_evidence':segment.get('ocr_evidence'), 'candidate':suggestion,
+                'ocr_evidence':segment.get('ocr_evidence'), 'ocr_review':segment.get('ocr_review'), 'candidate':suggestion,
                 'candidate_origin':'baberu' if candidate else None})
     raise ValueError('Không tìm thấy segment')
 
@@ -349,17 +374,41 @@ def auto_ocr_page(path, page_id, cancel=None):
     from PIL import Image
     import numpy as np
     from ..baberu_ocr import read
+    from .. import ocr_refinement
     with Image.open(image_path) as image:
         if image.size!=(manifest['width'],manifest['height']):raise ValueError('Ảnh không khớp manifest')
         pixels=np.asarray(image.convert('RGB'))
-    regions={r['id']:r for r in manifest['regions']};suggestions={}
+    regions = {r['id']: r for r in manifest['regions']}
+    suggestions = {}
+    review = {}
+    languages = (manifest.get('lang') or '').split('+')
+    vertical_japanese = 'jpn_vert' in languages
+    japanese = vertical_japanese or 'jpn' in languages
+    evidence = None
+    evidence_checked = False
     for s in page['segments']:
         check_cancel(cancel)
         if s.get('source_status') in ('user_corrected','verified','excluded'):continue
         region=regions.get(s['region_id'])
         if not region or region['box']!=s['box']:raise ValueError('Vùng đã đổi; index lại')
-        x,y,w,h=region['box'];value=read(pixels[y:y+h,x:x+w], cancel=cancel).strip()
-        if value and value not in SENTINELS:suggestions[s['id']]=value
+        if region.get('ocr_status') == 'printed_text':
+            continue  # Indexing already kept the consensus reading as unreviewed.
+        x,y,w,h=region['box']
+        crop = pixels[y:y+h, x:x+w]
+        value = read(crop, cancel=cancel).strip()
+        if is_sentinel(value):
+            continue
+        if japanese and ocr_refinement.needs_evidence(value, region):
+            if not evidence_checked:
+                evidence = ocr_refinement.page_evidence(pixels)
+                evidence_checked = True
+            check_cancel(cancel)
+            value, finding = ocr_refinement.refine(value, region, crop, evidence,
+                                                   lambda image: read(image, cancel=cancel), vertical=vertical_japanese)
+            if finding:
+                review[s['id']] = finding
+                continue
+        suggestions[s['id']] = ocr_refinement.resolve_common_glyphs(value) if japanese else value
     check_cancel(cancel)
     if sha256_file(image_path)!=page.get('image_digest'):raise ValueError('Ảnh nguồn đã đổi trong khi OCR')
     latest=load(path);target=next(p for p in latest['pages'] if p['page_id']==page_id)
@@ -368,14 +417,21 @@ def auto_ocr_page(path, page_id, cancel=None):
     for s in target['segments']:
         previous=old.get(s['id'])
         if not previous or segment_version(s)!=segment_version(previous):raise ValueError('Nguồn đã thay đổi trong khi OCR')
+        if finding := review.get(s['id']):
+            s.pop('ruby', None)
+            s.pop('visual_ocr', None)
+            s.update(jp=None, source_revision=revision(''), source_status='blocked_source',
+                     ocr_review=finding, source_provenance={'based_on':'baberu','status':'needs_review'})
+            continue
         value=suggestions.get(s['id'])
         if value:
+            s.pop('ocr_review', None)
             if value!=s.get('jp'):
                 s.pop('ruby',None);s.pop('visual_ocr',None)
             s.update(jp=value,source_revision=revision(value),source_status='unreviewed',
                      source_provenance={'based_on':'baberu','status':'unverified'})
     target['baberu_auto_complete']=True;save(path,latest)
-    return envelope('ocr','review_required',{'page_id':page_id,'suggested':len(suggestions),'verified':False})
+    return envelope('ocr','review_required',{'page_id':page_id,'suggested':len(suggestions),'blocked_for_review':len(review),'verified':False})
 
 
 def visual_ocr_page(path, page_id, cancel=None):
@@ -408,6 +464,8 @@ def visual_ocr_reason(segment):
     """
     if segment.get('source_status') in ('verified', 'user_corrected', 'excluded'):
         return None
+    if (segment.get('ocr_review') or {}).get('reason') == 'no_text_evidence':
+        return 'no_text_evidence'
     jp = unicodedata.normalize('NFKC', segment.get('jp') or '').strip()
     raw = unicodedata.normalize('NFKC', segment.get('raw_ocr') or '').strip()
     if is_sentinel(jp):
@@ -751,11 +809,25 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
 
 
 def verify_page(manifest_path, snapshot_path):
-    import numpy as np
-    from ..engine import read_image
-    original = read_image(Path(manifest_path).parent / 'original.png')
-    snapshot = read_image(snapshot_path)
-    if original.shape != snapshot.shape or not np.array_equal(original, snapshot):
+    from PIL import Image, ImageChops
+
+    original_path = Path(manifest_path).parent / 'original.png'
+    with Image.open(original_path) as original, Image.open(snapshot_path) as snapshot:
+        rgb_pair = all(image.mode == 'RGB' and 'transparency' not in image.info and
+                       image.getexif().get(274, 1) == 1 for image in (original, snapshot))
+        if rgb_pair:
+            width, height = original.size
+            equal = original.size == snapshot.size
+            for top in range(0, height, 256):
+                if not equal:
+                    break
+                box = (0, top, width, min(height, top + 256))
+                equal = ImageChops.difference(original.crop(box), snapshot.crop(box)).getbbox() is None
+    if not rgb_pair:
+        import numpy as np
+        from ..engine import read_image
+        equal = np.array_equal(read_image(original_path), read_image(snapshot_path))
+    if not equal:
         raise ValueError('Trang đang mở không khớp ảnh đã scan; hãy dùng đúng trang hoặc scan lại')
     return envelope('verify_page', 'completed')
 
@@ -987,67 +1059,33 @@ def _apply_text_qa(rows, group, run, sources, positions, profile):
         if adjustments:
             existing = [w for w in existing if w.startswith('dialogue_') or w == 'address_terms_changed']
         else:
-            existing = [w for w in existing if w not in ('choppy_commas', 'ai_appositive', 'repeated_particle')]
+            existing = [w for w in existing if w not in ('honorific_left', 'choppy_commas', 'ai_appositive', 'repeated_particle')]
         warnings = qa_warnings(target['jp'], clean, forbidden_terms=terms, speaker=speaker,
-                               previous_text=previous_text, previous_speaker=previous_speaker)
+                               previous_text=previous_text, previous_speaker=previous_speaker, check_honorifics=strip_suffixes)
         if glossary_changed:
             warnings.append('glossary_leftover')
         if existing or warnings:
             row['_qa_warnings'] = list(dict.fromkeys(existing + warnings))
 
 
-def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
-    from .grouping import completed_before, payload_for_group, prior_readings, reading_order
+def _group_context(path, state, run, group, current, positions, profile, *, explain=False):
+    from .grouping import completed_before, payload_for_group, prior_readings
     from .ledger import causal_ledger
     from .prompts import LEDGER_OUTPUT, VISION_LABELS
-    from .qa import ledger_terms
-    state = load(path)
-    run = next((r for r in state['runs'] if r['id']==run_id),None)
-    if not run: raise ValueError('Không tìm thấy run')
-    group = next((g for g in run['groups'] if g['id']==group_id),None)
-    if not group: raise ValueError('Không tìm thấy nhóm')
-    previous_group = None
-    repaired_rows = {}
-    if rereview_only:
-        if group['status'] != 'completed' or dialogue_review_status(group) not in REREVIEW_STATUSES:
-            raise ValueError('Nhóm không có lượt rà lỗi hoặc bị bỏ qua')
-        if any(row.get('status') == 'human_approved' or row.get('lettering_status') == 'human_approved'
-               or any(edit.get('reason') not in ('slip_retry', 'quote_retry') for edit in row.get('history', []))
-               for row in group['results']):
-            raise ValueError('Nhóm đã có bản dịch được chỉnh sửa hoặc duyệt')
-        repaired_rows = {row['id']: row for row in group['results'] if row.get('history')}
-        previous_group = group
-        group = {**group, 'status': 'pending'}
-    elif group['status']=='completed':
-        return envelope('translation','completed',group,job_id=run_id)
-    if not run.get('compiled_system'):
-        raise ValueError('Lượt cũ chưa lưu prompt; tạo lượt dịch mới để giữ đúng provenance')
-    profile_record = effective_profile(state, run)
-    profile = profile_record['values']
-    if rereview_only and (run.get('translation_quality_version', 0) < 4 or
-                          not profile.get('dialogue_review') or profile_record['revision'] != run['profile_revision']):
-        raise ValueError('Lượt dịch hoặc profile không hỗ trợ rà lại từ bản nháp đã lưu')
-    current, positions = reading_order(state)
-    if not _group_sources_current(group, current, allow_excluded_targets=rereview_only):
-        raise ValueError('Nguồn đã thay đổi; tạo run mới')
-    if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
-    refreshed = refresh_stream_profile(run, profile_record)
-    revision = run['profile_revision']
-    prompt_revision = run['compiled_system_revision']
+
     payload=payload_for_group({**group, 'context': _dialogue_context(group['context'], current)})
     mode=profile.get('vision_mode','off')
-    call_profile=profile
+    plan = None
     def fits(candidate):
         return len(run['compiled_system'])+len(json.dumps(candidate,ensure_ascii=False)) <= int(profile.get('max_input_chars',24000))
 
     if not fits(payload):
         raise ValueError('Payload dịch vượt giới hạn ký tự; giảm độ dài profile hoặc kích thước nhóm')
     if mode!='off':
-        from .vision import image_plan,public_plan,image_parts
+        from .vision import image_plan, public_plan
         plan=image_plan(state,group,mode);payload['image_context']=public_plan(plan)
         if not fits(payload):
             raise ValueError('Payload vision vượt giới hạn ký tự; giảm nhóm')
-        call_profile={**profile,'_vision_images':image_parts(plan)}
     # Older projects retain their compiled prompt while gaining the request
     # instructions for the new optional output and image annotations.
     legacy_guidance = {}
@@ -1091,6 +1129,108 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             if fits(trial):
                 selected=[item]+selected
         if selected:payload['dialogue_memory']=selected
+    memory_settings = profile.get('series_memory') if run.get('translation_quality_version', 0) >= 4 else None
+    memory_snapshot = None
+    story_inspection = None
+    if memory_settings:
+        from . import series_context
+        memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load, explain=explain)
+        if memory_snapshot is not None:
+            memory = memory_snapshot[0]
+            series_context.add_context(payload, memory['facts'], fits)
+            if 'story' in memory:
+                from .story_retrieval import add
+                story_inspection = add(payload, memory['story'], memory['story_targets'], fits,
+                                       semantic=memory_settings.get('story_mode') == 'semantic')
+    return payload, plan, selected_terms, memory_settings, memory_snapshot, story_inspection
+
+
+def preview_group(path, run_id, group_id, *, semantic_terms=False):
+    """Build the pending Draft context without dispatching or persisting it."""
+    from .grouping import reading_order
+    state = load(path)
+    run = next((row for row in state['runs'] if row['id'] == run_id), None)
+    group = next((row for row in run['groups'] if row['id'] == group_id), None) if run else None
+    if not group or not run.get('compiled_system'):
+        raise ValueError('Không tìm thấy nhóm hoặc prompt snapshot')
+    profile_record = effective_profile(state, run)
+    profile = profile_record['values']
+    current, positions = reading_order(state)
+    if not _group_sources_current(group, current, allow_excluded_targets=group['status'] == 'completed'):
+        raise ValueError('Nguồn đã thay đổi; tạo run mới')
+    refresh_stream_profile(run, profile_record)
+    payload, _, _, settings, snapshot, story = _group_context(path, state, run, group, current, positions, profile,
+                                                              explain=True)
+    memory = {'status': 'off' if not settings else 'fallback'}
+    if snapshot is not None:
+        selected = payload.get('series_memory', {}).get('facts', [])
+        inspection = snapshot[0]['inspection']
+        memory = {'status': 'ready', 'revision': snapshot[0]['revision'],
+                  'selected': len(selected), 'eligible': len(snapshot[0]['facts']),
+                  'over_input_budget': len(snapshot[0]['facts']) - len(selected),
+                  'over_fact_limit': inspection['over_fact_limit'],
+                  'conflicting_matches': inspection['conflicting_matches'],
+                  'included_evidence': {fact['id']: inspection['provenance'][fact['id']] for fact in selected}}
+    result = {'system': run['compiled_system'], 'payload': payload,
+            'input_chars': len(run['compiled_system']) + len(json.dumps(payload, ensure_ascii=False)),
+            'max_input_chars': int(profile.get('max_input_chars', 24000)),
+            'omitted_context_count': group.get('omitted_context_count', 0), 'memory': memory,
+            'historical_group': group['status'] == 'completed'}
+    if semantic_terms:
+        from .series_context import suggest_terms
+        result['semantic_terms'] = suggest_terms(path, settings, group, current, load)
+    if story is not None:
+        result['story_rag'] = story
+    return result
+
+
+def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
+    from .grouping import prior_readings, reading_order
+    from .ledger import causal_ledger
+    from .qa import ledger_terms
+    state = load(path)
+    run = next((r for r in state['runs'] if r['id']==run_id),None)
+    if not run: raise ValueError('Không tìm thấy run')
+    group = next((g for g in run['groups'] if g['id']==group_id),None)
+    if not group: raise ValueError('Không tìm thấy nhóm')
+    previous_group = None
+    repaired_rows = {}
+    if rereview_only:
+        if group['status'] != 'completed' or dialogue_review_status(group) not in REREVIEW_STATUSES:
+            raise ValueError('Nhóm không có lượt rà lỗi hoặc bị bỏ qua')
+        if any(row.get('status') == 'human_approved' or row.get('lettering_status') == 'human_approved'
+               or any(edit.get('reason') not in ('slip_retry', 'quote_retry') for edit in row.get('history', []))
+               for row in group['results']):
+            raise ValueError('Nhóm đã có bản dịch được chỉnh sửa hoặc duyệt')
+        repaired_rows = {row['id']: row for row in group['results'] if row.get('history')}
+        previous_group = group
+        group = {**group, 'status': 'pending'}
+    elif group['status']=='completed':
+        return envelope('translation','completed',group,job_id=run_id)
+    if not run.get('compiled_system'):
+        raise ValueError('Lượt cũ chưa lưu prompt; tạo lượt dịch mới để giữ đúng provenance')
+    profile_record = effective_profile(state, run)
+    profile = profile_record['values']
+    if rereview_only and (run.get('translation_quality_version', 0) < 4 or
+                          not profile.get('dialogue_review') or profile_record['revision'] != run['profile_revision']):
+        raise ValueError('Lượt dịch hoặc profile không hỗ trợ rà lại từ bản nháp đã lưu')
+    current, positions = reading_order(state)
+    if not _group_sources_current(group, current, allow_excluded_targets=rereview_only):
+        raise ValueError('Nguồn đã thay đổi; tạo run mới')
+    if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
+    refreshed = refresh_stream_profile(run, profile_record)
+    revision = run['profile_revision']
+    prompt_revision = run['compiled_system_revision']
+    payload, plan, selected_terms, memory_settings, memory_snapshot, story = _group_context(
+        path, state, run, group, current, positions, profile)
+    mode = profile.get('vision_mode', 'off')
+    call_profile = profile
+    if plan is not None:
+        from .vision import image_parts
+        call_profile = {**profile, '_vision_images': image_parts(plan)}
+    hybrid = profile.get('provider_kind') == 'hybrid_openai_compatible'
+    if cancel and (hybrid or profile.get('provider_kind') == 'local_openai_compatible'):
+        call_profile = {**call_profile, '_local_cancel': cancel}
     if refreshed:
         save(path, state)
     meta = None
@@ -1100,9 +1240,19 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         started_draft=time.monotonic()
         cached=None
         try:
+            if hybrid:
+                from .providers import select_hybrid
+                call_profile = select_hybrid(call_profile)
             if run.get('translation_quality_version',0)>=4:
                 from .bilingual import cached_draft,save_draft
-                draft_signature=digest({'profile':profile,'system':run['compiled_system'],'payload':payload})
+                signature = {'profile': profile, 'system': run['compiled_system'], 'payload': payload}
+                if hybrid:
+                    signature['selected_provider'] = [call_profile['provider_kind'], call_profile['base_url'],
+                                                      call_profile['model']]
+                if memory_snapshot is not None:
+                    snapshot, binding_digest, evidence_revisions = memory_snapshot
+                    signature['series_memory_revision'] = [snapshot['revision'], binding_digest, evidence_revisions]
+                draft_signature = digest(signature)
                 cached=cached_draft(path,run,group,draft_signature)
             if cached:
                 raw,meta=cached['raw_response'],cached['metadata']
@@ -1113,10 +1263,17 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         finally:
             stage_seconds['draft_seconds'] = 0 if rereview_only else time.monotonic()-started_draft
         notes = []
-        rows = validate_response(raw,group['targets'],notes=notes)
+        rows = validate_response(raw, group['targets'], notes=notes, check_honorifics=profile.get('strip_honorifics', True))
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
         meta.update(stage_seconds)
+        if memory_settings:
+            meta['series_memory'] = {'status': 'fallback' if memory_snapshot is None else 'resolved',
+                                     'fact_count': len(payload.get('series_memory', {}).get('facts', []))}
+            if memory_snapshot is not None:
+                meta['series_memory']['revision'] = memory_snapshot[0]['revision']
+        if story is not None:
+            meta['story_rag'] = {key: story[key] for key in ('status', 'selected')}
         if rereview_only:
             # Retain the first draft's cost in the original attempt.
             meta.pop('usage', None)
@@ -1207,11 +1364,13 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             current_readings = prior_readings(latest, run, group)
             if any(reading not in current_readings for reading in payload['prior_readings']):
                 raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
-        attempt = {'at': now(), 'status': 'completed', **meta, 'model_requested': profile['model'],
-                   'provider': profile['base_url'], 'profile_revision': revision,
+        attempt = {'at': now(), 'status': 'completed', **meta, 'model_requested': call_profile['model'],
+                   'provider': call_profile['base_url'], 'profile_revision': revision,
                    'prompt_revision': prompt_revision, 'output_valid': True}
         usage=meta.get('usage') or {}
-        if meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
+        if hybrid:
+            attempt['backend'] = call_profile['provider_kind']
+        if call_profile.get('provider_kind') != 'local_openai_compatible' and meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
             attempt['estimated_cost']=(usage['prompt_tokens']*profile['input_price_per_million']+usage['completion_tokens']*profile['output_price_per_million'])/1000000
         group['attempts'].append(attempt)
         if rereview_only and review_meta['status'] != 'completed':
@@ -1247,7 +1406,12 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         elif rereview_only:
             group.pop('causal_ledger', None)
         group['status']='completed'
-        save(path,latest)
+        memory_guard = nullcontext()
+        if memory_snapshot is not None:
+            from .series_context import publish
+            memory_guard = publish(path, memory_settings, memory_snapshot, group, revisions, load)
+        with memory_guard:
+            save(path, latest)
         if run.get('translation_quality_version',0)>=4:
             try:
                 from .bilingual import archive
@@ -1271,8 +1435,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             if str(exc) == 'Invalid translation JSON' and isinstance(raw, str):
                 # Keep bounded evidence of a malformed provider response so a
                 # resumed run can be diagnosed without repeating paid requests.
-                failure_meta = {**failure_meta, 'response_excerpt': _provider_diagnostic(profile, raw, 1000)}
-            failure = {'at':now(),'status':'failed','error':_provider_diagnostic(profile, exc, 300),
+                failure_meta = {**failure_meta, 'response_excerpt': _provider_diagnostic(call_profile, raw, 1000)}
+            failure = {'at':now(),'status':'failed','error':_provider_diagnostic(call_profile, exc, 300),
                        'output_valid':False, **failure_meta, 'profile_revision':revision, 'prompt_revision':prompt_revision}
             if current_run['profile_revision'] == revision:
                 target['status'] = 'failed'
@@ -1284,6 +1448,9 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
 
 
 def _provider_diagnostic(profile, value, limit):
+    if profile.get('provider_kind') in {'local_openai_compatible', 'hybrid_openai_compatible'}:
+        from .providers import redact_diagnostic
+        return redact_diagnostic(value)[:limit]
     from .providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
     key, _ = find_key(profile.get('key_env', DEFAULT_KEY_ENV))
     return redact_diagnostic(value, key)[:limit]
@@ -1381,7 +1548,7 @@ def repair_slip_group(path,run_id,group_id,cancel=None):
     if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
     before=digest(group['results'])
     raw,meta=call_provider({**profile,'_vision_images':image_parts(plan)},system,payload)
-    proposals=validate_response(raw,chosen)
+    proposals=validate_response(raw, chosen, check_honorifics=profile.get('strip_honorifics', True))
     if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
     if any(sha256_file(x['image_path'])!=x['image_sha256'] for x in plan):raise ValueError('Ảnh đã đổi trong khi dịch')
     latest=load(path);current={s['id']:s for p in latest['pages'] for s in p['segments']}
@@ -1450,7 +1617,7 @@ def repair_quote_group(path,run_id,group_id,cancel=None):
         raise ValueError('Nhóm sửa xưng hô vượt giới hạn đầu vào')
     before=digest(group['results']);meta=None
     try:
-        raw,meta=call_provider(call_profile,system,payload);proposals=validate_response(raw,chosen)
+        raw,meta=call_provider(call_profile,system,payload);proposals=validate_response(raw, chosen, check_honorifics=profile.get('strip_honorifics', True))
         if cancel and Path(cancel).exists():raise ValueError('Đã hủy')
         if any(sha256_file(x['image_path'])!=x['image_sha256'] for x in plan):raise ValueError('Ảnh đã đổi trong khi dịch')
         latest=load(path);current={s['id']:s for p in latest['pages'] for s in p['segments']}

@@ -4,7 +4,7 @@ import re
 import unicodedata
 from collections import Counter
 
-from .dialogue import forbidden_matches
+from .dialogue import forbidden_matches, strip_honorifics
 
 PLACEHOLDER = re.compile(r'\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|%\([^)]+\)[a-zA-Z]|%[0-9]*\$?[sdif]|<[^<>]+>')
 JAPANESE = re.compile(r'[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]')
@@ -57,7 +57,7 @@ def ledger_terms(notes, targets, rows):
     return list(terms.values())
 
 
-def validate_response(raw, targets, *, notes=None):
+def validate_response(raw, targets, *, notes=None, check_honorifics=True):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError('Empty translation response')
     cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip())
@@ -121,7 +121,7 @@ def validate_response(raw, targets, *, notes=None):
                 for flag in ('ocr_suspect','needs_review'):
                     if flag not in row['flags']:row['flags'].append(flag)
     for target, row in zip(targets, rows):
-        warnings = qa_warnings(target['jp'], row['vi'])
+        warnings = qa_warnings(target['jp'], row['vi'], check_honorifics=check_honorifics)
         if warnings:
             row['_qa_warnings'] = warnings
             if 'japanese_left' in warnings and 'needs_review' not in row['flags']:
@@ -142,7 +142,8 @@ def _choppy_commas(text):
     return False
 
 
-def qa_warnings(source, text, *, forbidden_terms=(), previous_text='', speaker=None, previous_speaker=None):
+def qa_warnings(source, text, *, forbidden_terms=(), previous_text='', speaker=None, previous_speaker=None,
+                check_honorifics=True):
     """Deterministic hints for review; they do not judge translation quality."""
     result = []
     if JAPANESE.search(text):
@@ -162,6 +163,8 @@ def qa_warnings(source, text, *, forbidden_terms=(), previous_text='', speaker=N
             result.append('leading_ellipsis')
         if len(re.findall(r'\u2026|\.{3}', text)) > 1:
             result.append('ellipsis_heavy')
+    if check_honorifics and strip_honorifics(text)[1]:
+        result.append('honorific_left')
     if _choppy_commas(text):
         result.append('choppy_commas')
     if AI_APPOSITIVE.search(text):

@@ -193,7 +193,13 @@ def configure_worker_session_options(options):
 def create_session(ort, model_path, options, model):
     if options is None:
         options = ort.SessionOptions()
-    configure_worker_session_options(options)
+    if model == 'lama' and is_low_memory_machine(20):
+        # LaMa runs variable-sized crops. Keep its original CPU thread cap
+        # and release scratch allocations between crops on memory-limited hosts.
+        cap = 4 if performance_thread_count() else 2
+        configure_low_memory_session_options(options, max_threads=cap)
+    else:
+        configure_worker_session_options(options)
     selected=select_providers(platform.system(),platform.machine(),ort.get_available_providers(),model,os.environ.get('MANGA_ACCEL','auto').lower())
     if any((p[0] if isinstance(p,tuple) else p)=='CUDAExecutionProvider' for p in selected):
         _preload_cuda_libs()

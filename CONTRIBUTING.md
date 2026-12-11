@@ -29,3 +29,17 @@ Xem [engine API](manga_ai/engines/README.md), [data contracts](docs/architecture
 Tạo package mới bằng `python scripts/build_source_bundle.py --out work/releases/source`. Folder đích phải chưa tồn tại; đi kèm ZIP và manifest SHA-256. Chạy tests ngay trong bản export để bắt thiếu file/dependency.
 
 Không commit weights, manga, PSD, credentials, model compile cache hoặc đường dẫn riêng của máy. Gắn revision/hash/notice cho model mới; inference không tự tải hoặc thực thi model code.
+
+
+### Manifest source release
+
+`scripts/source_bundle_files.txt` liệt kê từng member theo đường dẫn POSIX tương đối.
+Thêm file phát hành phải cập nhật manifest và kiểm cả từ ZIP giải nén. File được liệt kê mà thiếu,
+symlink hay sai hash split sẽ làm export thất bại. Dùng checkout của revision đã duyệt khi build chính thức.
+`tools/eval_pages.json` là policy runtime của P2. Danh sách bổ sung chỉ mở rộng phạm vi loại trừ.
+
+Bộ release chạy cả test và tool portable `test_translation_rereview_failed.py` / `tools/rereview_failed.py`.
+Hai suite `test_translation_eval_gold.py` và `test_translation_style_bank.py` thuộc workflow
+benchmark The Chef trong repo dev, đi cùng `tools/eval_gold.py`, `tools/build_style_bank.py`,
+catalog và edit job cục bộ. CI trong repo vẫn discover và chạy cả hai suite. Phase 1B cũng là công cụ
+đánh giá riêng. Bộ release chỉ mang ảnh demo kiểm thử tổng hợp và các fixture portable được liệt kê.

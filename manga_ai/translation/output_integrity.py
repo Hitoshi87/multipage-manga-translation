@@ -28,6 +28,75 @@ def _sidecar(path):
     return path.with_name(path.name + '.lettering.json')
 
 
+def _members(paths):
+    return [*paths.values(), *(_sidecar(paths[fmt]) for fmt in ('pdf', 'psd') if fmt in paths)]
+
+
+def _pending_dir(output, page_id):
+    return output / ('.mmt-publish-' + service.digest(page_id)[:32])
+
+
+def _sync_directory(path):
+    if os.name != 'nt':
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _discard_pending(pending, paths):
+    allowed = {path.name for path in _members(paths)} | {'ready.json'}
+    entries = list(pending.iterdir())
+    # An interrupted atomic JSON write may have left its temporary file.
+    if any(p.is_symlink() or not p.is_file() or
+           (p.name not in allowed and not p.name.startswith('.json-')) for p in entries):
+        raise ValueError('Thư mục xuất dở có nội dung không xác định')
+    # Remove the ready marker first. If cleanup is interrupted, inspect can
+    # still verify a complete set of final files without consulting it.
+    (pending / 'ready.json').unlink(missing_ok=True)
+    for file in entries:
+        file.unlink(missing_ok=True)
+    pending.rmdir()
+
+
+def _finish_pending(pending, paths, revision, required):
+    if pending.is_symlink() or not pending.is_dir():
+        raise ValueError('Thư mục xuất dở không hợp lệ')
+    ready = pending / 'ready.json'
+    if (ready.is_symlink() or read_json(ready) !=
+            {'version': 1, 'revision': revision, 'formats': sorted(paths)}):
+        raise ValueError('Nguồn, mapping hoặc cấu hình của lượt xuất dở đã đổi')
+    copies = {fmt: pending / path.name for fmt, path in paths.items()}
+    _inspect_files(copies, revision, required)
+    pairs = [(pending / target.name, target) for target in _members(paths)]
+    missing = []
+    for source, target in pairs:
+        if not target.exists() and not target.is_symlink():
+            missing.append((source, target))
+        elif target.is_symlink() or not os.path.samestat(source.stat(), target.stat(follow_symlinks=False)):
+            raise ValueError('Output đã tồn tại và không thuộc lượt xuất dở; giữ nguyên để đối soát')
+    linked = []
+    try:
+        for source, target in missing:
+            os.link(source, target)
+            linked.append((source, target))
+        files = _inspect_files(paths, revision, required)
+        _sync_directory(pending.parent)
+    except OSError:
+        for source, target in reversed(linked):
+            if target.exists() and os.path.samestat(source.stat(), target.stat(follow_symlinks=False)):
+                target.unlink()
+        raise
+    # The public files have been verified. Failure while tidying private
+    # copies must not turn a completed export into one requiring review.
+    try:
+        _discard_pending(pending, paths)
+    except (OSError, ValueError):
+        pass
+    return files
+
+
 def _chapter_dir(request):
     # The chapter project and its checkpoint/output are siblings.
     return Path(request['project']).resolve().parent
@@ -108,19 +177,45 @@ def _inspect_files(paths, revision, required):
 
 
 def inspect(request):
-    paths = _paths(_chapter_dir(request), request['page_id'], _formats(request['render']))
+    output = _chapter_dir(request)
+    paths = _paths(output, request['page_id'], _formats(request['render']))
+    pending = _pending_dir(output, request['page_id'])
     # Legacy/current outputs at other formats or paths are still protected.
-    aliases = _paths(_chapter_dir(request), request['page_id'], ['pdf', 'psd', 'jpg', 'png'])
+    aliases = _paths(output, request['page_id'], ['pdf', 'psd', 'jpg', 'png'])
     present = any(path.exists() or path.is_symlink() or _sidecar(path).exists()
                   or _sidecar(path).is_symlink() for path in aliases.values())
     try:
         page, revision = _current(request)
         if not _complete_mapping(page):
             return {'state': 'attention' if present else 'incomplete', 'reason': 'mapping_incomplete'}
+        required = page['required_regions']
         if present:
-            files = _inspect_files(paths, revision, page['required_regions'])
+            try:
+                files = _inspect_files(paths, revision, required)
+            except (OSError, ValueError):
+                if not (pending / 'ready.json').is_file():
+                    raise
+                files = _finish_pending(pending, paths, revision, required)
+            else:
+                if not pending.is_symlink() and pending.is_dir():
+                    try:
+                        if (pending / 'ready.json').is_file():
+                            _finish_pending(pending, paths, revision, required)
+                        else:
+                            _discard_pending(pending, paths)
+                    except (OSError, ValueError):
+                        pass
+        elif pending.is_symlink():
+            raise ValueError('Thư mục xuất dở không hợp lệ')
+        elif (pending / 'ready.json').is_file():
+            files = _finish_pending(pending, paths, revision, required)
+        else:
+            files = None
+            if pending.exists():
+                _discard_pending(pending, paths)
+        if files is not None:
             return {'state': 'verified', 'revision': revision, 'files': files,
-                    'required': len(page['required_regions']), 'manifest': page['manifest'],
+                    'required': len(required), 'manifest': page['manifest'],
                     'review': page.get('review', [])}
     except (OSError, ValueError, TypeError) as exc:
         return {'state': 'attention', 'reason': str(exc)}
@@ -146,7 +241,6 @@ def publish(request):
         if path.is_symlink() or not path.stat().st_size or not path.is_file():
             raise ValueError('File stage không hợp lệ: ' + fmt)
         hashes[fmt] = sha256_file(path)
-    staged_pairs = list(zip(staged.values(), paths.values()))
     for fmt in ('pdf', 'psd'):
         if fmt not in paths:
             continue
@@ -160,23 +254,26 @@ def publish(request):
         payload['integrity'] = {'version': 1, 'revision': revision, 'files': hashes,
                                 'sidecar': service.digest(payload)}
         write_json(path, payload)
-        staged_pairs.append((path, _sidecar(paths[fmt])))
-    if any(target.exists() or target.is_symlink() for _, target in staged_pairs):
+    if any(target.exists() or target.is_symlink() for target in _members(paths)):
         raise ValueError('Output đã tồn tại; giữ nguyên để đối soát')
-    # Publish without replacing any existing file, even if it appeared after
-    # the precheck. A crash before the last receipt leaves a conflict to review.
-    linked = []
-    try:
-        for source, destination in staged_pairs:
-            os.link(source, destination)
-            linked.append((source, destination))
-    except OSError:
-        for source, destination in reversed(linked):
-            if destination.exists() and os.path.samestat(source.stat(), destination.stat(follow_symlinks=False)):
-                destination.unlink()
-        raise
-    return {'state': 'verified', 'revision': revision,
-            'files': _inspect_files(paths, revision, required)}
+    pending = _pending_dir(output, request['page_id'])
+    if pending.is_symlink():
+        raise ValueError('Thư mục xuất dở không hợp lệ')
+    if not (pending / 'ready.json').is_file():
+        # The Photoshop stage may be deleted as soon as its RPC fails.
+        # Keep independent hard links until every public artifact is durable.
+        if pending.exists():
+            _discard_pending(pending, paths)
+        pending.mkdir()
+        sync_mode = 'rb+' if os.name == 'nt' else 'rb'
+        for source in _members(staged):
+            with source.open(sync_mode) as stream:
+                os.fsync(stream.fileno())
+            os.link(source, pending / source.name)
+        write_json(pending / 'ready.json', {'version': 1, 'revision': revision, 'formats': sorted(paths)})
+        _sync_directory(pending)
+        _sync_directory(output)
+    return {'state': 'verified', 'revision': revision, 'files': _finish_pending(pending, paths, revision, required)}
 
 
 def checkpoint(request):
@@ -196,4 +293,5 @@ def checkpoint(request):
             if isinstance(previous, dict) and previous.get('project') == data['project']:
                 write_json(path.with_name(path.name + '.bak'), previous)
     write_json(path, data)
+    _sync_directory(path.parent)
     return {'path': str(path)}

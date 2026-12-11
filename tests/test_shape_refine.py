@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from manga_ai.shape_refine import attach_refined_shapes, refine_shape
+from manga_ai.shape_refine import attach_refined_shapes, cleaned_gray, refine_shape
 from manga_ai.clean_layers import protect_opaque_balloons
 
 
@@ -33,6 +33,22 @@ def mask_rows(box, shift_right_cut=0, inset=12):
 
 
 class ShapeRefineTests(unittest.TestCase):
+    def test_row_banded_blending_matches_full_page_with_partial_alpha(self):
+        rng = np.random.default_rng(51)
+        rgb = rng.integers(0, 256, (271, 121, 3), dtype=np.uint8)
+        rgba = rng.integers(0, 256, (271, 121, 4), dtype=np.uint8)
+        rgba[0, :, 3] = 0
+        rgba[-1, :, 3] = 255
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.fromarray(rgb).save(root/'original.png')
+            Image.fromarray(rgba).save(root/'overlay.png')
+            observed = cleaned_gray(root/'original.png', root/'overlay.png')
+        alpha = rgba[:, :, 3:4].astype(np.float32) / 255
+        full = rgb.astype(np.float32) * (1 - alpha) + rgba[:, :, :3].astype(np.float32) * alpha
+        expected = cv2.cvtColor(np.clip(full, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+        np.testing.assert_array_equal(observed, expected)
+
     def test_pale_artwork_leak_is_not_a_white_balloon(self):
         gray=np.full((400,500),210,np.uint8)
         cv2.ellipse(gray,(280,200),(120,140),0,0,360,255,-1)

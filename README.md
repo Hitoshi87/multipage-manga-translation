@@ -2,6 +2,8 @@
 
 **MangaTypesetter Lite · Engine 1107** — công cụ local chạy trong Photoshop: nhận diện bong bóng/chữ, OCR, clean, ghép bản dịch và xuất PSD giữ layer.
 
+[Bản chính thức V6.0.0 trên GitHub](https://github.com/Hitoshi87/multipage-manga-translation/releases/tag/v6.0.0) · [Thay đổi, lỗi còn lại và kế hoạch cải thiện](CHANGELOG.md#mmt-v600--2026-12-11)
+
 ```
 ảnh gốc → nhận diện & OCR → duyệt vùng → clean → typeset → PSD / PDF / JPEG
 ```
@@ -10,7 +12,7 @@ Bạn có thể cung cấp bản dịch hoặc thử tính năng dịch AI tùy 
 
 | Thành phần | Bản hiện tại |
 | --- | --- |
-| Giao diện Photoshop | `1107-ui.6` |
+| Giao diện Photoshop | `1107-ui.7` |
 | Engine tùy chọn | `1107-shadow-0.5` — output cần duyệt |
 | Engine mặc định | `baseline-1` |
 | Đã kiểm thử thực tế | Apple M4 (macOS ARM64, CoreML), NVIDIA RTX 3050 (Linux, CUDA). Windows/NVIDIA chưa xác thực native |

@@ -64,3 +64,12 @@ class HardwareDispatchTests(unittest.TestCase):
     self.assertEqual((ort.last_options.intra_op_num_threads,ort.last_options.inter_op_num_threads),(expected,1))
     self.assertEqual(ort.last_options.enable_cpu_mem_arena,cores>=8)
     self.assertEqual(ort.last_options.enable_mem_pattern,cores>=8)
+ def test_lama_on_a_16_gib_workstation_does_not_retain_a_cpu_arena(self):
+  opts=SimpleNamespace(intra_op_num_threads=4,inter_op_num_threads=3,enable_cpu_mem_arena=True,enable_mem_pattern=True)
+  with (patch('manga_ai.hardware.total_physical_memory_bytes',return_value=16*1024**3),
+        patch('manga_ai.hardware.os.cpu_count',return_value=10),
+        patch.dict('os.environ',{'MANGA_ACCEL':'cpu'})):
+   create_session(FakeOrt(),'model',opts,'lama')
+  self.assertFalse(opts.enable_cpu_mem_arena)
+  self.assertFalse(opts.enable_mem_pattern)
+  self.assertEqual((opts.intra_op_num_threads,opts.inter_op_num_threads),(4,1))

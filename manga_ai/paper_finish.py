@@ -70,9 +70,9 @@ def finish_region(rgb, gray, overlay, shape):
 def finish_overlay(original_path, overlay_path, shapes, skip=()):
     """Apply finish_region to every shape (id -> shape) and rewrite the overlay; returns {id: pixels}."""
     with Image.open(original_path) as image:
-        rgb = np.asarray(image.convert('RGB')).copy()
+        rgb = np.asarray(image if image.mode == 'RGB' else image.convert('RGB'))
     with Image.open(overlay_path) as image:
-        overlay = np.asarray(image.convert('RGBA')).copy()
+        overlay = np.array(image if image.mode == 'RGBA' else image.convert('RGBA'))
     if overlay.shape[:2] != rgb.shape[:2]:
         return {}
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -97,7 +97,8 @@ def finish_result(result, manifest_path, regions_by_id):
         skip = set(result.get('art_inpaint_ids', ())) | set(result.get('tone_restore_ids', ()))
         shapes = {rid: regions_by_id[rid].get('shape') for rid in result.get('applied', [])
                   if rid in regions_by_id and regions_by_id[rid].get('detector') in ('ai_balloon', 'hybrid_closed_balloon')}
-        changed = finish_overlay(Path(manifest_path).resolve().parent / 'original.png', overlay, shapes, skip)
+        pending = {rid: shape for rid, shape in shapes.items() if rid not in skip and shape and shape.get('rows')}
+        changed = finish_overlay(Path(manifest_path).resolve().parent / 'original.png', overlay, pending) if pending else {}
         result['paper_finish'] = changed
     except Exception as exc:
         result['paper_finish'] = {}
