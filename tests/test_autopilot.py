@@ -121,6 +121,11 @@ class AutopilotTests(unittest.TestCase):
         (self.dir/'3'/'original.png').unlink()  # unrelated future page must not block this export
         mapping=service.export_mapping(self.project,first['run_id'],draft=True,page_ids=['page2'])
         self.assertEqual([p['page_id'] for p in mapping['data']['pages']],['page2'])
+        self.assertTrue(mapping['data']['pages'][0]['mapping'])
+        prior = service.load(self.project)['pages'][0]['segments'][0]
+        service.edit_source(self.project, prior['id'], '別の文')
+        stale = service.export_mapping(self.project, first['run_id'], draft=True, page_ids=['page2'])
+        self.assertEqual(stale['data']['pages'][0]['mapping'], [])
 
     def test_four_page_window_prepares_one_group_for_a_two_page_export(self):
         service.save_profile(self.project, {'group_size':20})

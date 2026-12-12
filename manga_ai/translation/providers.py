@@ -1,4 +1,5 @@
 """Explicit registry of translation transports; no dynamic code discovery."""
+import hashlib
 import json
 import os
 import re
@@ -64,7 +65,26 @@ def key_status(name):
     return {'present': bool(value), 'source': source, 'file': str(key_file(name))}
 
 
+def _context_receipt(request, payload, settings):
+    """Verify the text that was serialized for HTTP. Never persist headers or images."""
+    from .series_context import check_delivery
+    content = json.loads(request.data)['messages'][-1]['content']
+    if isinstance(content, list):
+        content = content[0]['text']
+    sent = json.loads(content)
+    if sent != payload:
+        raise ValueError('Nội dung ngữ cảnh HTTP khác với yêu cầu đã duyệt')
+    counts = check_delivery(sent, required=settings.get('require_context', False))
+    canonical = json.dumps(sent, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    return {**counts, 'payload_sha256': hashlib.sha256(canonical).hexdigest(),
+            'body_sha256': hashlib.sha256(request.data).hexdigest()}
+
+
 def openai_compatible(profile, system, payload):
+    mapping = None
+    if (profile.get('_compact_target_ids') or 'output_ids' in payload) and not profile.get('_vision_images'):
+        from .transport_ids import compact
+        payload, mapping = compact(payload)
     key, _source = find_key(profile['key_env'])
     if not key:
         raise ValueError('Chưa có API key trong biến môi trường ' + profile['key_env'])
@@ -87,6 +107,12 @@ def openai_compatible(profile, system, payload):
     request = Request(profile['base_url'].rstrip('/') + '/chat/completions',
                       data=json.dumps(body,ensure_ascii=False).encode(),
                       headers={'Content-Type':'application/json','Authorization':'Bearer '+key}, method='POST')
+    settings = profile.get('series_memory') or {}
+    audit_scene = profile.get('scene_context') and 'target_ids' in payload.get('task', {})
+    wire = (_context_receipt(request, payload, settings)
+            if (settings.get('context_qa') or audit_scene) and 'segments' in payload else None)
+    if wire and profile.get('scene_context'):
+        wire['input_chars'] = len(system) + len(content if isinstance(content, str) else content[0]['text'])
     started = time.monotonic()
     review_deadline = profile.get('_review_deadline')
     deadline = review_deadline if review_deadline is not None else started + API_DEADLINE_SECONDS
@@ -98,6 +124,7 @@ def openai_compatible(profile, system, payload):
             raise ProviderTimeoutError('Đã hết thời gian thử API; tiếp tục nhóm sau')
         try:
             with urlopen(request, timeout=min(int(profile['timeout']), max(1,remaining))) as response:
+                status = getattr(response, 'status', None)
                 chunks = []
                 length = 0
                 while True:
@@ -146,9 +173,19 @@ def openai_compatible(profile, system, payload):
             meta = {'model_returned':result.get('model'), 'usage':result.get('usage'),
                     'latency_ms':round((time.monotonic()-started)*1000),
                     'finish_reason':choice.get('finish_reason')}
+            if wire is not None:
+                meta['wire_context'] = {**wire, 'http_status': status}
             if choice.get('finish_reason') != 'stop':
                 raise ProviderResponseError('API trả kết quả chưa hoàn tất', meta)
-            return choice['message']['content'], meta
+            if mapping is not None:
+                from .transport_ids import restore
+                if wire is not None:
+                    meta['wire_context']['target_map'] = mapping
+                try:
+                    content = restore(content, mapping)
+                except ValueError as exc:
+                    raise ProviderResponseError(str(exc), meta) from exc
+            return content, meta
         except HTTPError as exc:
             if exc.code != 429 and exc.code < 500:
                 raise ValueError('API HTTP ' + str(exc.code)) from None

@@ -112,7 +112,8 @@ class GoldBenchmarkTest(unittest.TestCase):
                 if live:
                     self.assertIn("Tôi, cũng, không biết. → Tôi cũng không biết.", prompt)
                     self.assertIn("京（みやこ） → Miyako", prompt)
-                    self.assertIn("Ajisawa / Ajizawa → Shinjuku", prompt)
+                    self.assertIn("味沢 → Ajisawa", prompt)
+                    self.assertNotIn("Ajisawa / Ajizawa → Shinjuku", prompt)
                 translation = {"id": payload["segments"][0]["id"],
                                "vi": "Anh Ajisawa và Other!" if live else "Xin chào!", "flags": []}
                 return io.BytesIO(json.dumps({
@@ -138,7 +139,7 @@ class GoldBenchmarkTest(unittest.TestCase):
             self.assertEqual(live["projects"][0]["sample_source_digest"],
                              archived["projects"][0]["sample_source_digest"])
             self.assertIn("draft_translations", payloads[-1])
-            self.assertEqual(live["translations"][0]["vi"], "Anh Shinjuku và Other!")
+            self.assertEqual(live["translations"][0]["vi"], "Anh Ajisawa và Other!")
             self.assertEqual(live["summary"]["forbidden_terms"], 1)
             self.assertEqual(live["summary"]["api_tokens_recorded"], 30)
             self.assertEqual(live["summary"]["groups_with_incomplete_token_data"], 0)

@@ -131,6 +131,61 @@ def _quote_links(ready):
     return links
 
 
+_TIME_CUT = re.compile(r'^(?:翌朝|翌日|その翌日|数日後|一週間後|そのころ|その頃|一方)(?:[、。….\s]|$)')
+_OPEN_END = re.compile(r'(?:けれど|けど|ので|から|のに|って|それで|そして|つまり|[、…]|\.{2,})$')
+
+
+def scene_window(group, current, positions, approved=()):
+    """Rank only frozen source snapshots. Panels are local to a page, never identities."""
+    first = group['targets'][0]
+    cutoff = min(positions[t['id']] for t in group['targets'])
+    context = sorted((t for t in group['context'] if positions.get(t['id'], cutoff) < cutoff),
+                     key=lambda t: positions[t['id']])
+    quoted = {link['source_id'] for link in group.get('unresolved_quote_links', [])
+              if any(t['id'] == link['quote_id'] for t in group['targets'])}
+    def panel(t):
+        if t.get('panel_id') and t.get('panel_status') in ('confirmed', 'verified', 'predicted'):
+            return t['page_id'], t['panel_id']
+
+    def page(t):
+        return current[t['id']].get('page_ordinal')
+
+    decisions = []
+    following = first
+    stopped = False
+    for distance, t in enumerate(reversed(context), 1):
+        jp = unicodedata.normalize('NFKC', t['jp']).strip()
+        adjacent = positions[t['id']] + 1 == positions[following['id']]
+        if (page(t) is not None and page(following) is not None and page(following) - page(t) > 1
+                or following.get('source_status') == 'verified' and _TIME_CUT.match(following['jp'].strip())):
+            stopped = True
+        if t['id'] in quoted:
+            rank, reason = 6, 'quote'
+        elif stopped:
+            rank, reason = 0, 'scene_break'
+        elif adjacent and '?' in jp and (following is first or decisions[-1]['rank']):
+            rank, reason = 5, 'question'
+            if following is not first and decisions[-1]['rank'] < 5:
+                decisions[-1].update(rank=5, reason='reply')
+        elif distance == 1 and adjacent:
+            rank, reason = 5, 'continuation' if _OPEN_END.search(jp) else 'adjacent'
+        elif t['id'] in approved:
+            rank, reason = 4, 'approved'
+        elif panel(t) and panel(t) == panel(first):
+            rank, reason = 4, 'same_panel'
+        elif distance <= 3 and adjacent and _OPEN_END.search(jp):
+            rank, reason = 4, 'continuation'
+        elif distance <= 3 or t['page_id'] == first['page_id'] and not (panel(t) and panel(first)):
+            rank, reason = 2, 'recent'
+        else:
+            rank, reason = 0, 'older'
+        decisions.append(dict(id=t['id'], page=t.get('page_id'), region=current[t['id']].get('region_id'),
+                              rank=rank, reason=reason))
+        following = t
+    decisions.reverse()
+    return [t for t, row in zip(context, decisions) if row['rank']], decisions
+
+
 def build_groups(ready, *, version, system, group_size, context_segments, max_input_chars, max_pages=None, prior_context=(), pages_by_id=None):
     def snap(item):
         page = pages_by_id.get(item.get('page_id')) if pages_by_id else None

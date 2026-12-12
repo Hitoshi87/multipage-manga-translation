@@ -754,6 +754,20 @@
             return {operation:operation,project:cfg.project,run_id:runId,
                     page_id:decodeURI(file.name),input:file.fsName,render:render};
         }
+        function prepareChapterExport(cfg, runId, file){
+            var request=chapterRequest(cfg,runId,file,cfg.chapterRender,'translation_output_inspect');
+            request.include_mapping=true;
+            request.editable_only=cfg.chapterRender.pdfLayers===true || !savePdf.value;
+            var receipt=rpc(request);
+            if(receipt.state!=='ready')throw Error(receipt.reason||'Output đã tồn tại, cần đối soát');
+            var issue=chapterMappingIssue(receipt.page);
+            if(issue)throw Error(issue);
+            if(receipt.mapping_revision!==receipt.page.integrity_revision || receipt.page.page_id!==request.page_id)
+                throw Error('Sai trang hoặc mapping trước khi dàn chữ');
+            request.operation='translation_output_publish';
+            request.revision=receipt.revision;
+            return {request:request,page:receipt.page};
+        }
         function chapterMappingIssue(found) {
             if(!found || !found.integrity_revision || !(found.required_regions instanceof Array) ||
                !(found.mapping instanceof Array))return 'mapping_unverified';
@@ -947,7 +961,7 @@
                     for(var vi=0;vi<expectedLayers.length;vi++){
                         var record=expectedLayers[vi],layer=record.layer;
                         layer.name='[MMT '+record.id+'] '+layer.name;
-                        expectedLayers[vi]={name:layer.name,visible:layer.visible,
+                        expectedLayers[vi]={id:record.id,name:layer.name,visible:layer.visible,
                             text:String(layer.textItem.contents).replace(/\r\n?/g,'\n')};
                     }
                 }
@@ -958,6 +972,13 @@
                     var scTok = perfOn ? MTA.perf.begin('sidecar') : null;
                     var scBytes = 0;
                     var lettering={schema:1,options:config,regions:{}};
+                    if(s.chapterIntegrity){
+                        lettering.export_review={reading_order_review:s.readingOrderReview||null,
+                            clean_skipped:result.skipped||[],clean_applied:(result.applied||[]).length,
+                            clean_layers:s.cleanLayerCount||0,geometry_clipped:result.geometry_clipped||{},
+                            art_inpaint_review:result.art_inpaint_ids||[],contrast_review:s.contrastReview,
+                            layout_review:s.layoutReview};
+                    }
                     for(var si=0;si<layoutInfos.length;si++){var info=layoutInfos[si];lettering.regions['$'+info.id]={styleId:info.styleId,text:info.sourceText,layout:info.selection,sizeException:info.sizeException||null,renderedText:info.content};}
                     var scBody = null;
                     for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format])){if(scBody===null)scBody=MJSON.stringify(lettering);MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),scBody);scBytes+=scBody.length;}
@@ -975,14 +996,14 @@
                     if (closeTok) MTA.perf.end(closeTok, { ok: true });
                 }
                 if(s.chapterIntegrity){
-                    s.nativeVerified=[];
+                    s.nativeVerified={};
                     for(var fi=0;fi<2;fi++){
                         var format=fi?'psd':'pdf',artifact=s.savedFiles[format];
                         if(!artifact)continue;
                         var verifyTok=perfOn?MTA.perf.begin('export_reopen',{format:format}):null,verified=false;
                         try{
-                            MTA.verifyChapterOutput(artifact,expectedLayers,verifyWidth,verifyHeight,format==='psd'||pdfLayers.value);
-                            verified=true;s.nativeVerified.push(format);
+                            s.nativeVerified[format]=MTA.verifyChapterOutput(artifact,expectedLayers,verifyWidth,verifyHeight,format==='psd'||pdfLayers.value);
+                            verified=true;
                         }finally{if(verifyTok)MTA.perf.end(verifyTok,{ok:verified});}
                     }
                 }
@@ -1330,7 +1351,8 @@
                     }
                 }
                 current=latestRun(loadProject());updateGroupTimings(current);
-                var maps=rpc({operation:'translation_draft_mapping',project:project,run_id:run.id,page_ids:cfg.streamLimit?chunkPageIds:null}).data.pages;
+                var managedExport=cfg.chapterManaged&&!cfg.chapterPreview;
+                var maps=managedExport?[]:rpc({operation:'translation_draft_mapping',project:project,run_id:run.id,page_ids:cfg.streamLimit?chunkPageIds:null}).data.pages;
                 for(var bx=0;bx<order.length;bx++){
                     var bi=order[bx],stage=null;if(!tick(cfg.label+'Xoá chữ gốc và chèn chữ trang '+(bx+1)+'/'+order.length,65+30*bx/order.length))throw Error('Đã hủy');var d=null,owned=false;
                     for(var oldLog=log.length-1;oldLog>=0;oldLog--)if(log[oldLog].page===decodeURI(sources[bi].name))log.splice(oldLog,1);
@@ -1339,19 +1361,18 @@
                         d=srcFolder?app.open(sources[bi]):sources[bi];owned=!!srcFolder;
                         if (openExpTok) MTA.perf.end(openExpTok, { ok: true });
                         if (MTA.perf && MTA.perf.enabled()) MTA.perf.setContext({ run_id: run ? run.id : null, page_id: decodeURI(d.name) });
-                        var found=null;for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
+                        var receipt=null,request=null,found=null;
+                        if(managedExport){
+                            var prepared=prepareChapterExport(cfg,run.id,sources[bi]);
+                            request=prepared.request;found=prepared.page;
+                        }else{
+                            for(var mi=0;mi<maps.length;mi++)if(maps[mi].page_id===decodeURI(d.name))found=maps[mi];
+                        }
+                        if(found && found.page_id!==decodeURI(d.name))throw Error('Tài liệu Photoshop khác trang cần xuất');
                         if(!found)throw Error('Thiếu mapping trang');var mf=new File(found.manifest),saved=MJSON.parse(MTA.read(mf));MTA.validateManifest(saved,d.width.as('px'),d.height.as('px'));
-                        if(found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
-                        if(found.source_snapshot)rpc({operation:'translation_verify_snapshot',project:project,page_id:found.page_id,input:sources[bi].fsName});
-                        var receipt=null,request=null;
-                        if(cfg.chapterManaged&&!cfg.chapterPreview){
-                            var issue=chapterMappingIssue(found);
-                            if(issue)throw Error(issue);
-                            request=chapterRequest(cfg,run.id,sources[bi],cfg.chapterRender,'translation_output_inspect');
-                            receipt=rpc(request);
-                            if(receipt.state!=='ready')throw Error(receipt.reason||'Output đã tồn tại; cần đối soát');
-                            if(receipt.mapping_revision!==found.integrity_revision)
-                                throw Error('Mapping đã đổi trước khi dàn chữ');
+                        if(!request&&found.source_jpeg)rpc({operation:'translation_verify_jpeg',project:project,page_id:found.page_id,input:sources[bi].fsName});
+                        if(!request&&found.source_snapshot)rpc({operation:'translation_verify_snapshot',project:project,page_id:found.page_id,input:sources[bi].fsName});
+                        if(request){
                             stage=MTA.mkdir(outputFolder.fsName+'/.mmt-export-'+MTA.unique());
                             if(!found.source_jpeg&&!found.source_snapshot){
                                 var sourceSnapshot=MTA.snapshot(d,stage);
@@ -1361,15 +1382,18 @@
                         }
                         var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],
                             allowOmitted:!request,offline:false,engine:chosen,draft:true,chapterOutput:!!request,
-                            chapterIntegrity:!!request,chapterStage:stage,draftReview:found.review,timings:pageTiming(found.page_id)};
+                            chapterIntegrity:!!request,chapterStage:stage,draftReview:found.review,
+                            readingOrderReview:layoutWarnings[found.page_id],timings:pageTiming(found.page_id)};
                         build(s,false,true,false);
                         if(request){
-                            request.operation='translation_output_publish';
-                            request.stage=stage.fsName;request.revision=receipt.revision;request.native_verified=s.nativeVerified;
+                            request.stage=stage.fsName;request.native_verified=s.nativeVerified;
                             receipt=rpc(request);s.savedFiles=receipt.files;
                         }
                         var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
-                        log.push({page:found.page_id,manifest:found.manifest,status:'draft',integrity:receipt?receipt.state:'preview',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
+                        var reviewFile=null;
+                        if(s.savedFiles && s.savedFiles.psd && s.savedFiles.pdf && !pdfLayers.value)
+                            reviewFile=s.savedFiles.psd;
+                        log.push({page:found.page_id,manifest:found.manifest,status:'draft',integrity:receipt?receipt.state:'preview',engine:chosen,required:found.required_count,mapped:found.mapping.length,priority_review:priority,review:found.review,reading_order_review:layoutWarnings[found.page_id]||null,clean_skipped:s.cleanResult.skipped,clean_applied:(s.cleanResult.applied||[]).length,clean_layers:s.cleanLayerCount||0,geometry_clipped:s.cleanResult.geometry_clipped||{},art_inpaint_review:s.cleanResult.art_inpaint_ids || [],manual_text:s.manualText,layout_fallback:s.layoutFallback,contrast_review:s.contrastReview,layout_review:s.layoutReview,files:s.savedFiles,review_file:reviewFile,pdf_mb:s.savedFiles&&s.savedFiles.pdf?fileMb(s.savedFiles.pdf):null,psd_mb:s.savedFiles&&s.savedFiles.psd?fileMb(s.savedFiles.psd):null});
                     }catch(be){if(be.workerUnresponsive)throw be;log.push({page:decodeURI(sources[bi].name),status:'failed',error:String(be.message||be)});}
                     finally{if(stage)cleanupChapterStage(stage);if(owned&&d){var closeExpTok=(MTA.perf&&MTA.perf.enabled())?MTA.perf.begin('photoshop_close',{stage_name:'export_source'}):null;d.close(SaveOptions.DONOTSAVECHANGES);if(closeExpTok)MTA.perf.end(closeExpTok,{ok:true});}if(MTA.perf&&MTA.perf.enabled())MTA.perf.flush();if(owned && app.documents && app.documents.length===0){try{app.purge(PurgeTarget.ALLCACHES);}catch(_){} try{$.gc();}catch(_){}}}
                     logFile=writeVolumeCheckpoint(current);
@@ -1430,6 +1454,13 @@
         function runStreamingVolume(cfg){
             var files=MTA.volumeSourceFiles(cfg.folder,cfg.pageNames);
             if(!files.length)throw Error('Không có trang để xử lý.');
+            cfg.chapterRender=chapterRender(cfg.engine);
+            cfg.chapterPreview=cfg.chapterRender.previewOnly===true;
+            var pageIds=[],recoverable={};
+            for(var index=0;index<files.length;index++)pageIds.push(decodeURI(files[index].name));
+            var pending=rpc({operation:'translation_output_preflight',project:cfg.project,
+                page_ids:pageIds,render:cfg.chapterRender}).recoverable||[];
+            for(var pendingIndex=0;pendingIndex<pending.length;pendingIndex++)recoverable['$'+pending[pendingIndex]]=true;
             var state,previous;
             if(cfg.resumeSavedProfile){
                 state=rpc({operation:'translation_load',project:cfg.project});
@@ -1455,8 +1486,6 @@
                 }catch(_){}
             }
             cfg.chapterManaged=true;
-            cfg.chapterRender=chapterRender(cfg.engine);
-            cfg.chapterPreview=cfg.chapterRender.previewOnly===true;
             var protectedPages={};
             if(previousId)for(var p=0;p<files.length;p++){
                 var pageName=decodeURI(files[p].name),entry=null,at=-1;
@@ -1472,7 +1501,7 @@
                     if((new File(outFile)).exists){primary=true;existingFiles[formats[f]]=outFile;}
                     if((new File(outFile+'.lettering.json')).exists)primary=true;
                 }
-                if(!hasArtifact&&!primary)continue;
+                if(!hasArtifact&&!primary&&!recoverable['$'+pageName])continue;
                 if(cfg.chapterPreview&&entry&&entry.integrity==='preview'&&entry.files&&
                    MTA.validOutput(entry.files.pdf)){
                     protectedPages['$'+pageName]=true;
@@ -1481,7 +1510,15 @@
                 var result=rpc(chapterRequest(cfg,previousId,files[p],cfg.chapterRender,'translation_output_inspect'));
                 if(result.state==='verified'){
                     entry=entry||{page:pageName,review:result.review||[],manifest:result.manifest,engine:cfg.engine};
+                    if(result.export_review){
+                        for(var field in result.export_review)if(result.export_review.hasOwnProperty(field))
+                            entry[field]=result.export_review[field];
+                    }
+                    if(result.review)entry.review=result.review;
+                    if(result.manifest)entry.manifest=result.manifest;
+                    delete entry.error;
                     entry.status='draft';entry.integrity='verified';entry.files=result.files;
+                    if(result.files.psd && result.files.pdf && !cfg.chapterRender.pdfLayers)entry.review_file=result.files.psd;
                     entry.required=entry.mapped=result.required;
                 }else{
                     entry=entry||{page:pageName,files:existingFiles};
@@ -2229,6 +2266,8 @@
             var glossary=field(glossaryFields,'Glossary / nhân vật',prior.glossary,true);
             var addressPolicy=field(glossaryFields,'Xưng hô theo cặp nhân vật (quan hệ đã xác nhận)',prior.address_policy,true);
             var dialogueReview=dlg.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');dialogueReview.value=prior.dialogue_review!==false;
+            var sceneContext=dlg.add('checkbox',undefined,'Beta · Lọc câu trước theo cảnh, giữ hỏi–đáp và lời nối trang');
+            sceneContext.value=prior.scene_context===true;
             var stripJapaneseSuffixes=dlg.add('checkbox',undefined,'Tự bỏ hậu tố Nhật -san/-kun/-chan… trong bản dịch mới');stripJapaneseSuffixes.value=prior.strip_honorifics!==false;
             var connectionFields=dlg.add('group');connectionFields.alignChildren='fill';
             var hostField=connectionFields.add('group');hostField.orientation='column';hostField.alignChildren='fill';
@@ -2328,6 +2367,7 @@
                 if(terms.length||prior.forbidden_terms!==undefined)value.forbidden_terms=terms;
                 if(examples.text||prior.style_examples!==undefined)value.style_examples=examples.text;
                 if(memoryConfig)value.series_memory=memoryConfig;
+                if(sceneContext.value)value.scene_context=true;
                 var providerMode=providerChoice.selection.index;
                 if(providerMode===1 || providerMode===2){
                     value.provider_kind=providerMode===1?'local_openai_compatible':'hybrid_openai_compatible';
@@ -2366,10 +2406,112 @@
                     if(selected<0&&group.status!=='completed')selected=n;
                 }
                 var t=d.add('edittext',undefined,'',{multiline:true,scrolling:true,readonly:true});t.preferredSize=[700,500];
+                function formatSceneContext(scene){
+                    var lines=['Ngữ cảnh theo cảnh · giữ '+scene.kept+'/'+scene.available+' câu · '+scene.aligned+' bản dịch trước'];
+                    var reasons={quote:'Trích dẫn',question:'Câu hỏi',reply:'Lời đáp',continuation:'Câu nối',
+                        adjacent:'Liền trước',approved:'Bản đã duyệt',same_panel:'Cùng khung',recent:'Gần nhất',scene_break:'Chuyển cảnh',older:'Xa lượt thoại'};
+                    for(var i=0;i<scene.turns.length;i++){
+                        var row=scene.turns[i];
+                        lines.push('  '+(row.kept?'Giữ ':'Bỏ ')+(row.page||'')+' · '+(row.region||row.id)+' · '+
+                            (row.budget_cut?'Vượt giới hạn':reasons[row.reason]||row.reason)+(row.aligned?' · Nhật + Việt':''));
+                    }
+                    return lines.join('\n');
+                }
+                function formatApiContext(audit,group){
+                    var targets={},lines=['Dữ kiện trong yêu cầu API',audit.at||'',audit.model||''];
+                    for(var i=0;i<group.targets.length;i++){
+                        var target=group.targets[i];
+                        targets['$'+target.id]=target.page_id+'/'+target.region_id;
+                    }
+                    function omissions(items){
+                        var reason={context_trimmed:'Rút gọn ngữ cảnh',memory_budget:'Vượt ngân sách Memory',
+                            fact_limit:'Vượt số dữ kiện',review_budget:'Vượt ngân sách Review',story_budget:'Vượt ngân sách Story RAG',
+                            memory_unavailable:'Không đọc được Memory',quotation:'Lời trích dẫn',
+                            role_unverified_or_out_of_scope:'Cần duyệt lại vai hoặc kiểm tra bộ truyện',conflict:'Dữ kiện mâu thuẫn'};
+                        for(var j=0;items&&j<items.length;j++){
+                            var item=items[j],ids=[];
+                            for(var n=0;n<item.target_ids.length;n++)ids.push(targets['$'+item.target_ids[n]]||item.target_ids[n]);
+                            lines.push('  '+ids.join(', ')+' · '+(reason[item.reason]||item.reason)+' · '+item.item);
+                        }
+                    }
+                    function append(label,record){
+                        lines.push('',label+' · '+record.status);
+                        if(record.scene_context)lines.push(formatSceneContext(record.scene_context));
+                        var wire=record.wire_context;
+                        if(wire&&wire.input_chars)lines.push('Đầu vào văn bản · '+wire.input_chars+' ký tự');
+                        if(wire)lines.push('HTTP '+wire.http_status+' · '+wire.targets+' bóng · Memory '+wire.series_memory+
+                            ' · Story RAG '+wire.story_rag+' · Có cả hai '+wire.both,
+                            'SHA-256 nội dung HTTP '+wire.body_sha256);
+                        if(record.roles)for(var id in record.roles)if(record.roles.hasOwnProperty(id)){
+                            var role=record.roles[id];
+                            lines.push('  '+(targets['$'+id]||id)+' · '+(role.speaker||'?')+' → '+(role.addressee||'?'));
+                        }
+                        for(var c=0;record.meaning_checks&&c<record.meaning_checks.length;c++){
+                            var check=record.meaning_checks[c];
+                            lines.push('  Kiểm nghĩa '+(targets['$'+check.id]||check.id)+' · '+check.check);
+                        }
+                        omissions(record.omitted);
+                        if(record.review_focus&&record.review_focus.length)
+                            lines.push('Chỉ dẫn bổ sung cho Review',record.review_focus.join('\n'));
+                        var sections=['series_memory','story_rag'];
+                        for(var j=0;j<sections.length;j++){
+                            var key=sections[j],facts=record.facts[key]||[];
+                            lines.push(key==='story_rag'?'Story RAG ('+facts.length+')':'Series Memory ('+facts.length+')');
+                            for(var f=0;f<facts.length;f++){
+                                var fact=facts[f],where=[];
+                                for(var n=0;n<fact.target_ids.length;n++)where.push(targets['$'+fact.target_ids[n]]||fact.target_ids[n]);
+                                lines.push('  '+where.join(', ')+' · '+fact.kind+' · '+fact.subject+
+                                    (fact.object?' → '+fact.object:'')+' · '+fact.value+' ['+fact.id+']');
+                            }
+                            var omitted=record.omitted_from_draft&&record.omitted_from_draft[key];
+                            if(omitted&&omitted.length)lines.push('  Đã bỏ khi thu gọn Review: '+omitted.join(', '));
+                        }
+                        if(record.story_omitted_by_budget&&record.story_omitted_by_budget.length)
+                            lines.push('Story RAG vượt giới hạn Draft: '+record.story_omitted_by_budget.join(', '));
+                    }
+                    if(audit.draft)append('Draft',audit.draft);
+                    for(var ri=0;group.results&&ri<group.results.length;ri++){
+                        var resultRow=group.results[ri],changes=resultRow.text_adjustments;
+                        for(var ci=0;changes&&ci<changes.length;ci++){
+                            var edit=changes[ci];
+                            if(edit.kind==='context_repair')lines.push('', 'QA v7.2 · '+(targets['$'+resultRow.id]||resultRow.id)+
+                                ' · '+edit.reason, 'Review · '+edit.from, 'Đề xuất · '+edit.to,
+                                'Memory · '+edit.memory_ids.join(', '), 'Story RAG · '+edit.story_ids.join(', '));
+                        }
+                    }
+                    if(audit.review_status)lines.push('', 'Trạng thái Review · '+audit.review_status);
+                    omissions(audit.review_omitted);
+                    for(var r=0;r<audit.review_requests.length;r++)append('Review '+(r+1),audit.review_requests[r]);
+                    for(var k=0;audit.local_name_checks&&k<audit.local_name_checks.length;k++){
+                        var nameCheck=audit.local_name_checks[k];
+                        lines.push('Kiểm tên cục bộ (không gửi API) · '+targets['$'+nameCheck.target_ids[0]]+
+                            ' · '+nameCheck.object+' → '+nameCheck.value);
+                    }
+                    return lines.join('\n');
+                }
                 function showContext(semantic){try{
-                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:run.groups[groups.selection.index].id,semantic_terms:semantic===true});
-                    t.text='SYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory)+(p.historical_group?'\nTính lại với dữ liệu hiện tại, không phải biên nhận lịch sử.':'');
-                    if(p.story_rag)t.text+='\n\nStory RAG và bằng chứng:\n'+MJSON.stringify(p.story_rag);
+                    var inspected=run.groups[groups.selection.index];
+                    var p=rpc({operation:'translation_preview_group',project:project,run_id:run.id,group_id:inspected.id,semantic_terms:semantic===true});
+                    t.text=p.api_context?formatApiContext(p.api_context,inspected):'Chưa có bản ghi ngữ cảnh API cho nhóm này.';
+                    if(p.scene_context)t.text+='\n\nDự kiến · '+formatSceneContext(p.scene_context);
+                    if(p.memory&&p.memory.name_conflicts&&p.memory.name_conflicts.length)
+                        t.text+='\n\nĐã bỏ qua dữ kiện xung đột tên Ajisawa. Kiểm tra trong Series Memory · '+p.memory.name_conflicts.join(', ');
+                    if(p.story_rag&&p.story_rag.ranking){
+                        var ranking=p.story_rag.ranking;
+                        t.text+='\n\nStory RAG · '+p.story_rag.selected+'/'+ranking.candidates+' dữ kiện · '+ranking.targets+' bóng';
+                        if(p.story_rag.status==='exact_fallback')
+                            t.text+='\nE5 không khả dụng hoặc trả điểm lỗi. Nhóm này chỉ dùng Exact.';
+                        else if(ranking.semantic_batches)
+                            t.text+='\nE5 đã xét '+ranking.semantic_pairs+' cặp bóng và dữ kiện trong '+ranking.semantic_batches+' lượt ngoại tuyến.';
+                    }
+                    if(p.memory&&p.memory.coverage){
+                        var counts=p.memory.coverage;
+                        t.text+='\n\nDự kiến có cả Memory và Story RAG trên '+counts.both+'/'+counts.targets+' bóng.';
+                        if(p.memory.blocked)t.text+='\nNhóm này sẽ dừng trước khi gọi API. Kiểm tra nguồn, vai và dữ kiện đã duyệt.';
+                    }
+                    if(p.preview_unavailable){t.text+='\n\n'+p.preview_unavailable;return;}
+                    t.text+='\n\nXem trước Draft theo dữ liệu hiện tại\nSYSTEM:\n'+p.system+'\n\nUSER JSON:\n'+MJSON.stringify(p.payload)+'\n\nKý tự: '+p.input_chars+'/'+p.max_input_chars+'; context cũ bị giới hạn: '+p.omitted_context_count+'\nMemory và bằng chứng: '+MJSON.stringify(p.memory);
+                    if(p.story_rag)t.text+='\n\nStory RAG xem trước và bằng chứng:\n'+MJSON.stringify(p.story_rag);
                     if(p.semantic_terms)t.text+='\n\nGợi ý thuật ngữ E5 cho câu đầu, chỉ để duyệt:\n'+MJSON.stringify(p.semantic_terms);
                 }catch(error){if(semantic)t.text+='\n\nE5: '+String(error.message||error);else t.text=String(error.message||error);}}
                 groups.onChange=function(){showContext(false);};

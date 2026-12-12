@@ -2,6 +2,34 @@ const fs=require('fs'), vm=require('vm'), assert=require('assert');
 const source=fs.readFileSync('Photoshop_Typeset.jsx','utf8');
 const core=fs.readFileSync('scripts/core.jsxinc','utf8');
 {
+  const memory=fs.readFileSync('scripts/series_memory.jsxinc','utf8');
+  const ctx={};
+  vm.runInNewContext(memory,ctx);
+  assert.strictEqual(typeof ctx.MTAMemory.open,'function');
+  for(const part of ["invoke('learning_preview'", "invoke('learning_propose'", "add.enabled=p.status==='new'",
+                     "invoke('visual_prescan'", "invoke('visual_reference'", "accept.enabled=r.verified",
+                     'req.visual_revision=row.visual_revision','ScriptUI.newImage(new File(batch.preview))'])
+    assert(memory.includes(part),part);
+}
+{
+  const api={};
+  vm.runInNewContext(source.slice(source.indexOf('function formatSceneContext('),source.indexOf('function showContext(semantic)')),api);
+  const group={targets:[{id:'s',page_id:'page',region_id:'B001'}]};
+  const draft={status:'completed',facts:{},roles:{s:{speaker:'ren',addressee:'mio'}}};
+  const review={...draft,meaning_checks:[{id:'s',check:'Check time'}],review_focus:['Check the addressee'],
+      omitted:[{item:'old',target_ids:['s'],reason:'context_trimmed'}]};
+  const text=api.formatApiContext({draft,review_requests:[review],local_name_checks:[
+      {target_ids:['s'],object:'蓮',value:'Ren'}]},group);
+  for(const line of ['page/B001 · ren → mio','Check time','Check the addressee','Rút gọn ngữ cảnh','蓮 → Ren'])assert(text.includes(line));
+  assert(api.formatApiContext({draft:{status:'reused',facts:{}},review_requests:[]},group).includes('reused'));
+  const scene={available:2,kept:1,aligned:1,turns:[
+    {page:'001',region:'B001',reason:'question',kept:true,aligned:true},
+    {page:'001',region:'B002',reason:'recent',kept:false,budget_cut:true}]};
+  const inspected=api.formatApiContext({draft:{...draft,scene_context:scene},review_requests:[]},group);
+  for(const line of ['giữ 1/2 câu','Giữ 001 · B001 · Câu hỏi · Nhật + Việt','Bỏ 001 · B002 · Vượt giới hạn'])assert(inspected.includes(line));
+  assert(source.includes('if(sceneContext.value)value.scene_context=true;'));
+}
+{
   let choice=2;
   const calls=[];
   const picker={Window:function(){this.add=()=>({});this.show=()=>choice;},
@@ -353,7 +381,7 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
       return {glossary:'new'};
     };
     streamCtx.runStreamingVolume({...cfg,resumeSavedProfile:true});
-    assert.deepStrictEqual(requests,['translation_load','translation_stream_profile'],'supervisor keeps the saved edits when workers recycle');
+    assert.deepStrictEqual(requests,['translation_output_preflight','translation_load','translation_stream_profile'],'supervisor checks the output before resuming the saved profile');
     streamCtx.rpc=originalRpc;
     batches.length=0;
     const picked=streamCtx.runStreamingVolume({...cfg,pageNames:['8.png','2.png','4.png']});
@@ -384,6 +412,19 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     const resumed=streamCtx.runStreamingVolume(cfg);
     assert.deepStrictEqual(batches.map(b=>b.indices),[[3],[4,5,6,7],[8]],'resume skips existing exported pages');
     assert.strictEqual(resumed.log.length,9);
+    const resumeRpc=streamCtx.rpc;
+    streamCtx.rpc=req=>{
+      if(req.operation==='translation_output_preflight')return {recoverable:['4.png']};
+      if(req.operation==='translation_output_inspect' && req.page_id==='4.png')
+        return {state:'verified',files:{pdf:'/out/4.pdf'},required:1,export_review:{art_inpaint_review:['B002']}};
+      return resumeRpc(req);
+    };
+    batches.length=0;
+    const recovered=streamCtx.runStreamingVolume(cfg);
+    assert.deepStrictEqual(batches.map(batch=>batch.indices),[[4,5,6,7],[8]]);
+    assert.strictEqual(recovered.log.find(entry=>entry.page==='4.png').files.pdf,'/out/4.pdf');
+    assert.deepStrictEqual(recovered.log.find(entry=>entry.page==='4.png').art_inpaint_review,['B002']);
+    streamCtx.rpc=resumeRpc;
     saved.pages[1].files.pdf='/out/broken.pdf';
     batches.length=0;
     const damaged=streamCtx.runStreamingVolume(cfg);

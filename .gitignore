@@ -6,6 +6,7 @@ __pycache__/
 .ruff_cache/
 .DS_Store
 # Private data, inference artifacts and exports
+.mmt-visual/
 /work/
 /output/
 *.psd

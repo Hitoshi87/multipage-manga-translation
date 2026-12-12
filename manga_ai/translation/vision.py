@@ -180,3 +180,24 @@ def image_parts(plan):
                 encoded = base64.b64encode(data).decode('ascii')
         parts.append({'type':'image_url','image_url':{'url':f'data:{mime};base64,{encoded}'}})
     return parts
+
+
+def role_preview(path, source, people, segments):
+    """Editor-only overlay. Never substitute this file for original.png."""
+    from PIL import Image, ImageDraw
+    with Image.open(source) as im:
+        w, h = im.size
+        im.thumbnail((430, 590))
+        canvas = im.convert('RGB')
+    draw = ImageDraw.Draw(canvas)
+    def mark(b, label, color):
+        x, y, x1, y1 = [round(v * s) for v, s in zip(b, [canvas.width/w, canvas.height/h]*2)]
+        draw.rectangle((x, y, x1, y1), outline=color)
+        draw.rectangle((x, y, x+7*len(label)+3, y+12), fill=color)
+        draw.text((x+1, y), label, fill='white')
+    for i, rect in enumerate(people, 1):
+        mark(rect, str(i), '#05674e')
+    for row in segments:
+        x, y, width, height = row['box']
+        mark((x, y, x+width, y+height), row['region_id'], '#933253')
+    canvas.save(path, format='PNG')

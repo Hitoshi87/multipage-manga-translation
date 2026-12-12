@@ -1,5 +1,4 @@
 """Rank approved, causally eligible facts for the current translation group."""
-import json
 import re
 import unicodedata
 
@@ -34,9 +33,11 @@ def _semantic(rows, targets):
     return result[:len(queries)] @ result[len(queries):].T
 
 
-def add(payload, rows, targets, fits, *, semantic=False):
+def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=None):
     """Add only target-specific matches. Return explain data outside the prompt."""
+    from .transport_ids import fact_chars
     per_target = {}
+    filtered = {}
     for target in targets:
         when = target.position.key()
         matches = {}
@@ -46,57 +47,140 @@ def add(payload, rows, targets, fits, *, semantic=False):
                 matches.setdefault(key, {}).setdefault(row['value'], row)
         per_target[target.id] = {next(iter(values.values()))['id'] for values in matches.values() if len(values) == 1}
 
+        if cuts is not None:
+            eligible = per_target[target.id]
+            latest = {}
+            for row in rows:
+                if row['id'] in eligible and row['kind'] == 'scene':
+                    who = row['subject']
+                    latest[who] = max(latest.get(who, ''), row['known_from'])
+            for row in rows:
+                if row['id'] not in eligible or row['kind'] not in ('scene', 'event'):
+                    continue
+                cutoff = max(cuts.get(target.id, ''), latest.get(row['subject'], ''))
+                # An explicit reference to the old event may survive a cut. A shared actor alone cannot.
+                if row['known_from'] < cutoff and not contains(target.source, row['object']):
+                    eligible.remove(row['id'])
+                    filtered.setdefault(row['id'], []).append(target.id)
+
+    from .series_context import story_links
+    links = story_links(payload, targets)
     scores = {}
     for row in rows:
         for target in targets:
             if row['id'] not in per_target[target.id]:
                 continue
-            if row['subject'] in {target.speaker, target.addressee} or any(
-                    contains(target.source, cue) for cue in (row['subject'], row['object'])):
-                scores.setdefault(row['id'], {})[target.id] = (1.0, 'role_or_cue')
+            subject = row['subject']
+            role = bool(subject and subject in (target.speaker, target.addressee))
+            cue = any(contains(target.source, text) for text in (subject, row['object']))
+            linked = links[target.id].get(subject)
+            if role or cue or linked:
+                reason = 'role_or_cue' if role or cue else 'approved_name'
+                strength = 1 + int(role) + int(cue) + int(bool(linked))
+                scores.setdefault(row['id'], {})[target.id] = (strength, reason)
 
     status = 'exact'
+    stats = {'targets': len(targets), 'candidates': len(rows), 'semantic_batches': 0, 'semantic_pairs': 0}
+    if cuts is not None:
+        stats['filtered_by_scene'] = filtered
     if semantic:
-        semantic_targets = targets[:MAX_SEMANTIC_TARGETS]
-        pending = {}
-        for target in semantic_targets:
-            pending[target.id] = {fact_id for fact_id in per_target[target.id]
-                                  if target.id not in scores.get(fact_id, {})}
-        semantic_rows = [row for row in rows
-                         if any(row['id'] in needed for needed in pending.values())][:MAX_SEMANTIC_ITEMS]
-        if semantic_rows and semantic_targets:
-            try:
-                matrix = _semantic(semantic_rows, semantic_targets)
-            except Exception:
-                # Missing weights, platform-dependent ONNX failures and bad optional model outputs all keep exact results.
-                status = 'exact_fallback'
-            else:
+        try:
+            extra = _semantic_matches(rows, targets, per_target, scores, stats)
+        except Exception:
+            # A failed late batch must also discard earlier semantic-only matches.
+            status = 'exact_fallback'
+        else:
+            if stats['semantic_batches']:
                 status = 'exact_and_semantic'
-                for i, target in enumerate(semantic_targets):
-                    for j, row in enumerate(semantic_rows):
-                        score = float(matrix[i, j])
-                        if row['id'] in pending[target.id] and .86 <= score <= 1.00001:
-                            scores.setdefault(row['id'], {})[target.id] = (score, 'semantic')
+            for fact_id, matches in extra.items():
+                scores.setdefault(fact_id, {}).update(matches)
 
-    ranked = sorted((row for row in rows if row['id'] in scores),
-                    key=lambda row: -max(value[0] for value in scores[row['id']].values()))
+    ranked = [row for row in rows if row['id'] in scores]
     context = {'guidance': GUIDANCE, 'facts': []}
+    picked = {}
+    covered = set()
+
+    def fits_story(facts):
+        trial = {**context, 'facts': facts}
+        return fact_chars(trial, compact_ids) <= MAX_CHARS and fits({**payload, 'story_rag': trial})
+
+    # Reserve the full Exact result first. Extra E5 target IDs must never evict it.
+    for semantic_only in (False, True):
+        matches = {key: {tid: pair for tid, pair in group.items() if (pair[1] == 'semantic') == semantic_only}
+                   for key, group in scores.items()}
+        remaining = [row for row in ranked if matches[row['id']]]
+
+        def priority(row):
+            hits = matches[row['id']]
+            return (len(hits.keys() - covered), max(score for score, _ in hits.values()),
+                    len(hits), row['kind'] == 'event', row['known_from'])
+
+        while remaining:
+            # Re-rank only after accepting a fact, when target coverage has changed.
+            remaining.sort(key=priority, reverse=True)
+            for i, row in enumerate(remaining):
+                key = row['id']
+                if key not in picked and len(picked) == MAX_ITEMS:
+                    continue
+                facts = context['facts'].copy()
+                hits = matches[key]
+                if key in picked:
+                    index = list(picked).index(key)
+                    facts[index] = {**facts[index], 'target_ids': [*picked[key], *hits]}
+                else:
+                    item = {field: row[field] for field in ('id', 'kind', 'subject', 'value')}
+                    facts.append({**item, 'target_ids': list(hits)})
+                if fits_story(facts):
+                    context['facts'] = facts
+                    covered.update(hits)
+                    picked.setdefault(key, {}).update(hits)
+                    remaining = remaining[i + 1:]
+                    break
+            else:
+                break
+
     inspection = {}
-    for row in ranked:
-        if len(context['facts']) == MAX_ITEMS:
-            break
-        selected = scores[row['id']]
-        item = {key: row[key] for key in ('id', 'kind', 'subject', 'value')}
-        item['target_ids'] = list(selected)
-        trial = {**context, 'facts': [*context['facts'], item]}
-        if len(json.dumps(trial, ensure_ascii=False)) <= MAX_CHARS and fits({**payload, 'story_rag': trial}):
-            context = trial
-            inspection[row['id']] = {
-                'known_from': row['known_from'],
-                'sources': [{key: source[key] for key in ('page_id', 'source_revision', 'source_ref', 'position')}
-                            for source in row['sources']],
-                'reasons': {target_id: reason for target_id, (_, reason) in selected.items()},
-            }
-    if inspection:
+    if picked:
         payload['story_rag'] = context
-    return {'status': status, 'selected': len(inspection), 'evidence': inspection}
+        by_id = {row['id']: row for row in ranked}
+        for rank, (key, selected) in enumerate(picked.items(), 1):
+            row = by_id[key]
+            inspection[key] = {
+                'known_from': row['known_from'],
+                'sources': [{field: source[field] for field in ('page_id', 'source_revision', 'source_ref', 'position')}
+                            for source in row['sources']],
+                'rank': rank,
+                'scores': {tid: round(score, 5) for tid, (score, _) in selected.items()},
+                'reasons': {tid: reason for tid, (_, reason) in selected.items()},
+            }
+    omitted = {key: [tid for tid in hits if tid not in picked.get(key, {})] for key, hits in scores.items()}
+    return {'status': status, 'ranking': stats, 'selected': len(inspection), 'evidence': inspection,
+            'omitted_by_budget': [key for key in scores if key not in picked],
+            'omitted_targets': {key: ids for key, ids in omitted.items() if ids}}
+
+
+def _semantic_matches(rows, targets, eligible, scores, stats):
+    """Score all eligible pairs in bounded local batches without increasing the prompt budget."""
+    extra = {}
+    for start in range(0, len(targets), MAX_SEMANTIC_TARGETS):
+        batch = targets[start:start + MAX_SEMANTIC_TARGETS]
+        pending = {t.id: {key for key in eligible[t.id] if t.id not in scores.get(key, {})} for t in batch}
+        needed = set().union(*pending.values())
+        candidates = [row for row in rows if row['id'] in needed]
+        for offset in range(0, len(candidates), MAX_SEMANTIC_ITEMS):
+            import numpy as np
+            chunk = candidates[offset:offset + MAX_SEMANTIC_ITEMS]
+            matrix = np.asarray(_semantic(chunk, batch), dtype=float)
+            if (matrix.shape != (len(batch), len(chunk)) or not np.isfinite(matrix).all()
+                    or np.abs(matrix).max() > 1.00001):
+                raise ValueError('Invalid semantic score matrix')
+            stats['semantic_batches'] += 1
+            for i, target in enumerate(batch):
+                for j, row in enumerate(chunk):
+                    if row['id'] not in pending[target.id]:
+                        continue
+                    stats['semantic_pairs'] += 1
+                    score = float(matrix[i, j])
+                    if score >= .86:
+                        extra.setdefault(row['id'], {})[target.id] = (score, 'semantic')
+    return extra

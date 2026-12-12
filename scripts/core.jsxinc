@@ -1996,6 +1996,7 @@ var MTA = (function () {
     }
     function verifyChapterOutput(path, expected, width, height, editable) {
         var file = new File(path), reopened = null, before = app.activeDocument, names = {}, seen = {};
+        var layers = {};
         if (!validOutput(path)) throw Error('File xuất không đọc được: ' + file.name);
         for (var i = 0; i < expected.length; i++) {
             var key = '$' + expected[i].name;
@@ -2011,9 +2012,11 @@ var MTA = (function () {
                     if (/^\[MMT /.test(layer.name)) throw Error('Layer chương ngoài mapping: ' + layer.name);
                     continue;
                 }
-                if (seen[key] || layer.kind !== LayerKind.TEXT || shown !== row.visible ||
-                    String(layer.textItem.contents).replace(/\r\n?/g, '\n') !== row.text)
+                if (seen[key] || layer.kind !== LayerKind.TEXT || !shown || shown !== row.visible)
                     throw Error('Layer chữ mở lại không khớp: ' + layer.name);
+                var contents = String(layer.textItem.contents).replace(/\r\n?/g, '\n');
+                if (contents !== row.text) throw Error('Layer chữ mở lại không khớp: ' + layer.name);
+                layers['$' + row.id] = {visible: shown, text: contents};
                 seen[key] = true;
             }
         }
@@ -2027,6 +2030,8 @@ var MTA = (function () {
                 for (var name in names)
                     if (names.hasOwnProperty(name) && !seen[name]) throw Error('Thiếu layer chữ khi mở lại: ' + names[name].name);
             }
+            return {editable: editable, bytes: Number(file.length), layers: layers,
+                    width: Math.round(reopened.width.as('px')), height: Math.round(reopened.height.as('px'))};
         } finally {
             if (reopened) reopened.close(SaveOptions.DONOTSAVECHANGES);
             app.activeDocument = before;

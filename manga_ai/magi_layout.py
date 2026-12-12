@@ -84,8 +84,12 @@ def reset_magi_stats():
 
 @lru_cache(maxsize=1)
 def _load_model():
+    return _verified_model(roles=False)
+
+
+def _verified_model(*, roles):
     for filename,expected in CHECKS.items():
-        if filename=='model.safetensors':continue
+        if filename=='model.safetensors' and not roles:continue
         path=ROOT/filename
         if not path.is_file() or digest_file(path)!=expected:
             raise RuntimeError('Thiếu/sai model Magi; chạy scripts/setup_heavy_assist.py')
@@ -100,15 +104,18 @@ def _load_model():
     try:
         logging.set_verbosity_error();torch.set_num_threads(2)
         config=AutoConfig.from_pretrained(str(ROOT),trust_remote_code=True,local_files_only=True)
-        config.disable_ocr=True;config.disable_crop_embeddings=True
+        config.disable_ocr=True;config.disable_crop_embeddings=not roles
         config.detection_model_config.use_pretrained_backbone=False
         # Panel detection only needs the detector, box head and classifier.
         # The 2 GB checkpoint also contains OCR and crop-embedding weights;
         # never materialize those unused tensors for each scanned page.
         from safetensors import safe_open
         net=AutoModel.from_config(config,trust_remote_code=True)
-        required=PANEL_PREFIXES
-        with safe_open(panel_weights(),framework='np') as source:
+        required = PANEL_PREFIXES
+        if roles:
+            required += ('crop_embedding_model.', 'is_this_text_a_dialogue.',
+                         'character_character_matching_head.', 'text_character_matching_head.')
+        with safe_open(ROOT/'model.safetensors' if roles else panel_weights(),framework='np') as source:
             state={name:torch.from_numpy(np.array(source.get_tensor(name),copy=True))
                    for name in source.keys() if name.startswith(required)}
         info=net.load_state_dict(state,strict=False)

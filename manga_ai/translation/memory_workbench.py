@@ -11,6 +11,9 @@ from .series_memory import Evidence, Fact, Position, Scope, SeriesMemory, STORY_
 
 def _registered(root, binding, reference):
     entry = binding['sources'][reference]
+    if 'learning' in entry and reference not in context._evidence_revisions(
+            root, {'sources': {reference: entry}}, service.load, verified_only=True):
+        raise ValueError('Phản hồi hoặc nguồn đã đổi. Cần tạo lại đề xuất.')
     path, _, expected = context._source_entry(root, entry)
     if expected != reference or is_held_out(protected_pages(), entry['position'][0], entry['source_page']):
         raise ValueError('Định danh nguồn không khớp')
@@ -90,6 +93,40 @@ def _register(project, binding, request, root):
     return {**binding, 'pages': targets, 'sources': references}
 
 
+def _auto_link_sources(store, project, binding_path, root, binding):
+    """Recover earlier source locators for this SQLite and scope from sibling bindings."""
+    scope = _scope(binding)
+    earliest = min(Position(*page['position']) for page in binding['pages'].values())
+    registered = {row[0] for row in store.db.execute(
+        """SELECT DISTINCT source_ref FROM evidence
+           WHERE series=? AND edition=? AND order_revision=? AND active=1 AND position<?""",
+        (scope.series, scope.edition, scope.order_revision, earliest.key()))}
+    if not registered:
+        return {}
+    candidates = {}
+    paths = set(root.glob('*.json')) | set(binding_path.parent.glob('*.json'))
+    for path in sorted(paths - {binding_path, project}):
+        try:
+            if (path.name.casefold() == 'key.json' or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > context.BINDING_LIMIT):
+                continue
+            prior = context._binding(path)[0]
+            if _scope(prior) != scope:
+                continue
+        except context.UNAVAILABLE:
+            continue
+        for reference in prior['sources'].keys() & registered:
+            entry = prior['sources'][reference]
+            try:
+                source, _, expected = context._source_entry(root, entry)
+                if source != project and expected == reference and Position(*entry['position']) < earliest:
+                    candidates[reference] = entry
+            except context.UNAVAILABLE:
+                continue
+    live = context._evidence_revisions(root, {'sources': candidates}, service.load)
+    return {reference: candidates[reference] for reference in live}
+
+
 def _list(store, binding, root, query):
     scope = _scope(binding)
     pattern = '%' + str(query or '')[:120] + '%'
@@ -123,14 +160,18 @@ def _list(store, binding, root, query):
 
 
 def _candidates(root, binding, project, page_id):
+    from .utterance import confirmed
     path = context._resolve(root, project)
     page = next((p for p in service.load(path)['pages'] if p['page_id'] == page_id), None)
     if page is None:
         raise ValueError('Không tìm thấy trang nguồn')
     entries = {entry['segment_id']: (ref, entry) for ref, entry in binding['sources'].items()
-               if entry['project'] == path.relative_to(root).as_posix() and entry['page_id'] == page_id}
+               if 'learning' not in entry and entry['project'] == path.relative_to(root).as_posix() and entry['page_id'] == page_id}
     return [{'reference': entries[row['id']][0], 'segment_id': row['id'], 'page_id': page_id,
              'text': row['jp'], 'region_id': row['region_id'], 'revision': row['source_revision'],
+             'speaker': context._confirmed(row, 'speaker', scope=_scope(binding)),
+             'addressee': context._confirmed(row, 'addressee', scope=_scope(binding)),
+             'utterance': confirmed(row, _scope(binding)),
              'position': entries[row['id']][1]['position']}
             for row in page['segments'] if row['id'] in entries and row.get('source_status') == 'verified'][:150]
 
@@ -220,8 +261,13 @@ def _assign_roles(project, binding, request):
         raise ValueError('Nguồn đã đổi; cần đăng ký lại trang')
     if is_held_out(protected_pages(), location['position'][0], location['source_page']):
         raise ValueError('Không chỉnh vai từ màn hình Memory cho trang held-out')
+    if request.get('visual_revision') is not None:
+        from .visual_roles import revision_for
+        if request['visual_revision'] != revision_for(state, binding, page):
+            raise ValueError('Ảnh hoặc mẫu nhân vật đã đổi, cần quét lại.')
+    scan_scope = _scope(binding) if request.get('visual_revision') else None
     if request.get('prescan_revision') is not None and request.get('previous_roles') != [
-            context._confirmed(row, field) for field in ('speaker', 'addressee')]:
+            context._confirmed(row, field, scope=scan_scope) for field in ('speaker', 'addressee')]:
         raise ValueError('Vai OCR đã đổi; chạy lại pre-scan trước khi xác nhận')
     actor = request['editor'].strip()
     if not actor:
@@ -231,7 +277,17 @@ def _assign_roles(project, binding, request):
         if len(value) > 120:
             raise ValueError('ID nhân vật quá dài')
         row[role] = ({'status': 'confirmed', 'candidate': value, 'editor': actor,
+                      'scope': vars(_scope(binding)),
                       'source_revision': row['source_revision']} if value else {'status': 'unknown'})
+    if 'utterance' in request:
+        from .utterance import validate
+        roles = [context._confirmed(row, f, scope=_scope(binding)) for f in ('speaker', 'addressee')]
+        row['utterance'] = dict(status='confirmed', revision=row['source_revision'], scope=vars(_scope(binding)),
+                                roles=roles, editor=actor, frame=validate(request['utterance'], *roles, jp=row['jp']))
+    elif row.get('utterance'):
+        from .utterance import confirmed
+        if not confirmed(row, _scope(binding)):
+            row.pop('utterance')
     service.save(project, state)
     return {'status': 'saved'}
 
@@ -284,8 +340,12 @@ def dispatch(request):
             raise ValueError('Project, database và binding cần là ba file riêng')
         binding = _register(project, _project_binding(binding_path, request), request, root)
         with SeriesMemory(database_path, create=request.get('create') is True) as store:
+            linked = {} if request.get('import_binding') else _auto_link_sources(store, project, binding_path, root, binding)
+            binding['sources'].update(linked)
             write_json(binding_path, binding)
-            return _list(store, binding, root, None)
+            return {**_list(store, binding, root, None),
+                    'auto_link': {'source_count': len(linked),
+                                  'volumes': sorted({entry['position'][0] for entry in linked.values()})}}
     if action == 'restore':
         source = context._resolve(root, request['copy_name'])
         SeriesMemory.restore(source, database_path)
@@ -297,8 +357,9 @@ def dispatch(request):
             store.backup(context._resolve(root, request['copy_name']))
             return {'revision': store.revision}
         if action == 'check':
-            rows = [row[0] for row in store.db.execute('PRAGMA quick_check')]
-            return {'revision': store.revision, 'ok': rows == ['ok'], 'issues': rows}
+            with store.transaction():
+                issues = store.integrity_issues(store.db)
+                return {'revision': store.revision, 'ok': not issues, 'issues': issues or ['ok']}
         if action == 'sources':
             return _candidates(root, binding, request.get('source_project') or project.name, request['page_id'])
         if action == 'roles':
@@ -307,6 +368,12 @@ def dispatch(request):
             return _assign_roles(project, binding, request)
         if action == 'prescan':
             return _prescan(store, project, root, binding, request)
+        if action in ('learning_preview', 'learning_propose'):
+            from .chapter_learning import workbench
+            return workbench(store, project, binding_path, binding, request)
+        if action in ('visual_prescan', 'visual_reference'):
+            from .visual_roles import workbench
+            return workbench(store, project, binding, request)
         if action == 'propose':
             return _propose(store, root, binding, request)
         if action in {'edit', 'approved', 'rejected', 'revoked'}:

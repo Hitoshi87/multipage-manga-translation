@@ -1,0 +1,88 @@
+# R02 — Context Engineering, Story Memory và RAG
+
+**Quyết định cho V5:** ưu tiên bộ nhớ có dẫn chứng theo series, truy xuất bằng SQL cho tên, thuật ngữ và xưng hô đã duyệt. Giữ project JSON làm nguồn chuẩn cho bản dịch, revision và checkpoint. Thử E5 sau khi có tập ví dụ văn phong được phép sử dụng và đối chứng cho thấy SQL cùng rolling context còn bỏ sót. Pre-scan chỉ tạo đề xuất gắn với trang và thời điểm lộ thông tin.
+
+Phạm vi ngày 10/12/2026. MMT local `3ea1760`, MangaT `918c65f` với runtime vendored, đối chiếu cây runtime `aded1be` đã ghim ở R00. Tiếp nối ràng buộc R01 về thứ tự dịch và quyền ghi project. [Kế hoạch](MASTER_RESEARCH_PLAN.md) · [Baseline](MMT_BASELINE.md) · [R01](R01_PERFORMANCE_RESEARCH.md) · [Chỉ mục nguồn](RESEARCH_INDEX.md).
+
+## Kiểm đếm lại dữ liệu sửa tay
+
+Đọc đúng bốn job do `tools/build_style_bank.py:read_edits` chọn. Mỗi dòng yêu cầu có `old != after`. Ghép với `result.json[page].edits` theo volume, trang, region ID và so khớp chính xác nội dung `after`. Đếm bubble duy nhất bằng khóa `(vol, page, region_id)`. Đây là bằng chứng về yêu cầu sửa và kết quả script ghi nhận. Bốn job không cung cấp danh tính người duyệt hay quyết định phê duyệt từng dữ kiện.
+
+| Job ngày 09/12 | Trang trong job | Lượt yêu cầu | Kết quả khớp | Có lý do trong yêu cầu |
+|---|---:|---:|---:|---:|
+| Vol 31 · image_compare | 107 | 189 | 177 | 189 |
+| Vol 32 · image_compare | 133 | 276 | 273 | 276 |
+| Vol 33 · image_compare | 132 | 290 | 288 | 290 |
+| Vol 31 · dialogue_polish | 118 | 296 | 294 | 0 |
+| **Tổng lượt** | | **1.051** | **1.032** | **755** |
+
+Con số “hơn 1.050” đúng khi đếm **lượt yêu cầu**. Có 63 bubble trùng giữa hai job Vol 31 trong danh sách yêu cầu và 60 trùng trong kết quả. Toàn bộ có **988 bubble được yêu cầu, 972 bubble có kết quả khớp**. Trong 19 lượt chưa khớp có 16 lượt ghi skipped và 3 lượt thiếu kết quả ở trang 072 Vol 31 có lỗi chữ không vừa khung. Việc cộng 755 với 294 trộn hai loại bản ghi. Không tự gán `human_approved` từ tên job, lý do sửa, PDF hoặc kết quả apply.
+
+**Trạng thái tập mới.** Quét project chính dưới thư mục The Chef, đếm `runs[].groups[].results[]`. Vol 31/32/33 lần lượt có 969/866/904 kết quả. Vol 34 có 181 trang index, 826 kết quả và 180 PDF. Vol 35 có 30 trang index, 130 kết quả và 27 PDF. Tất cả kết quả trong năm project đều mang trạng thái `needs_review`, số `human_approved` ở cả dịch lẫn lettering là 0. Vol 36–41 có JPEG nguồn, chưa thấy project hay PDF trong các thư mục tập đã kiểm tra. Chưa tìm thấy bộ job `image_compare/dialogue_polish` tương ứng Vol 34+ trong `work/`. Những số này mô tả bản lưu trên máy, không suy ra ai đã đọc hoặc sửa ngoài MMT.
+
+Nguồn đếm gồm `work/chef{31,32,33}_image_compare_20261209/{job-edit,result}.json`, `work/chef31_dialogue_polish_20261209/{job-edit,result}.json` và project `f0ff74fc1153db8a / 505f1c4cc14f311e / ae7096fd75be6aaf / a8c2f99ac832319c / e1732ead21249f9f` theo thứ tự Vol 31–35. Đường dẫn project ba tập đầu cũng có trong [bộ chấm hiện hành](../../../tools/eval_gold.py).
+
+## MMT hiện có gì
+
+| Thành phần đã triển khai | Có thể kế thừa và giới hạn |
+|---|---|
+| Translation Memory | `manga_ai/translation/continuity.py:26 dialogue_memory` chọn tối đa 18 cặp đã hoàn tất từ tối đa 5 trang trước, kiểm tra thứ tự, revision, ưu tiên sửa đã duyệt. `:65 memory_is_current` đối chiếu lại nội dung, trạng thái và cờ. Đây là baseline nội tập. |
+| Integrated Review | `continuity.py:129 review`, `service.py:776 run_group` và chữ ký draft ở dòng 882. Cần thêm phiên bản context được truy xuất vào chữ ký và kiểm tra lại trước khi publish kết quả. |
+| Series Profile và Source Revision | `service.py:112 save_profile` lưu glossary, policy, ví dụ và revision. `:72 same_source`, `:221 edit_source` và `:1251 accept` bảo vệ luồng nguồn/duyệt. `Photoshop_Typeset.jsx:1355 reviewRelayout` có đường ghi sửa về project theo ID. Hồ sơ văn phong và sự kiện trong truyện cần có phạm vi hiệu lực riêng. |
+| Cast Registry và Vision | `cast.py:34 collect_segments`, `:83 analyse`, `:111 render_prompt`, `:156 set_status` có gợi ý và duyệt nhân vật/quan hệ, kể cả cách gọi hai chiều. `grouping.py:22 payload_for_group` vẫn đặt speaker/addressee unknown. `service.py:51 unsafe_cast_snapshot`, `:569 effective_profile` bảo vệ run chứa cast chưa giới hạn thời gian. `vision.py:55 focused_plan`, `:69 _numbered_outlines` có crop đánh số. |
+
+## Sáu cải tiến được chọn
+
+**1. Chapter Memory có bằng chứng và bộ nhớ dài hạn theo series — Adapt.** Trong MangaT, `runtime/desktop_qt_ui/mangat_store.py:147–172` định nghĩa `memory`, `known_from` và `memory_sources` với release, trang, trích dẫn, provider và model. `mangat_memory.py:111 parse_notes` kiểm tra quote có trong OCR. `:166 save_notes` phân biệt nguồn và tránh ghi trùng. `mangat_continuation.py:489 publish_chapter` ghi summary và address observations theo revision khi hoàn tất. Đây là **mã đã triển khai trong prototype**. Quote khớp chứng minh đoạn chữ tồn tại, chưa chứng minh diễn giải AI đúng. V5 nên tạo note đề xuất khi đóng chương, cho editor duyệt từng claim tại trang gốc. Summary tự do chỉ dùng trong hàng đợi rà. Summary dùng để dịch phải ghép từ claim đã duyệt và mang toàn bộ evidence ID. Ghi story fact dài hạn khi có reviewer, thời điểm tiết lộ và bằng chứng còn hiệu lực. Phụ thuộc vào liên kết manifest–segment–revision. SQL, import job và review thủ công chạy offline.
+
+**2. Nhân vật, người nói/nghe và xưng hô có hướng — Adapt.** `mangat_continuation.py:108 continuation_context` lấy các chương trước, tối đa năm chương gần cho summary. Dòng 154–165 phân biệt A→B, dòng 170–188 đưa quan sát xưng hô máy tạo vào context với nguồn. `mangat_store.py:575 memory_is_earlier` cho phép một số term/style/address thiếu mốc. V5 chỉ cho phép policy biên tập toàn series đã duyệt dùng mốc toàn cục. Quan hệ trong truyện cần anchor. Gắn ID nhân vật độc lập với alias và furigana, cho mỗi bubble hai trường speaker/addressee với bằng chứng và trạng thái riêng. Lưu “tự xưng” và “gọi đối phương” cùng chiều A→B, theo scene, register và khoảng hiệu lực. Đổi vai A/B, độc thoại, lời kể, lời trích hay nói với cả nhóm đều cần xử lý riêng. Khi thiếu một đầu, trả `unknown`, giữ bản dịch trung tính nếu nguồn cho phép hoặc gắn cờ rà. Hai luật đã duyệt xung đột cùng phạm vi thì yêu cầu editor xử lý, không chọn theo similarity.
+
+**3. SQLite phụ trợ, xác nhận và invalidation — Adopt cho thiết kế.** `mangat_store.py:167–212` có bảng provenance, overrides, edition pairs, snapshots, summaries, address observations và jobs. `mangat_continuation.py:210 resumable_run`, `:240 snapshot` là điểm đối chiếu khi resume. MMT tiếp tục sở hữu source và bản dịch trong JSON. Kho SQLite theo series chỉ chứa chỉ mục và quyết định có version. Nhập lại cùng evidence digest phải idempotent. Sửa OCR, bản dịch nguồn, pairing, vị trí đọc hoặc thu hồi phê duyệt tạo revision mới và đánh stale các claim, embedding, summary và context phụ thuộc. Khi khởi động lại sau lỗi giữa hai kho, đọc lại JSON theo digest rồi dựng lại phần dẫn xuất. Không sửa project từ tác vụ retrieval.
+
+**4. Reference Edition và bản dịch cũ — Benchmark.** `mangat_continuation.py:252 fingerprints` tạo thumbnail xám 16×24. `:267 match_pages` nhận anchor khớp hai chiều, đơn điệu, có ngưỡng điểm và khoảng cách với lựa chọn thứ hai. Khi nhiều anchor, hàm chỉ trả ba vị trí đại diện. `:324 compare` kiểm tra cặp edition EN/VI cùng số chương, có đường gọi Gemini ở `:296 ask_gemini`. Đối với The Chef JP/VI, ưu tiên cùng manifest/digest và region ID, sau đó mới đề xuất ghép trang bằng ảnh. Bản khác edition phải có ánh xạ bubble được kiểm tra trước khi trích. Trang chèn, trang đôi, bản crop/mirror, câu đảo vai, OCR sai hoặc trang trắng giống nhau thì để unmatched. Dùng câu Việt cũ làm ví dụ biên tập khi có quyền và đã xác nhận. Một bản dịch được duyệt về lời văn vẫn cần bằng chứng riêng để suy ra quan hệ hay sự kiện.
+
+**5. SQL trước, E5 cho câu hỏi ngữ nghĩa — Benchmark.** `runtime/manga_translator/mangat_rag.py:124 _queries`, `:157 _rank_examples`, `:208 style_examples` mở index read-only rồi xếp hạng ví dụ xưng hô/giọng văn từ **tác phẩm khác**. `manga_translator.py:5478` nối vào pipeline, `translators/common.py:1945` đưa ví dụ vào context. Đây là prototype có đường gọi thật, với starter 12 câu. Nó không cung cấp kho canon liên tập cho The Chef. V5 dùng SQL chính xác cho alias, tên đọc đã duyệt, thuật ngữ, quan hệ và A→B có mốc. Chỉ bật semantic khi cần tìm cách diễn đạt tương tự trong tập văn phong đã duyệt. Dùng E5 Small local và cosine top-k sau bộ lọc quyền, thời gian, split, ngôn ngữ và mục đích. `manga_ai/alignment_assist.py:30 encode` hiện thêm `query:` cho mọi chuỗi để đối chiếu đối xứng. Ghim phiên bản model, prefix và pooling. Nếu thử query/passage bất đối xứng, phải dựng index riêng và đo lại. Điểm cosine chỉ dùng xếp hạng, không cấp quyền ghi facts.
+
+**6. Chapter Pre-scan có giới hạn và Selective Vision — Benchmark.** Giao diện Lilyzono có tùy chọn quét ngữ cảnh nhân vật/xưng hô cả chương và gửi ảnh đánh số. Chỉ xác minh được tính năng công bố ở UI. Thuật toán, giá mỗi chương, độ chính xác, commit và giấy phép triển khai web chưa xác minh. MMT đã có crop đánh số và Integrated Review. Thử biến thể đọc OCR có sẵn, chia theo scene và chọn đúng bubble bị tranh chấp. Pre-scan có thể phát hiện anchor cho các trang sau trong bộ đệm riêng. Prompt dịch trang sớm chỉ nhận dữ kiện đã lộ tại vị trí đó. Với nhóm dịch vượt ranh giới tiết lộ, chia nhóm hoặc dùng cutoff của bubble sớm nhất. Mọi ID gợi ý từ Vision ở trạng thái proposed. Gặp nhân vật ngoài khung, mặt giống nhau hoặc tail không rõ thì chuyển reviewer. [Lilyzono Web, phần thiết lập bản dịch](https://lilyzono.pages.dev/).
+
+**Giấy phép và mức trưởng thành.** Mã Qt/runtime ở cả hai cây MangaT là GPL-3.0, tài liệu/top-level gốc MangaT theo Apache-2.0. Starter corpus có điều khoản GPL-3.0, corpus nghiên cứu tách riêng có yêu cầu quyền phân phối. Chỉ kế thừa nguyên lý và đo trên dữ liệu local đã có quyền. Mô hình multilingual-e5-small khai báo MIT. Quyền dùng bản dịch, bản tham chiếu và bằng chứng manga phải ghi riêng cho mỗi nguồn. Source browser, Novel, EPUB và shared packs được ghi **Proposed** trong `docs/work/STATUS.md:7–12`. Sáu mục V5 trên là đề xuất nghiên cứu. [NOTICE MMT](../../../models/NOTICE.md) · [Nguồn và giấy phép R00](RESEARCH_INDEX.md).
+
+## Schema và vòng đời đề xuất
+
+Mốc truyện là khóa có thứ tự `(volume, chapter/menu, page_ordinal, segment_order)` trong **một edition**. Catalog ánh xạ mốc giữa các edition đã xác nhận. `known_at` là lúc độc giả biết dữ kiện, độc lập thời điểm sự kiện xảy ra hoặc ngày editor duyệt. Khoảng `[valid_from, valid_to)` biểu diễn giai đoạn luật xưng hô có hiệu lực.
+
+| Bảng | Trường và ràng buộc quan trọng |
+|---|---|
+| source_revision, evidence | ID series/edition/project/page/segment, digest ảnh và text, source revision, vị trí đọc, origin, trích dẫn hoặc tham chiếu crop local, rights, reviewer và dấu thời gian. Khóa unique theo nguồn + revision + đoạn. |
+| entity, claim, claim_evidence | ID ổn định cho nhân vật. Claim có loại alias/term/fact/summary_member/address, subject/object ID, payload, scene, register, known_at, valid_from/to, confidence của đề xuất, status, review event và revision. Claim gắn nhiều evidence. Claim address cần đủ hai entity, chiều, tự xưng và cách gọi hoặc ghi rõ vế nào được xác nhận. |
+| attribution, edition_anchor | Segment + revision + speaker/addressee riêng biệt, giá trị unknown hợp lệ, trạng thái và evidence cho từng vai. Anchor ghi hai edition, page/bubble, digest hai phía, điểm ghép, người xác nhận. |
+| review_event, dependency, context_snapshot | Lịch sử append-only về đề xuất/duyệt/bác/thu hồi. Cạnh phụ thuộc từ nguồn tới claim/summary/vector/context. Snapshot ghi cutoff, profile revision, memory revision, ordered IDs + digest, budget, model/prefix và hash payload theo run/group. |
+| style_example, embedding | Cặp câu, nguồn, quyền, split, approval, mốc và revision của ví dụ. Vector trên đĩa có model hash, chiều và version encode. Index SQL theo series + loại + subject/object + trạng thái + known_at. |
+
+**Luồng ghi:** project JSON/job sửa/bản tham chiếu → đối chiếu ID, revision và quote → evidence → proposed → editor kiểm tra ảnh/nguồn → confirmed hoặc rejected. Chỉ published revision đã duyệt mới vào SQL phục vụ dịch. Tăng memory revision trong cùng transaction với quyết định. Dữ kiện dẫn xuất cần mọi tổ tiên còn hiệu lực.
+
+**Luồng đọc:** đóng băng group và vị trí đầu → lấy rolling Memory hợp lệ → lọc cùng series/edition hoặc anchor đã duyệt, rights, confirmed, evidence còn khớp, known_at ≤ vị trí được phép và khoảng hiệu lực → SQL tên/quan hệ → nếu cần văn phong thì E5 top-3 trong phần corpus đủ điều kiện → đóng gói nguồn, ưu tiên policy và dữ kiện được duyệt, giới hạn token → draft → Integrated Review dùng cùng snapshot → kiểm tra source, context và revision dưới khóa trước publish. Với memory rút từ kết quả **dịch**, chỉ đọc nhóm trước đã chốt ở vị trí nhỏ hơn target. Nếu snapshot đổi trong lúc chờ API, loại kết quả stale và checkpoint lý do. Nếu DB thiếu/hỏng, dùng context nội tập hiện có và ghi chế độ fallback. Không dùng summary đã xem toàn chương để trả lời một bubble sớm hơn bằng cách chỉ thay nhãn cutoff.
+
+## Chi phí và phép đo R02
+
+Đo offline trên Mac mini M4 16 GB, dùng câu tổng hợp, SQLite trong RAM và E5 ONNX CPU hai luồng có sẵn. 1.000 dòng SQL với index `(series,subject,valid_from)`, 100 tra cứu exact theo key/cutoff. NumPy tìm top-3 trong 1.000 vector ngẫu nhiên chuẩn hóa, 384 chiều float32, 100 lượt. E5 encode từng câu ngắn, 30 lượt warm. Các phép đo này khảo sát chi phí, chưa đo chất lượng retrieval hay DB production trên đĩa.
+
+| Khâu | p50 | p95 |
+|---|---:|---:|
+| SQL exact, một lookup | 0,002 ms | 0,011 ms |
+| E5 encode một câu warm | 1,70 ms | 1,78 ms |
+| Cosine + chọn top-3 | 0,055 ms | 0,106 ms |
+
+Lượt encode đầu **4,78 s**, peak RSS toàn tiến trình **713 MiB**, gồm Python, runtime, model và dữ liệu thử. Vector thô 1.000 × 384 × 4 byte khoảng 1,46 MiB. Dự kiến chi phí nằm chủ yếu ở nạp model và context gửi provider. Trên máy dùng chung với Photoshop, chỉ nạp E5 khi cần và tuân theo pressure/queue R01. Đo lại cold start, disk I/O và RSS khi chạy đồng thời.
+
+SQL, E5 và import local cần **0 API call**. Chèn context vào draft/review tăng input token. Ngân sách đề xuất ≤512 token bổ sung mỗi lần gửi, tối đa 3 ví dụ. Nếu có 10 nhóm dùng cả hai lượt, trần dự toán là 10.240 input token bổ sung. Selective Vision thử tối đa một yêu cầu bổ sung cho mỗi scene chưa giải quyết, với trần thử nghiệm 10% số nhóm và ghi image tokens thực tế. Đối chứng có thể dùng ảnh đã gửi ở luồng Vision hiện tại. Chỉ tính USD từ giá provider và usage của lượt được phép. R02 không gọi provider.
+
+## Benchmark và điều kiện đưa vào V5
+
+1. **Đóng băng corpus trước khi dựng index.** Dùng 15 trang trong `tools/eval_pages.json` làm held-out cũ. Trong bốn job, các trang này chứa 41 lượt image_compare và 7 lượt polish, tổng 47 bubble duy nhất trong yêu cầu. Loại mọi revision, bản dịch, trích dẫn, crop, edition pair, summary, vector và near-duplicate liên quan khỏi corpus, prompt mẫu và glossary phát sinh. `tools/build_style_bank.py:style_bank` đã loại trang theo danh sách nhưng `checked_names` đi đường riêng. Có một mục của `tools/verified_names.json` lấy từ Vol 33 trang 008 nằm trong held-out. Loại cả dẫn xuất của mục này khỏi nhánh đánh giá. Giữ gold riêng, chỉ scorer đọc. Test tiến thời gian trên scene hoặc tập mới nguyên vẹn sau khi editor lập gold độc lập. Hiện Vol 34–35 chưa có nhãn duyệt trong project để tính độ chính xác.
+2. **A/B có thể quy trách nhiệm.** A = MMT hiện tại với cùng profile đã lọc rò rỉ. B = A + SQL đã duyệt. C = B + style E5. D = B hoặc C + selective pre-scan. Giữ nguyên group, source revision, provider/model, giới hạn token và prompt ngoài phần thử. Trước hết dùng replay để đo retrieval và kiểm tra payload. Đánh giá tác động lên bản dịch cần output ghép cặp và editor chấm mù, hoặc lượt dịch được cấp phép riêng. Báo số trường hợp đủ điều kiện cùng mẫu số, theo volume, gồm ca đủ/thiếu chủ thể.
+3. **Điều kiện bắt buộc.** 0 fact chưa duyệt hoặc biết từ tương lai lọt vào kênh dữ kiện. 0 luật đảo A→B/B→A, 0 luật theo cặp được áp khi một vai unknown. Sau sửa OCR, thu hồi duyệt, đổi thứ tự trang, đổi edition hoặc resume với snapshot cũ, mọi fixture phải loại được artifact stale và giữ nguyên sửa tay. Kiểm tra đồng thời hai editor, quote đúng nhưng diễn giải sai, hai người trùng tên và alias lộ muộn.
+4. **Ngưỡng quyết định đề xuất.** B cần giảm ≥20% lỗi tên/xưng hô trên nhóm đã gán vai đủ bằng chứng so với A, giữ nguyên hoặc giảm lỗi nghiêm trọng ở nhóm unknown. C chỉ được giữ nếu editor ưu tiên cách diễn đạt của C trong trên 50% cặp khác nhau, có đủ mẫu để khoảng tin cậy 95% vượt 50%, và không tăng lỗi dữ kiện. D cần giảm ≥20% số ca attribution sai so với cùng nhánh không pre-scan ở ngân sách nêu trên. Với dưới 30 ca dương theo loại, ghi kết quả thăm dò. Đo abstention, precision@3 do editor chấm, token/call, API p95, cold load và p95 retrieval warm trên đĩa, mục tiêu ≤50 ms/nhóm. So RAM và swap khi chạy cùng Photoshop theo R01.
+5. **Backlog.** **Defer** Qdrant, Qwen3 Embedding, BGE-M3 và reranker cho tới khi E5 + SQL hụt mục tiêu đã đo. **Defer** Knowledge Graph và migration toàn bộ JSON tới khi truy vấn quan hệ nhiều bước hoặc độ trễ chứng minh nhu cầu. **Reject** tự phong fact theo cosine/độ tự tin AI, import mọi PDF như bản đã duyệt, hoặc đưa tóm tắt cuối chương vào đầu chương.
+
+R02 dừng ở thiết kế, kiểm chứng nguồn, kiểm đếm artifact và microbenchmark local. Chất lượng xưng hô, lợi ích RAG và độ chính xác của pre-scan vẫn cần đánh giá held-out.

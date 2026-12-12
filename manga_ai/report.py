@@ -7,11 +7,11 @@ top of the list covers the real problems.
 """
 import base64
 import io
-import json
 from html import escape
 from pathlib import Path
 
-from .io import read_json
+from .io import read_json, write_json
+from .project_lock import project_lock
 from .translation import service
 
 # Reasons in plain language, grouped by how urgently a person should act.
@@ -37,6 +37,63 @@ REASONS = {
     'no_dialogue': (LOOK, 'Máy đề xuất bỏ trống vùng này; đối chiếu ảnh gốc trước khi chèn chữ'),
     'speaker_unclear': (LOOK, 'Chưa rõ ai nói với ai (cách xưng hô)'),
     'address_terms_changed': (LOOK, 'Lượt kiểm tra ngữ cảnh đã sửa cách xưng hô; cần duyệt quan hệ người nói/người nghe'),
+    'meaning_adoption_added': (FIX, 'Kiểm nghĩa 引き取る: câu Việt có thể đã thêm ý nhận làm con nuôi'),
+    'meaning_temporary_care': (FIX, 'Kiểm nghĩa 預かる: trông nom tạm đến khi người thân đón về'),
+    'meaning_negation': (LOOK, 'Đối chiếu câu phủ định với bản Nhật'),
+    'meaning_agent': (LOOK, 'Kiểm tra người thực hiện và người nhận hành động'),
+    'meaning_listener': (LOOK, 'Kiểm tra căn cứ gọi người nghe theo giới tính'),
+    'meaning_address_pair': (LOOK, 'Đối chiếu cách tự xưng và gọi người nghe theo chiều đã duyệt'),
+    'meaning_name_part': (LOOK, 'Kiểm tra cách đọc tên người nghe theo họ tên đã duyệt'),
+    'meaning_ratio': (LOOK, 'Kiểm tra tỷ lệ cụ thể có căn cứ trong câu Nhật không'),
+    'meaning_reading': (LOOK, 'Kiểm tra tên theo furigana đã xác nhận'),
+    'meaning_reading_conflict': (LOOK, 'Đối chiếu cách đọc mâu thuẫn với tên đã duyệt'),
+    'meaning_nickname': (LOOK, 'Kiểm tra cách phiên âm biệt danh'),
+    'meaning_elder': (LOOK, 'Đối chiếu xưng hô với người lớn tuổi và quan hệ đã duyệt'),
+    'meaning_term': (LOOK, 'Đối chiếu thuật ngữ với Series Memory'),
+    'meaning_permission': (LOOK, 'Kiểm tra bên cấp phép và bên xin phép'),
+    'meaning_passive': (LOOK, 'Kiểm tra ai bị hủy hôn và ai chịu tai tiếng'),
+    'meaning_population': (LOOK, 'Phân biệt thưa dân và già hóa dân số'),
+    'meaning_fragment': (LOOK, 'Kiểm tra ý muốn tự thêm vào câu bỏ lửng'),
+    'meaning_referent': (LOOK, 'Kiểm tra chi tiết về người đã nhắc trước đó'),
+    'meaning_rebuke': (LOOK, 'Kiểm tra sắc thái trách mắng có bị dịch quá lời không'),
+    'meaning_watercourse': (LOOK, 'Đối chiếu đúng đoạn sông được nhắc đến'),
+    'meaning_fish': (LOOK, 'Kiểm tra tên loài cá theo từ gốc'),
+    'meaning_direct_praise': (LOOK, 'Đối chiếu người được khen với người đang nghe'),
+    'meaning_apprentice': (LOOK, 'Kiểm tra ai là học trò, ai là người nhận đệ tử'),
+    'meaning_mixed_language': (LOOK, 'Kiểm tra từ tiếng Anh lẫn vào lời thoại tiếng Việt'),
+    'meaning_deixis': (LOOK, 'Kiểm tra chi tiết được chỉ bằng cử chỉ trong tranh'),
+    'meaning_travel': (LOOK, 'Kiểm tra mục đích chuyến đi'),
+    'meaning_collective': (LOOK, 'Xác định người nghe có thuộc nhóm đang nói tới hay không'),
+    'meaning_award': (LOOK, 'Phân biệt tên tác phẩm với tên lễ trao giải'),
+    'meaning_stammer': (LOOK, 'Phân biệt nói lắp với lời phủ nhận'),
+    'meaning_active': (LOOK, 'Phân biệt còn làm nghề với đỉnh cao sự nghiệp'),
+    'meaning_euphemism': (LOOK, 'Kiểm tra hàm ý của từ nói tránh trong cảnh'),
+    'meaning_farewell': (LOOK, 'Đối chiếu vai trong lời chào khi ra khỏi nhà'),
+    'meaning_register': (LOOK, 'Kiểm tra mức độ gay gắt của lời yêu cầu'),
+    'meaning_greeting': (LOOK, 'Kiểm tra lời chào khách'),
+    'meaning_extent': (LOOK, 'Kiểm tra mức độ và phủ định trong khẩu ngữ'),
+    'meaning_result': (LOOK, 'Đối chiếu kết quả thi đấu'),
+    'meaning_repetition': (LOOK, 'Phân biệt số lần và số phần'),
+    'meaning_reply': (LOOK, 'Kiểm tra câu trả lời phủ định'),
+    'meaning_reflexive': (LOOK, 'Kiểm tra ai tự thực hiện hành động'),
+    'meaning_species': (LOOK, 'Đối chiếu loại thịt với nguyên liệu gốc'),
+    'meaning_question': (LOOK, 'Kiểm tra câu nghi vấn đã thành lời khẳng định'),
+    'meaning_title': (LOOK, 'Đối chiếu chức danh với vai đã duyệt'),
+    'meaning_stature': (LOOK, 'Kiểm tra nghĩa chỉ tầm vóc và vị thế'),
+    'meaning_topic': (LOOK, 'Kiểm tra đối tượng đang nói tới ở câu trước'),
+    'meaning_ingredient': (LOOK, 'Kiểm tra màu sắc và cách chế biến nguyên liệu'),
+    'meaning_build': (LOOK, 'Phân biệt vóc dáng với đặc điểm làn da'),
+    'duplicate_region': (LOOK, 'Hai vùng chồng nhau có cùng lời thoại. Đối chiếu ảnh trước khi dàn chữ.'),
+    'meaning_time': (LOOK, 'Kiểm tra thời điểm và số ngày trước hoặc sau'),
+    'meaning_name': (LOOK, 'Đối chiếu tên trong câu với tên đã duyệt'),
+    'meaning_full_name': (LOOK, 'Tách thán từ tiếng Nhật khỏi tên nhân vật'),
+    'meaning_echo': (LOOK, 'Kiểm tra cách gọi được nhắc lại, tránh thay bằng tên riêng'),
+    'meaning_distal': (LOOK, 'Kiểm tra người được hỏi và người thực hiện hành động ở đằng kia'),
+    'meaning_affiliation': (LOOK, 'Đối chiếu chức danh với nguồn, tránh suy từ nơi làm việc'),
+    'meaning_event': (LOOK, 'Đối chiếu tên sự kiện thể thao với câu Nhật'),
+    'dialogue_check_omitted': (LOOK, 'Thiếu chỗ để kiểm nghĩa, cần rà bản dịch'),
+    'dialogue_memory_omitted': (LOOK, 'Thiếu tên hoặc cách xưng hô đã duyệt, cần rà bản dịch'),
+    'dialogue_scene_omitted': (LOOK, 'Thiếu câu ngữ cảnh ưu tiên khi rút gọn Review'),
     'dialogue_review_failed': (LOOK, 'Lượt kiểm tra xưng hô chưa chạy được; bản dịch ban đầu được giữ lại'),
     'bilingual_backup_failed': (LOOK, 'Chưa xuất được bản đối chiếu Nhật–Việt riêng; bản nháp và bản sửa vẫn nằm trong project'),
     'dialogue_review_skipped': (LOOK, 'Nhóm quá dài để kiểm tra xưng hô thêm; cần rà soát bản dịch'),
@@ -151,11 +208,13 @@ def summarise(pages, items):
             'items_note': sum(1 for i in items if i['severity'] == NOTE)}
 
 
-def _texts(project):
+def _texts(project, run_id=None):
     state = service.load(project)
     rows = {}
-    if state['runs']:
-        for g in state['runs'][-1]['groups']:
+    runs = state['runs']
+    run = next((r for r in reversed(runs) if run_id is None or r['id'] == run_id), None)
+    if run:
+        for g in run['groups']:
             for v in g['results']:
                 rows[v['id']] = (v.get('lettering_translation') if v.get('lettering_status') == 'human_approved' else None) or v['semantic_translation']
     out = {}
@@ -167,14 +226,16 @@ def _texts(project):
 
 
 def _report_texts(project, log):
-    texts = _texts(project)
-    extra = {}
+    by_run = {}
     for page in log.get('pages', []):
-        source = page.get('source_project')
-        if source and source != str(project):
-            if source not in extra:
-                extra[source] = _texts(source)
-            texts.update({key: value for key, value in extra[source].items() if key[0] == page['page']})
+        source = page.get('source_project') or str(project)
+        run_id = page.get('source_run_id')
+        if run_id is None and Path(source).resolve() == Path(project).resolve():
+            run_id = log.get('run_id')
+        by_run.setdefault((source, run_id), set()).add(page['page'])
+    texts = {}
+    for (source, run_id), pages in by_run.items():
+        texts.update((key, row) for key, row in _texts(source, run_id).items() if key[0] in pages)
     return texts
 
 
@@ -295,23 +356,26 @@ def _item_key(item):
 
 def load_state(state_path):
     try:
-        data = json.loads(Path(state_path).read_text(encoding='utf8'))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        data = read_json(state_path)
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict):
+        raise ValueError('Trạng thái rà soát không hợp lệ')
+    return data
 
 
 def mark_reviewed(state_path, keys, status='done'):
     """Remember which items a person has dealt with; returns how many items are now marked."""
     if status not in ('done', 'open'):
         raise ValueError('Trạng thái không hợp lệ')
-    state = load_state(state_path)
-    for key in keys:
-        if status == 'done':
-            state[key] = 'done'
-        else:
-            state.pop(key, None)
-    Path(state_path).write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf8')
+    with project_lock(str(Path(state_path).resolve()) + '.review'):
+        state = load_state(state_path)
+        for key in keys:
+            if status == 'done':
+                state[key] = 'done'
+            else:
+                state.pop(key, None)
+        write_json(state_path, state)
     return len(state)
 
 

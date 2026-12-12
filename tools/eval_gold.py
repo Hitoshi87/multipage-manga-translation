@@ -24,7 +24,7 @@ from manga_ai.io import read_json, write_json
 from manga_ai.runtime.resources import sha256_file
 from manga_ai.translation import service
 from manga_ai.translation.dialogue import strip_honorifics
-from manga_ai.translation.prompts import STYLE_EXAMPLES_LIMIT
+from manga_ai.translation.prompts import STYLE_EXAMPLES_LIMIT, chef_profile
 from manga_ai.translation.qa import qa_warnings
 from tools.build_style_bank import checked_names, glossary_name_lines, read_edits, style_bank as build_style_bank
 
@@ -33,7 +33,7 @@ PROJECT_FILES = {
     32: "project_505f1c4cc14f311e.json",
     33: "project_ae7096fd75be6aaf.json",
 }
-CHEF_FORBIDDEN_TERMS = ("Ajisawa", "Ajizawa")
+CHEF_FORBIDDEN_TERMS = ("Ajizawa",)
 QA_METRICS = {
     "forbidden_terms": "glossary_leftover",
     "honorific_left": "honorific_left",
@@ -61,7 +61,7 @@ def load_gold(repo):
 
 
 def live_profile(profile, names, style_bank):
-    aliases = f"{' / '.join(CHEF_FORBIDDEN_TERMS)} → Shinjuku"
+    aliases = "Ajizawa → Ajisawa"
     glossary = profile["glossary"]
     existing = set(glossary.splitlines())
     names_to_add = [line for line in glossary_name_lines(names) if line not in existing]
@@ -77,10 +77,10 @@ def live_profile(profile, names, style_bank):
                 combined = "\n".join(filter(None, (examples, line)))
                 if line not in examples.splitlines() and len(combined) <= STYLE_EXAMPLES_LIMIT:
                     examples = combined
-    return {
+    return chef_profile({
         **profile, "glossary": glossary, "style_examples": examples,
         "forbidden_terms": list(dict.fromkeys([*profile.get("forbidden_terms", []), *CHEF_FORBIDDEN_TERMS])),
-    }
+    }, benchmark=True)
 
 
 def translate_sample(state, pages, profile):
@@ -247,7 +247,7 @@ def evaluate(variant, chef_root, repo=ROOT, live=False):
             output = translate_sample(state, pages, configured)
         run = output["runs"][-1]
         profile = next(record for record in output["profiles"] if record["revision"] == run["profile_revision"])
-        terms = dict.fromkeys([*CHEF_FORBIDDEN_TERMS, *profile["values"].get("forbidden_terms", [])])
+        terms = dict.fromkeys([*CHEF_FORBIDDEN_TERMS, *chef_profile(profile["values"], benchmark=True).get("forbidden_terms", [])])
         rows, groups = sampled_output(output, output["pages"] if live else pages, vol, terms)
         all_rows.update(rows)
         all_groups.extend(groups)

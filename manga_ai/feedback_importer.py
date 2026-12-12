@@ -665,6 +665,42 @@ def _find_segment_and_row(state: dict, run_id: str, segment_id: str):
     return run, group, row, segment, seg_page[segment_id], current_segs
 
 
+def current_semantic_approvals(state):
+    """Return only the latest live semantic approval per segment, never layout receipts."""
+    live = {s['id']: s for p in state['pages'] for s in p['segments']}
+    results = {(run['id'], row['id']): (run, group, row)
+               for run in state.get('runs', []) for group in run.get('groups', [])
+               for row in group.get('results', [])}
+    latest = {}
+    for key, item in state.get('feedback_decisions', {}).items():
+        if item.get('intent') == 'approve_semantic':
+            latest[item['segment_id']] = (key, item)
+    approved = {}
+    for sid, (key, item) in latest.items():
+        seg = live.get(sid)
+        match = results.get((item['run_id'], sid))
+        if (not match or not seg or seg.get('source_status') != 'verified' or seg.get('exclusion')
+                or item.get('decision_id') != key or not item.get('reviewer')
+                or item.get('held_out') or item.get('corpus_eligible') is not True
+                or item.get('source_revision') != seg['source_revision']
+                or item.get('region_id') != seg['region_id'] or item.get('page_id') != seg['page_id']):
+            continue
+        run, group, row = match
+        if (item.get('profile_revision') != run.get('profile_revision')
+                or row.get('status') != 'human_approved' or not item.get('text')
+                or row.get('semantic_translation') != item['text'] or not service.same_source(row, seg)
+                or any(not service.same_source(c, live.get(c['id']), allow_model_exclusion=True)
+                       for c in group.get('context', []))):
+            continue
+        before = next((h.get('text') for h in reversed(row.get('history', []))
+                       if h.get('decision_id') == key), None)
+        changed = bool(before and item.get('text_overwritten') is True and
+                       ''.join(before.split()) != ''.join(item['text'].split()))
+        approved[sid] = dict(id=key, text=item['text'], changed=changed, before=before,
+                             volume=item.get('volume'))
+    return approved
+
+
 def apply_decision(
     project_path: str | Path,
     decision: dict,

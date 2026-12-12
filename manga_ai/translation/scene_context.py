@@ -101,6 +101,26 @@ _VOCATIVE = re.compile(r'^([^、。！？,:\n]{1,22})[、,]')
 _HONORIFICS = ('ちゃん', 'くん', 'さま', 'さん', '先生', '君', '様')
 
 
+def direct_address(text, aliases):
+    """Only explicit calls, never a bare name, reported speech or topic marker."""
+    line = re.sub(r'\s+', '', normalized(text))
+    if any(c in line for c in '「」『』“”'):
+        return None
+    matches = set()
+    for spelling, ids in aliases.items():
+        name = normalized(spelling)
+        if not name:
+            continue
+        for title in _HONORIFICS:
+            cue = name + title
+            if (re.fullmatch(r'(?:あの|おい|ねえ|すいません|すみません|いいか)?' + re.escape(cue)
+                             + r'(?:[っッ、,!?.…]*|俺.*|私.*|大丈夫.*|いらっしゃい.*)', line)
+                    or re.search(r'(?:だね|だよ|ですよ|ですか|ますよ|だろ|[、,!?])' + re.escape(cue)
+                                 + r'[っッ!?.…]*$', line)):
+                matches.update(ids)
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def character_candidates(text, aliases):
     """Collect mentions and explicit labels. Names in dialogue alone do not assign roles."""
     names = {}
