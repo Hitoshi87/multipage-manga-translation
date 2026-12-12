@@ -211,6 +211,222 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(meta['status'], 'skipped_input_limit')
         self.assertIn('dialogue_review_skipped', result[0]['_qa_warnings'])
 
+    def test_context_qa_contrasts_and_quotes(self):
+        from manga_ai.translation.qa import context_warnings
+        cases = [
+            ('見た事はなかったが…', 'Tôi đã tận mắt thấy.', 'Tôi chưa từng thấy.', 'meaning_negation'),
+            ('僕が君を助けた。', 'Cậu đã cứu tôi.', 'Cậu được tôi cứu.', 'meaning_agent'),
+            ('３日後', '3 ngày trước.', '3 ngày nữa.', 'meaning_time'),
+            ('明日の大会', 'Hội thi hôm qua', 'Hội thi ngày mai', 'meaning_time'),
+            ('蓮君', 'Chào Rin.', 'Chào Ren.', 'meaning_name'),
+        ]
+        fact = {'kind':'alias', 'target_ids':['t'], 'object':'蓮', 'value':'Ren'}
+        for jp, bad, good, expected in cases:
+            target = {'id':'t', 'jp':jp}
+            with self.subTest(jp=jp):
+                self.assertEqual(context_warnings(target, bad, [fact]), [expected])
+                self.assertFalse(context_warnings(target, good, [fact]))
+                self.assertFalse(context_warnings({'id':'t','jp':'「'+jp+'」'}, bad, [fact]))
+        self.assertFalse(context_warnings({'id':'b', 'jp':'蓮君'}, 'Chào Rin.', [fact]))
+
+    def test_v2_turn_cues_distinguish_echo_and_listener_from_agent(self):
+        from manga_ai.translation.continuity import turn_checks
+        from manga_ai.translation.qa import context_warnings, source_checks
+        previous = {'id':'q', 'jp':'ねえお兄さん、向こうでは何をしているの？', 'source_status':'verified'}
+        echo = {'id':'a', 'jp':'お、お兄さん！？', 'source_status':'verified'}
+        payload = {'segments':[echo], 'context_only':[previous]}
+        self.assertEqual(turn_checks(payload, {'q':0,'a':1})['a'], ['meaning_echo'])
+        self.assertFalse(turn_checks(payload, {'q':0,'a':2})['a'])
+        self.assertFalse(source_checks(echo,'どうした？'))
+        self.assertFalse(source_checks({**echo,'source_status':'unreviewed'}, previous['jp']))
+        self.assertFalse(source_checks({**echo,'jp':'「お兄さん！？」'}, previous['jp']))
+        self.assertFalse(source_checks({**previous,'jp':'君は何をしてる？'}))
+        self.assertFalse(source_checks({**previous,'jp':'君は向こうでは何をしているの？'}))
+        self.assertFalse(source_checks({**previous,'jp':'あそこで何をやってるの？'}))
+        facts = [{'kind':'character','value':'Ren','target_ids':['a'],'object':'蓮'}]
+        for target, checks, bad, good in [
+            (previous,['meaning_distal'],'Anh đang làm gì vậy?', 'Anh ơi, đằng kia họ đang làm gì?'),
+            (echo,['meaning_echo'],'Ren!?', 'A... anh ơi!?'),
+            ({**echo,'jp':'銀行の山田さんという方からです。'},['meaning_affiliation'],
+             'Giám đốc Yamada gọi.', 'Có người tên Yamada ở ngân hàng gọi.'),
+            ({**echo,'jp':'体育祭のことだよ。'},['meaning_event'],'Là giờ thể dục.', 'Là hội thao.')]:
+            self.assertEqual(source_checks(target,previous['jp']),checks)
+            self.assertEqual(context_warnings(target,bad,facts,checks=checks),checks)
+            self.assertFalse(context_warnings(target,good,facts,checks=checks))
+        self.assertEqual(context_warnings(previous,'Cậu kia đang làm gì?',[],checks=source_checks(previous)),
+                         ['meaning_distal'])
+        call = dict(id='call',jp='アラ林田さん…田中君…',source_status='verified')
+        self.assertEqual(context_warnings(call,'Ara, Hayashida, Tanaka!',[],checks=source_checks(call)),
+                         ['meaning_full_name'])
+
+    def test_v3_name_question_and_beneficiary(self):
+        from manga_ai.translation.qa import context_warnings
+        fact = dict(kind='alias', target_ids=['x'], object='蓮', value='Ren')
+        target = dict(id='x', jp='蓮さんですか？', source_status='verified')
+        self.assertEqual(context_warnings(target, 'Rin ư?', [fact], enhanced=True), ['meaning_name'])
+        self.assertFalse(context_warnings(target, 'Ren ư?', [fact], enhanced=True))
+        self.assertFalse(context_warnings(target, 'Rin ư?', [fact]))
+        target['jp'] = '私は君に教えてもらった。'
+        self.assertEqual(context_warnings(target, 'Tôi đã dạy cậu.', [], enhanced=True), ['meaning_agent'])
+        self.assertFalse(context_warnings(target, 'Cậu đã dạy tôi.', [], enhanced=True))
+
+    def test_duplicate_ocr_requires_same_page_substantial_text_and_overlap(self):
+        from manga_ai.translation.qa import duplicate_regions
+        a = dict(id='a', page_id='p', jp='もう一度だけ。', box=[10,20,60,70])
+        b = dict(a, id='b', box=[12,22,60,70], jp='もう一度だけ！')
+        self.assertEqual(duplicate_regions([a,b]), {'a','b'})
+        for change in (dict(page_id='q'), dict(box=[90,22,60,70]), dict(jp='まだ一度だけ')):
+            self.assertFalse(duplicate_regions([a, {**b, **change}]))
+        self.assertFalse(duplicate_regions([dict(a,jp='……'),dict(b,jp='……')]))
+
+    def test_grounded_checks_stay_scoped_and_skip_unknown_source(self):
+        from manga_ai.translation.qa import grounded_warnings
+        role = dict(kind='role', subject='dr', object='先生', value='bác sĩ', target_ids=['a'])
+        turn = dict(id='a', source_status='verified', jp='先生はまだですか？')
+        payload = dict(segments=[turn], series_memory=dict(facts=[role]))
+        self.assertEqual(grounded_warnings(turn, 'Thầy chưa đến à?', payload, {}), ['meaning_title'])
+        for alt in [dict(id='b'), dict(source_status='unreviewed'), dict(jp='「先生」')]:
+            self.assertFalse(grounded_warnings({**turn, **alt}, 'Thầy chưa đến à?', payload, {}))
+        self.assertFalse(grounded_warnings(turn, 'Bác sĩ chưa đến à?', payload, {}))
+        turn.update(jp='あなたが作ったの？', addressee=dict(status='confirmed', id='visitor'))
+        self.assertEqual(grounded_warnings(turn, 'Cô làm ư?', payload, {}), ['meaning_listener'])
+        self.assertFalse(grounded_warnings(turn, 'Tự tay làm ư?', payload, {}))
+        turn['addressee']['id'] = 'dr'
+        self.assertFalse(grounded_warnings(turn, 'Cô làm ư?', payload, {}))
+
+    def test_grounded_checks_lexical_contrasts_and_negative_controls(self):
+        from manga_ai.translation.qa import grounded_warnings
+        for jp, bad, good, code in [
+                ('大物になれるよ。','Sẽ thành người lớn.', 'Sẽ làm nên chuyện.', 'stature'),
+                ('赤唐辛子も。','Cả ớt khô.', 'Cả ớt đỏ.', 'ingredient'),
+                ('体がごつごつしている。','Da thô ráp.', 'Dáng xương xẩu.', 'build')]:
+            turn = dict(id='a', source_status='verified', jp=jp)
+            self.assertEqual(grounded_warnings(turn, bad, {}, {}), ['meaning_' + code])
+            self.assertFalse(grounded_warnings(turn, good, {}, {}))
+        for jp, vi in [('大人になる。','Thành người lớn.'), ('乾燥赤唐辛子','Ớt khô'), ('肌がゴツゴツ','Da thô ráp')]:
+            self.assertFalse(grounded_warnings(dict(id='t',source_status='verified',jp=jp), vi, {}, {}))
+
+    def test_grounded_topic_only_from_recent_verified_prior_turns(self):
+        from manga_ai.translation.qa import grounded_warnings
+        a,b,t = [dict(id=i, jp=jp, source_status='verified') for i,jp in
+                 [('a','トマトです'),('b','トマトは甘い'),('c','野菜として人気だね')]]
+        payload = dict(context_only=[a],segments=[b,t])
+        vi = 'Các loại rau củ đang được ưa chuộng.'
+        self.assertEqual(grounded_warnings(t,vi,payload,dict(a=0,b=1,c=2)),['meaning_topic'])
+        for positions in [None,dict(a=0,b=1,c=8),dict(a=0,b=3,c=2)]:
+            self.assertFalse(grounded_warnings(t,vi,payload,positions))
+        a['source_status'] = 'unreviewed'
+        self.assertFalse(grounded_warnings(t,vi,payload,dict(a=0,b=1,c=2)))
+
+    def test_dialect_and_results_checks_do_not_fire_on_faithful_translations(self):
+        from manga_ai.translation.qa import turn_warnings
+        for jp,bad,good,code in [
+                ('いらっしゃーい！','Chị ơi!', 'Chào mừng quý khách!', 'greeting'),
+                ('ほとんど飲んでねえぞ','Chưa tới giờ uống.', 'Hầu như chưa uống gì.', 'extent'),
+                ('県の準優勝だ','Đã vào chung kết.', 'Giành á quân.', 'result'),
+                ('二度も同じコーヒーを頼む','Gọi hai phần cà phê.', 'Gọi cùng món hai lần.', 'repetition'),
+                ('豚肉を焼く','Nướng thịt bò.', 'Nướng thịt lợn.', 'species'),
+                ('違うんじゃないか？','Sai rồi đấy.', 'Có nhầm không?', 'question')]:
+            turn = dict(id='test', source_status='verified', jp=jp)
+            self.assertEqual(turn_warnings(turn,bad,{},None),['meaning_'+code])
+            self.assertFalse(turn_warnings(turn,good,{},None))
+            self.assertFalse(turn_warnings(dict(turn, source_status='unreviewed'),bad,{},None))
+
+    def test_review_needs_adjacent_turn_and_matching_speaker_for_reflexive(self):
+        from manga_ai.translation.qa import turn_warnings
+        previous = dict(id='p', source_status='verified', jp='もう言うな！', speaker=dict(status='confirmed',id='m'))
+        target = dict(previous, id='t', jp='自分で決めるよ')
+        payload = dict(segments=[previous,target])
+        positions = {'p':1, 't':2}
+        wrong = 'Cậu tự quyết đi.'
+        self.assertEqual(turn_warnings(target,wrong,payload,positions), ['meaning_reflexive'])
+        self.assertFalse(turn_warnings(target,wrong,payload,dict(p=0,t=2)))
+        self.assertFalse(turn_warnings(dict(target,speaker=dict(status='confirmed',id='other')),wrong,payload,positions))
+        self.assertFalse(turn_warnings(target,'Tôi tự quyết.',payload,positions))
+        previous['jp']='まだですか？'
+        target['jp']='いえ、どうぞ。'
+        self.assertEqual(turn_warnings(target,'Vâng, mời vào.',payload,positions), ['meaning_reply'])
+        self.assertFalse(turn_warnings(target,'Không, mời vào.',payload,positions))
+
+    def test_strict_review_stops_instead_of_trimming_facts_or_skipping(self):
+        from manga_ai.translation.continuity import INTEGRATED_REVIEW
+        target = dict(id='t', jp='お帰り')
+        draft = [dict(id='t',vi='Mừng cậu về.',flags=[])]
+        fact = dict(id='f', value='x'*200, kind='role', target_ids=['t'])
+        payload = dict(segments=[target], series_memory={'facts':[fact]},
+                       story_rag={'facts':[dict(fact, id='s', kind='event')]})
+        limit = len(INTEGRATED_REVIEW)+1+len(json.dumps(dict(payload, draft_translations=draft),ensure_ascii=False))
+        profile = dict(series_memory=dict(context_qa=True, require_context=True), max_input_chars=limit)
+        with self.assertRaisesRegex(ValueError, 'Review'):
+            review(profile, '', payload, draft, [target], lambda *_: self.fail('unexpected request'),
+                   integrated=True, context_qa_version=3)
+
+    def test_review_v2_preserves_ocr_and_draft_but_keeps_hashes_local(self):
+        visual = dict(main_text='山本君…佐々木さん',uncertain=True,furigana=[],image_digest='img',
+                      based_on_revision='revision',profile_revision='profile')
+        target = dict(id='t',jp=visual['main_text'],source_status='verified',independent_visual_transcription=visual)
+        payload = dict(segments=[target],context_only=[])
+        for version, enabled in ((1,True),(2,False),(2,True)):
+            expected = enabled and version==2
+            profile = {'series_memory':{'context_qa':enabled}}
+            draft = [dict(id='t',vi='Yama... Sasaki...',flags=[])]
+            def provider(p,system,data):
+                self.assertEqual(bool(data.get('meaning_checks')),expected)
+                self.assertEqual('Rà riêng' in system,expected)
+                self.assertNotIn(visual['main_text'],system)
+                sent = data['segments'][0]['independent_visual_transcription']
+                self.assertEqual('image_digest' not in sent,expected)
+                self.assertEqual(sent['main_text'],visual['main_text'])
+                self.assertTrue(sent['uncertain'])
+                return self.answer(data,'Yamamoto... Sasaki...')
+            _, meta=review(profile,'',payload,draft,[target],provider,integrated=True,context_qa_version=version)
+            self.assertEqual(meta['status'],'completed')
+            self.assertEqual(payload['segments'][0]['independent_visual_transcription']['image_digest'],'img')
+
+    def test_focus_can_drop_before_required_checks_without_skipping_review(self):
+        from manga_ai.translation.continuity import INTEGRATED_REVIEW
+        from manga_ai.translation.qa import SEMANTIC_REVIEW_CHECKS
+        target = dict(id='t', jp='銀行の山田さんという方です', source_status='verified')
+        draft = [dict(id='t',vi='Giám đốc Yamada.',flags=[])]
+        payload = dict(segments=[target])
+        checks = [{'id':'t', 'check':SEMANTIC_REVIEW_CHECKS['meaning_affiliation']}]
+        expected = dict(payload, draft_translations=draft, meaning_checks=checks)
+        limit = len(INTEGRATED_REVIEW)+2+len(json.dumps(expected,ensure_ascii=False))
+        def send(profile, system, request):
+            self.assertNotIn('Rà riêng',system)
+            self.assertEqual(request,expected)
+            return self.answer(request,'Người tên Yamada ở ngân hàng.')
+        _,meta=review({'series_memory':{'context_qa':True},'max_input_chars':limit},'',payload,draft,
+                      [target],send,integrated=True,context_qa_version=2)
+        self.assertEqual(meta['status'],'completed')
+        self.assertEqual(meta['context_requests'][0]['omitted'][0]['item'],'review_focus')
+
+    def test_meaning_check_reserved_before_context_and_reported_if_impossible(self):
+        from manga_ai.translation.continuity import INTEGRATED_REVIEW
+        target = {'id':'t', 'jp':'３日後'}
+        draft = {'id':'t', 'vi':'3 ngày trước.', 'flags':[]}
+        payload = {'segments':[target], 'context_only':[{'id':'old', 'jp':'あ'*500}]}
+        def size(data):
+            return len(INTEGRATED_REVIEW) + 2 + len(json.dumps({**data, 'draft_translations':[draft]}, ensure_ascii=False))
+        for limit, kept in [(size(payload), True), (size({'segments':[target], 'context_only':[]}), False)]:
+            profile = {'max_input_chars':limit, 'series_memory':{'context_qa':True}}
+            calls = []
+            def provider(p, system, data):
+                calls.append(data)
+                self.assertLessEqual(len(system)+len(json.dumps(data, ensure_ascii=False)),limit)
+                if len(calls) == 1:
+                    raise TimeoutError('test')
+                return self.answer(data, '3 ngày sau.')
+            rows, meta = review(profile, '', payload, [{**draft,'flags':[]}], [target], provider, integrated=True)
+            self.assertEqual(meta['status'], 'completed')
+            self.assertEqual(len(calls), 2)
+            for sent, receipt in zip(calls, meta['context_requests']):
+                self.assertEqual(sent.get('meaning_checks', []), receipt['meaning_checks'])
+                self.assertEqual(bool(receipt['meaning_checks']), kept)
+                self.assertIn('context_trimmed', [x['reason'] for x in receipt['omitted']])
+            self.assertEqual('needs_review' in rows[0]['flags'], not kept)
+            self.assertEqual(len(payload['context_only']), 1)
+
     def test_meaning_review_flags_added_adoption_and_records_actual_context(self):
         from manga_ai.translation.continuity import INTEGRATED_REVIEW
         from manga_ai.translation.qa import adds_adoption

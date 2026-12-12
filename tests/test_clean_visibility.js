@@ -73,6 +73,7 @@ context.MTA.verifyChapterOutput = (path, expected, width, height, editable) => {
     assert.strictEqual(path, '/out/page.pdf');
     assert.strictEqual(expected.length, 0);
     assert.deepStrictEqual([width, height, editable], [200, 400, true]);
+    return {width, height, editable, layers:{}};
 };
 context.File = function(path) { this.fsName = path; };
 context.MJSON = JSON;
@@ -85,4 +86,4 @@ context.state = {
 };
 vm.runInContext('build(state, false, true, false)', context);
 assert.deepStrictEqual(order, ['save', 'sidecar', 'close working copy', 'reopen']);
-assert.deepStrictEqual(Array.from(context.state.nativeVerified), ['pdf']);
+assert.deepStrictEqual(context.state.nativeVerified.pdf, {width:200, height:400, editable:true, layers:{}});

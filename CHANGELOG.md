@@ -1,5 +1,15 @@
 # Changelog
 
+## Trên main · 2026-12-13 · Chưa gắn thẻ phát hành
+
+- Nối Series Memory qua các tập cùng bộ, gắn dữ kiện có nguồn theo bóng, xem ngữ cảnh đã gửi trong Draft và Review, kiểm tra ID phản hồi và tách dữ kiện chờ duyệt.
+- Thêm bộ lọc cảnh, MAGI gợi ý vai theo yêu cầu, tóm tắt chương và đề xuất tên, xưng hô từ sửa nghĩa. Story RAG Exact/E5 và QA nâng cao vẫn là tùy chọn.
+- QA v7.4 thêm mốc chuyển người nghe trong cùng một ID, kiểm cách đọc tên công ty và tiếng lóng. Thêm kiểm phiếu chấm mù đảo nhãn. Lượt dịch đang chạy giữ cấu hình cũ.
+- Cập nhật kiểm tra đầu ra, biên nhận và quy trình chạy tiếp. Bổ sung tài liệu kiểm thử, nghiên cứu, kế hoạch desktop và danh sách tệp đóng gói.
+- Kiểm tra cục bộ qua 808 test Python và 37 script JS. Vol 29 có 4 → 4 và 2 → 2 bóng bị gắn lỗi, chưa đạt ngưỡng giảm 20%. Ưu tiên cải thiện người nghe ngoài khung, sai nghĩa chung và thiếu dữ kiện.
+
+[Hướng dẫn](docs/runtime/upgrade-status.md) · [Kết quả, giới hạn và việc còn mở](docs/research/README.md)
+
 ## MMT V6.0.0 · 2026-12-11
 
 ### Có trong bản phát hành

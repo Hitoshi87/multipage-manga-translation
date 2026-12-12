@@ -1,6 +1,104 @@
 # Hướng dẫn nâng cấp và trạng thái kiểm thử MMT
 
-Mốc code được đối chiếu là `8a33183`. Tài liệu này bao quát từ Engine 1107 đến các gói WP, SP, P và RH, gồm cả thử nghiệm Series Memory offline sau mốc đó. Các kết quả native ghi theo mẫu đã chạy trên Photoshop 26.11.7 và macOS Apple Silicon. [Lịch sử thay đổi](../../CHANGELOG.md)
+Lịch sử dưới đây bắt đầu từ Engine 1107 và mốc `8a33183`. Phần xuất và khôi phục được cập nhật ngày 12/12/2026 trên bản phát triển sau `74c91bb`. [Lịch sử thay đổi](../../CHANGELOG.md)
+
+## Đợt 1.5 · QA v7.4 đổi người nghe và kiểm tra tên (Beta)
+
+Trong Series Memory, bật các tùy chọn đến v7.3 rồi chọn **QA v7.4 · Đổi người nghe, tên công ty và tiếng lóng**. Bắt đầu lượt mới. Cấu hình `series_memory.turn_review: true` dùng schema 11, mặc định tắt. Các lượt v7.3 vẫn dùng schema 10.
+
+Trong **Xác nhận vai OCR**, chọn đối thoại, nhập ID người nghe đầu. Nếu đổi người nghe trong cùng bóng, nhập cụm tiếng Nhật bắt đầu vế sau và ID người nghe mới. Cụm này cần xuất hiện đúng một lần, sau phần đầu. Toàn bóng giữ nguyên ID. Kiểm tra lại khi thay OCR hay gán lại vai. Khi chưa xác nhận, tool chỉ gợi ý chuyển vai với một số mẫu gọi trực tiếp. Không lấy gợi ý đó làm dữ kiện đã duyệt. Bóng có mốc đổi người nghe hoặc gợi ý đổi vai sẽ bỏ qua sửa tự động của v7.2.
+
+Tool so một số tên công ty với cách đọc đã duyệt và furigana có nguồn đúng bóng. Nếu không có chứng cứ đủ rõ, tên vẫn cần rà dù bản dịch trông hợp lý. Kiểm tra thêm tiếng lóng có thể bị hiểu thành tên, hành động bỏ lửng và lời ngập ngừng. Xem `turn_checks` trong payload xem trước, cùng cảnh báo QA sau Review.
+
+Khi chạy benchmark, `tools/blind_review.py` kiểm ID phiếu, trích dẫn từ câu Nhật, nhãn không chắc chắn và các trường hợp bản dịch giống nhau nhưng bị chấm khác. Hai lượt đổi chỗ X/Y theo từng bóng. Bất đồng hoặc thiếu dẫn chứng được giữ riêng để rà. Phiếu đồng thuận vẫn có thể sai. Không dùng điểm máy để tự duyệt bản dịch.
+
+## Đợt 1.5 · QA v7.3 theo vai và cảnh (Beta)
+
+Chọn dịch văn bản và kiểm tra sau mỗi nhóm. Trong Series Memory, bật QA ngữ cảnh, Story RAG Exact hoặc E5, QA v7.1, v7.2 rồi **QA v7.3 · Vai, độc thoại và chuyển cảnh**. Tạo lượt mới. Tùy chọn `utterance_context: true` trong `series_memory` chọn schema 10. Mặc định tắt. Để dùng cùng cấu hình thử nghiệm, chọn Exact và bật thêm lọc câu trước theo cảnh.
+
+Trong **Tải OCR → Xác nhận vai OCR**, nhập ID người nói và người nghe. Chọn đối thoại, suy nghĩ, lời kể hoặc chưa rõ. Để trống người nghe cho lời nghĩ và lời kể. Có thể nhập vai được nhắc tới và đánh dấu bóng mở cảnh. Nhãn chỉ dùng tại bóng đã xác nhận, gắn với phiên bản OCR, phạm vi series và cặp vai. Thay đổi nội dung OCR hoặc cặp vai thì cần kiểm lại. Không tự nhận lời thiếu người nghe là độc thoại.
+
+Vai và quan hệ đã duyệt được đính kèm từng bóng khi có dữ kiện phù hợp trong giới hạn gửi. Bộ lọc Story RAG dùng mốc do editor đánh dấu, một số dòng chỉ thời gian hoặc địa điểm và dữ kiện cảnh mới hơn của cùng nhân vật. Cảnh và sự kiện cũ không còn được chọn chỉ vì trùng nhân vật. Vẫn có thể truy xuất nếu câu Nhật nhắc trực tiếp từ khóa cũ. Lọc trước cả Exact và E5. Xem `story_rag.ranking.filtered_by_scene` trong kết quả xem trước. Tóm tắt chương có phạm vi riêng.
+
+Nếu không còn bóng nào có cả Memory và Story RAG, kiểm tra v7.1 sẽ dừng nhóm. Rà dữ kiện cảnh hiện tại và nguồn đã duyệt trước khi chạy tiếp. Cảnh báo về xưng hô hoặc nghĩa được đưa vào Review khi còn chỗ. Mọi phê duyệt vẫn do editor thực hiện.
+
+Lượt v7.3 mới ghi `compact_fact_budget` để tính giới hạn 2.400 ký tự của Series Memory và 1.200 ký tự của Story RAG theo ID ngắn gửi đi. ID gốc vẫn dùng khi lưu và đối chiếu. Giới hạn tổng của profile vẫn áp dụng. Lượt cũ không có cờ này giữ cách tính cũ.
+
+## Đợt 1.5 · QA v7.2 sau Review (Beta)
+
+Trong cấu hình dịch, chọn chỉ văn bản, bật kiểm tra sau mỗi nhóm và bật ngữ cảnh theo cảnh để dùng cùng thiết lập thử nghiệm. Trong Series Memory, bật QA ngữ cảnh, chọn Story RAG Exact, bật QA v7.1 rồi chọn **QA v7.2 · Sửa sau Review và chờ duyệt**. Bắt đầu lượt mới. Bỏ chọn v7.2 để dùng lại v7.1. Đợt 5 vẫn là Beta.
+
+Khi bật `repair_context: true` cùng `require_context: true` và tắt v7.3, lượt mới dùng schema 9. Bước này chạy cục bộ sau Review thành công, không gọi thêm API. Khi dịch trực tuyến, chi phí Draft và Review thông thường vẫn áp dụng. Phải có OCR đã xác nhận và cả hai nguồn ngữ cảnh gắn đúng ID. Tool kiểm tra quy tắc xưng hô theo chiều, tên theo furigana đã xác nhận, cụm từ sai nghĩa và trường hợp Review làm mất câu hỏi. Vai gợi ý từ ảnh cần xác nhận trước. Không dùng đề xuất học từ sửa tay chưa duyệt.
+
+Câu đã chỉnh nằm trong bản dịch của nhóm và luôn ở trạng thái chờ duyệt. Xem câu Review gốc, câu đề xuất, lý do và mã dữ kiện trong phần ngữ cảnh nhóm. Kiểm tra trước khi xuất. Tool không tự duyệt hay ghi sửa đổi thành dữ kiện mới. Hai lần thử giữ riêng chưa ghi nhận giảm lỗi trước khi chỉnh trên mẫu, nên giữ mặc định tắt.
+
+## Đợt 5 · Tên và Story RAG (Beta)
+
+Trong **Series Memory**, chọn **Tắt** (mặc định), **Exact** hoặc **E5 ngoại tuyến**. Tắt Story RAG vẫn có thể dùng tên và cách xưng hô của Series Memory. Exact ưu tiên cụm từ, tên được duyệt cho đúng bóng, vai và quan hệ có hướng. E5 bổ sung kết quả ngữ nghĩa sau Exact, từng lượt tối đa 8 bóng × 24 dữ kiện. Giới hạn gửi vẫn là 4 dữ kiện Story RAG và 1.200 ký tự trong ngân sách chung. Lỗi model hoặc ma trận điểm sẽ bỏ toàn bộ kết quả ngữ nghĩa của nhóm. Xem số lượt, số cặp đã xét, lý do và bằng chứng trong phần xem trước. Điểm ưu tiên Exact và độ tương đồng E5 dùng thang khác nhau.
+
+Với hồ sơ **The Chef**, chạy lượt mới để dùng tên Ajisawa cho 味沢 và giữ Shinjuku cho 新宿. MMT tạo phiên bản hồ sơ mới khi cần, giữ lịch sử cũ. Những mục bộ nhớ có dấu hiệu ép tên cũ bị bỏ qua khi truy xuất và hiện mã để editor kiểm tra. Không tự ghi đè quyết định duyệt. QA chỉ đổi khi có chữ Nhật xác nhận, số lần khớp và không lẫn địa danh. Cần rà cảnh thiếu tên gốc hoặc OCR bất nhất.
+
+Đối chứng ngoại tuyến trên 171 bóng Vol 31–33 cho thấy Exact và E5 bổ sung đúng bốn tóm tắt. Không ghi nhận thêm tên hoặc cách xưng hô so với chỉ dùng Series Memory. Bài thử nhóm dài còn truy xuất thừa. Giữ E5 ở Beta, chưa kết luận về chất lượng dịch qua API.
+
+## Đợt 4 · Tóm tắt và học sửa tay (Beta)
+
+Trong **Series Memory**, đăng ký chương sau khi xác nhận OCR. Chọn trang cuối muốn rà, bấm **Tóm tắt và học sửa tay…**. Để trống ô cụm từ để tự chọn một chủ đề lặp lại, hoặc nhập cụm từ Nhật từ 2 đến 40 ký tự. Xem trước không ghi dữ kiện.
+
+- Tóm tắt trích các câu có cùng chủ đề từ 2–4 trang đã kiểm trong cùng chương, theo thứ tự đọc đến trang đã chọn. Có thể thêm lượt đáp liền sau nếu cùng cặp vai đã xác nhận. Tool dùng bản Việt đã duyệt nghĩa qua nhập sửa tay khi có, còn lại dùng nguồn Nhật. Đoạn trích có thể chỉ ghi nhận lời gọi tên. Hãy biên tập lại khi thiếu diễn biến quan trọng.
+- Với sửa nghĩa đã duyệt qua **Nhập sửa tay**, tool đối chiếu mã vùng, OCR và bản dịch hiện hành. Đề xuất tên cần người nghe đã xác nhận, cách gọi tên trong tiếng Nhật và tên tương ứng trong bản Việt. Đề xuất xưng hô cần đủ hai vai đã xác nhận và cấu trúc trực tiếp. Chỉnh dàn chữ, xuống dòng thuần túy hoặc ghi chú không tạo quy tắc tên hay xưng hô.
+- Kiểm tra câu trước và sau, trang, vùng, phiên bản OCR và các dòng glossary liên quan. Chọn **Đưa vào danh sách chờ duyệt**. Tại danh sách fact, có thể sửa nội dung, duyệt, từ chối hoặc thu hồi. Đề xuất trùng cùng nguồn và quyết định sẽ giữ trạng thái cũ. Khi đổi OCR hoặc phản hồi làm bằng chứng không còn khớp, tool ngừng dùng dữ kiện đó.
+- Bật Story RAG Exact hoặc E5 để dùng tóm tắt đã duyệt cho lượt dịch sau. Vai từ ảnh có thể dùng tên đã duyệt để nhận ra lời gọi. Quy tắc xưng hô chỉ dùng khi xác định đúng chiều người nói → người nghe. Tóm tắt không tự gán vai. Tính năng không thay đổi trọng số model, không tự sửa glossary.
+
+## Đợt 3 · Vai từ ảnh (Beta)
+
+1. Trong **Series Memory**, mở hoặc đăng ký tập, nhập người duyệt và chọn trang. Bấm **Vai từ ảnh · Beta**. Cần model MAGI đầy đủ trên máy. Lần đầu nạp model có thể mất hơn một phút. Nút **Quét tối đa 12 trang** tính trước đặc trưng hình ảnh, bỏ qua trang được bảo vệ.
+2. Trên ảnh, màu xanh đánh số nhân vật, màu đỏ chỉ vùng OCR. Chọn **Gán / bỏ ID mẫu theo số hình** rồi nhập ID nhân vật đang dùng trong bộ truyện. Để trống ID để bỏ mẫu. Một người có thể có nhiều mẫu. Mẫu lưu trong project theo bộ, ấn bản, thứ tự, vị trí và ảnh. Chỉ dùng mẫu ở trang hiện tại và các trang trước của cùng project. Gán mẫu không duyệt vai thoại.
+3. Chọn câu để xem gợi ý nói → nghe, lý do và vai đã duyệt. Ảnh nhiều người, người ngoài khung hoặc người chưa có mẫu có thể gây nhầm. Khi OCR chưa xác nhận, chỉ xem được gợi ý. Xác nhận OCR và đăng ký lại trang trước khi lưu vai. Chọn **Kiểm tra và xác nhận hai vai** để sửa từng ID. Để trống vai chưa rõ. Dữ kiện Story RAG vẫn cần quy trình duyệt riêng.
+
+Chức năng này chạy ngoại tuyến theo yêu cầu, mặc định không chạy khi dịch. Không cần bật QA v7.1. Ảnh xem trước và đặc trưng hình được lưu cục bộ ở `.mmt-visual/` bên cạnh project. Không chia sẻ thư mục này nếu không muốn chia sẻ ảnh truyện. Pre-scan OCR cũ vẫn dùng được riêng. Muốn gửi vai đã xác nhận khi dịch, bật QA ngữ cảnh trong Series Memory.
+
+## Đợt 2 · Ngữ cảnh theo cảnh (Beta)
+
+Trong profile dịch, chọn **Beta · Lọc câu trước theo cảnh, giữ hỏi–đáp và lời nối trang** rồi **Tạo lượt mới**. Tương ứng với `scene_context: true` ở cấp profile. Mặc định tắt. Lượt đang chạy giữ cấu hình cũ. Tùy chọn này dùng được độc lập với Series Memory, Story RAG và QA v7.1. Bật Integrated Review nếu muốn rà lại bản nháp.
+
+- Bộ lọc chỉ xét cửa sổ câu trước đã cấu hình. Tool dùng thứ tự đọc, khung tranh, dấu hỏi, câu bỏ lửng, liên kết lời trích và một số mốc thời gian tiếng Nhật đã kiểm nguồn. Đây là quy tắc chọn câu, chưa xác định được mọi lần đổi cảnh bằng hình ảnh.
+- Câu Nhật được gửi một lần và ghép với bản Việt theo ID. Chế độ này bỏ danh sách `dialogue_memory` bổ sung ngoài cửa sổ, nên có thể thiếu lời nhắc từ xa. Với hội thoại dài, tăng số câu trước hoặc bỏ chọn bộ lọc khi tạo lượt mới. Dữ kiện Series Memory và Story RAG vẫn theo cấu hình riêng.
+- Mở **Xem context nhóm** để kiểm tra dự kiến và đối chiếu từng yêu cầu Draft, Review đã ghi. Khi Review phải cắt câu ưu tiên cao vì thiếu chỗ, cảnh báo `dialogue_scene_omitted` yêu cầu xem lại nhóm. Số ký tự chỉ đo nội dung tin nhắn văn bản. Chi phí cần dựa trên token thực tế.
+
+## Vai đã duyệt và kiểm nghĩa thử nghiệm
+
+### Đợt 1.5 và kiểm tra yêu cầu HTTP
+
+Trong Series Memory, chọn QA ngữ cảnh, chọn Story RAG Exact hoặc E5, rồi đánh dấu **Beta · QA v7.1** cho lượt mới. Cấu hình tương ứng là `context_qa: true`, `story_mode: "exact"` hoặc `"semantic"` và `require_context: true` trong `series_memory`. Bật Integrated Review riêng để chạy cả hai bước. Mặc định vẫn tắt v7.1. Khi chỉ bật QA ngữ cảnh, lượt mới tiếp tục dùng v2.
+
+- V7.1 dùng `context_qa_version: 8`. Lượt đang chạy giữ phiên bản đã lưu. Với nguồn Nhật đã kiểm, QA đối chiếu furigana do người dùng xác nhận ngay tại bóng có tên, cách xưng hô theo chiều đã duyệt, biệt danh, thuật ngữ và một số trường hợp đảo vai hành động. QA không suy cách đọc từ kanji hay tự lấy cách đọc từ bóng trùng chữ. Khi thiếu chỗ, Review có thể bỏ gợi ý phiên âm trước khi cắt ngữ cảnh. Cách đọc gốc vẫn được giữ.
+- Cảnh báo được gửi cho Integrated Review khi đủ chỗ và được kiểm lại sau biên tập. Lỗi còn lại chuyển sang danh sách cần xem. Hãy kiểm tra ảnh và sửa tại nguồn nếu OCR sai. Không có cảnh báo chưa đủ để kết luận bản dịch đúng, nhất là với nguồn chưa duyệt. Bản này mới được kiểm tra ngoại tuyến.
+
+- Xem trước nhóm để biết số bóng khớp cả hai nguồn. Nếu không có bóng chung, tool dừng trước Draft. Khi chạy Review, nếu thu gọn vẫn không vừa mà phải bỏ dữ kiện, tool dừng trước yêu cầu Review. Draft có thể đã phát sinh phí. Nhóm đạt điều kiện vẫn có thể chứa bóng chưa có ngữ cảnh riêng. Trang được bảo vệ vẫn bị lọc.
+- Từ v6, khi còn chỗ, `turn_context` đặt vai và cách xưng hô đã duyệt cạnh đúng câu đã kiểm nguồn. Chỉ dùng cặp theo đúng chiều người nói → người nghe, bỏ qua lời trích và cặp mâu thuẫn. Các cảnh báo chỉ yêu cầu kiểm lại.
+- V7 bổ sung đối chiếu tên gọi người nghe khi họ và họ tên đã duyệt khớp nhau, rà vai thầy trò và từ tiếng Anh lẫn trong lời thoại. Nếu còn chỗ, `output_ids` nhắc thứ tự trả kết quả. Với yêu cầu văn bản qua API, ID ngắn chỉ có hiệu lực trong từng yêu cầu. Tool đối chiếu danh sách đầy đủ trước khi khôi phục ID gốc và từ chối ID trùng, thiếu, lạ hoặc đảo vị trí. `wire_context.target_map` lưu ánh xạ, `payload_sha256` đối chiếu dữ liệu thực gửi và `logical_payload_sha256` đối chiếu trước khi đổi ID. Nhóm gửi ảnh không dùng cách này.
+- V7 đã được chấm mù trên 130 bóng Vol 41 và 34, chưa đạt mức giảm ổn định 20%. Sau đối chứng đã bổ sung cảnh báo về tỷ lệ, tên cá, vị trí trên sông và ngôi xưng trong lời khen, đồng thời giữ ID ngắn khi Review loại `output_ids` để vừa ngân sách. Không tự động phê duyệt bản dịch hoặc dữ kiện.
+- Với provider HTTP OpenAI-compatible và QA ngữ cảnh, phần ngữ cảnh API hiển thị trạng thái HTTP, số bóng của từng nguồn, số bóng có cả hai và SHA-256 phần thân HTTP khi nhận được phản hồi. Mã băm này bao gồm cả prompt và cấu hình trong thân yêu cầu. Không lưu khóa xác thực vào biên nhận. Trạng thái dùng lại chỉ về bản ghi lần gửi trước. Không suy ra model đã dùng hết dữ kiện.
+- QA v3 bổ sung hướng dẫn đối chiếu chủ thể, người nghe, tên trong câu hỏi và cảnh báo vùng thoại trùng chữ chồng nhau trong cùng nhóm. Không tự xóa vùng. Thử trên 66 bóng Vol 36 chưa đạt mốc giảm lỗi 20% so với v2 cùng dữ kiện.
+
+- Phiên bản 4 thêm liên kết dữ kiện theo bóng và kiểm tra chức danh, đại từ, nghĩa theo văn cảnh, đặc điểm nguyên liệu và đối tượng bị lược. Phiên bản 5 kiểm thêm khẩu ngữ, lời chào, kết quả, số lần, câu hỏi và chủ thể trong hai lượt liền kề. Khi đủ chỗ, `memory_refs` và `story_refs` đánh số từ 1 theo từng danh sách dữ kiện đã gửi. Nếu thiếu chỗ, đối chiếu `target_ids` trực tiếp. Các cảnh báo cần editor xác nhận. Chưa đạt ngưỡng nâng mặc định trên Vol 37 và 38.
+
+### Thiết lập QA v2
+
+Trong Series Memory, chọn **Gửi vai đã duyệt và ưu tiên kiểm nghĩa**, chọn **Bật cho lượt mới**, lưu profile rồi tạo lượt dịch mới. Cờ JSON là `series_memory.context_qa: true`. Mặc định tắt. Story RAG và Integrated Review là hai tùy chọn riêng. Cần bật Review nếu muốn model nhận yêu cầu kiểm nghĩa ở lượt hai.
+
+- Xác nhận lại vai cũ thiếu bộ truyện, ấn bản hoặc timeline. Mỗi ID người nói và người nghe cần đúng phạm vi và bản OCR đã xác minh. Vai chưa chắc vẫn để trống. Quy tắc xưng hô cần đủ cặp theo đúng chiều. Mốc hiệu lực, dữ kiện chờ duyệt và trang giữ lại để đánh giá vẫn chịu bộ lọc cũ.
+- Xem ngữ cảnh nhóm để phân biệt yêu cầu thực tế với bản xem trước. Mỗi lượt Draft và Review lưu ID vai, dữ kiện theo bóng, yêu cầu kiểm nghĩa và lý do rút gọn. Trường `payload_sha256` là mã băm JSON chuẩn hóa của phần dữ liệu tại nơi gọi provider, không bao gồm system prompt hoặc ảnh. Draft dùng lại có trạng thái `reused`. Nếu dữ liệu đổi trong khi dịch, hãy kiểm tra lại nguồn và tạo lượt mới khi cần.
+- Khi thiếu chỗ, tool ưu tiên tên và xưng hô đã duyệt, rồi câu cần kiểm nghĩa trước ngữ cảnh cũ. Nếu vẫn không đủ, xem cảnh báo từng bóng. Kiểm phủ định, người hành động và thời điểm chỉ áp dụng cho một số mẫu rõ nghĩa. Tên duyệt ngay tại bóng nguồn chỉ được đối chiếu cục bộ sau dịch. Editor quyết định có sửa hay giữ cách lược tên tự nhiên.
+- Lượt mới bật Beta lưu `context_qa_version: 2`. Với OCR đã xác minh, Review kiểm thêm câu hỏi chỉ hoạt động ở xa, tiếng gọi lặp ngay sau câu trước, tên gọi liên tiếp, tên sự kiện và cách giới thiệu theo cơ quan. Các gợi ý này dựa trên mẫu tiếng Nhật, cần kiểm lại theo hình. Review hiển thị chỉ dẫn bổ sung và lưu mã băm system. Các mã xác minh OCR nội bộ vẫn ở project và bản nháp. Khi mở lại lượt cũ, tool dùng phiên bản đã lưu.
+
+## Xuất theo chương và chạy tiếp
+
+Trước khi xử lý chương, MMT đối chiếu tên đích sau khi bỏ đuôi ảnh và chuẩn hóa Unicode, chữ hoa và chữ thường. Nếu hai trang cùng cho ra một tên, đổi tên trước khi tạo project. Đối với bản xuất có biên nhận, MMT thử ghi và tạo hard link trong thư mục tạm ngay trên ổ đích. Nếu bước này lỗi, kiểm tra dung lượng, quyền ghi và khả năng tạo hard link của ổ.
+
+Photoshop mở lại từng file. Mở `.lettering.json` cạnh file để xem `native_check`. `type_layers` ghi kích thước và danh sách ID đã kiểm loại lớp chữ, nội dung và trạng thái hiển thị. Trang đã loại hết thoại có thể có danh sách rỗng. `dimensions_only` áp dụng cho PDF phẳng đi kèm PSD, hãy mở PSD để sửa chữ. `legacy` trong kết quả kiểm tra biểu thị biên nhận cũ thiếu thông tin kiểm từng lớp.
+
+Khi chạy tiếp, MMT kiểm cả bộ file chờ công bố, kể cả khi chưa có file nào ở đích. Bản xuất mới lưu `export_review` trong sidecar để khôi phục cảnh báo clean, thứ tự đọc, độ tương phản và dàn chữ nếu mất checkpoint. Nếu file hoặc mapping đã thay đổi, trang chuyển sang trạng thái cần đối soát. Trạng thái `verified` xác nhận kết quả kiểm file. Cảnh báo biên tập vẫn cần được xem trong báo cáo.
 
 ## Chạy và kiểm tra sau khi cập nhật
 
@@ -13,7 +111,7 @@ Từ checkout phát triển trên macOS hoặc Linux, sau khi cài dependency v�
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -q
-for test in tests/test_*.js tests/chapter_dialog.js; do
+for test in tests/*.js; do
     node "$test" || exit 1
 done
 ```

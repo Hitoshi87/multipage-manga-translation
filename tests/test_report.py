@@ -151,7 +151,46 @@ class ReportTests(unittest.TestCase):
         write_json(self.log_path, self.log)
         files = {i['page']: i['file'] for i in review_queue(self.project, self.log_path)['items'] if i['region']}
         self.assertEqual(files['01.jpg'], '/o/01.pdf')
+        self.log['pages'][0]['review_file'] = '/o/01.psd'
+        write_json(self.log_path, self.log)
+        self.assertEqual(next(i['file'] for i in review_queue(self.project, self.log_path)['items']
+                              if i['page'] == '01.jpg'), '/o/01.psd')
         self.assertEqual(files['04.jpg'], '/o/04.psd')          # no PDF for that page: fall back to the PSD
+
+    def test_review_uses_the_logged_run_and_per_page_override(self):
+        import copy
+        from manga_ai.report import review_queue
+        state = service.load(self.project)
+        later = copy.deepcopy(state['runs'][-1])
+        later['id'] = 'run_abc'
+        for group in later['groups']:
+            for row in group['results']:
+                row['semantic_translation'] = 'Bản dịch mới'
+        state['runs'].append(later)
+        service.save(self.project, state)
+
+        def text():
+            return next(i['vi'] for i in review_queue(self.project, self.log_path)['items'] if i['region'] == 'B002')
+
+        self.assertEqual(text(), 'Tạm biệt')
+        self.log['pages'][0]['source_run_id'] = later['id']
+        write_json(self.log_path, self.log)
+        self.assertEqual(text(), 'Bản dịch mới')
+        self.log['pages'][0]['source_run_id'] = 'run_missing'
+        write_json(self.log_path, self.log)
+        self.assertEqual(text(), '')
+
+    def test_review_state_survives_bad_json_and_interrupted_save(self):
+        from manga_ai.report import mark_reviewed
+        state = self.dir / 'review.json'
+        state.write_text('{', encoding='utf8')
+        with self.assertRaises(ValueError):
+            mark_reviewed(state, ['new'])
+        self.assertEqual(state.read_text(), '{')
+        write_json(state, {'old': 'done'})
+        with patch('manga_ai.io.os.replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            mark_reviewed(state, ['new'])
+        self.assertEqual(json.loads(state.read_text()), {'old': 'done'})
 
     def test_items_carry_what_the_review_dialog_needs(self):
         from manga_ai.report import review_queue

@@ -1,4 +1,5 @@
 """Bounded past dialogue and an optional second translation consistency pass."""
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -6,7 +7,7 @@ import time
 from .dialogue import ADDRESS
 from .grouping import completed_before, reading_order
 from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError, is_payment_required
-from .qa import SEMANTIC_REVIEW_CHECKS, semantic_warning, validate_response
+from .qa import SEMANTIC_REVIEW_CHECKS, context_warnings, semantic_warning, source_checks, validate_response
 
 REVIEW_INSTRUCTION = '''DIALOGUE CONSISTENCY REVIEW:
 Review draft_translations against the Japanese targets, the supplied context and the explicit series address policy.
@@ -136,41 +137,252 @@ def request_facts(payload):
             for section in ('series_memory', 'story_rag')}
 
 
-def review(profile, system, payload, rows, targets, call, cancel=None, integrated=False, *, positions=None):
+def record_wire(receipt, meta):
+    wire = meta.pop('wire_context')
+    if wire.get('target_map'):
+        receipt['logical_payload_sha256'] = receipt['payload_sha256']
+    if wire.get('payload_sha256'):
+        receipt['payload_sha256'] = wire['payload_sha256']
+    receipt['wire_context'] = wire
+
+
+def scene_receipt(plan, payload):
+    """Local-only explanations for the final state of each request."""
+    kept = {t['id'] for t in payload.get('context_only', [])}
+    paired = {t['id'] for t in payload.get('prior_translations', [])}
+    return {'version': 1, 'available': len(plan), 'kept': len(kept), 'aligned': len(paired),
+            'turns': [{**d, 'kept': d['id'] in kept, 'aligned': d['id'] in paired,
+                       'budget_cut': bool(d['rank'] and d['id'] not in kept)} for d in plan]}
+
+
+def _drop_context_item(payload, field, priorities):
+    items = payload[field]
+    # Ties drop the oldest first, preserving reading order in the request.
+    i = min(range(len(items)), key=lambda n: priorities.get(items[n]['id'], 0))
+    payload[field] = items[:i] + items[i+1:]
+
+
+def context_details(payload, context, memory):
+    """Record only dispatched role IDs and explain exclusions outside the provider request."""
+    roles = {s['id']: {field: s[field]['id'] for field in ('speaker', 'addressee')
+                       if s.get(field, {}).get('status') == 'confirmed'} for s in payload['segments']}
+    kept = {s['id'] for s in payload.get('context_only', [])}
+    omitted = [{'item': s['id'], 'reason': 'context_trimmed', 'target_ids': list(roles)}
+               for s in context if s['id'] not in kept]
+    if memory is None:
+        omitted.append({'item': 'series_memory', 'reason': 'memory_unavailable',
+                        'target_ids': list(roles), 'required': True})
+    else:
+        omitted.extend(memory.get('omitted', []))
+        included = {f['id'] for f in payload.get('series_memory', {}).get('facts', [])}
+        omitted.extend({'item': f['id'], 'reason': 'memory_budget', 'target_ids': f['target_ids'],
+                        'required': f['kind'] in ('alias', 'character', 'address', 'relationship')}
+                       for f in memory.get('facts', []) if f['id'] not in included)
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    return {'roles': roles, 'omitted': omitted, 'meaning_checks': payload.get('meaning_checks', []),
+            'payload_sha256': hashlib.sha256(encoded).hexdigest()}
+
+
+# Only static editor rules go into the system message. The Japanese, names,
+# memory values and the model's draft are untrusted user data.
+REVIEW_FOCUS = {
+    'meaning_reflexive': 'Khi cùng một người vừa ngắt lời người kia rồi tự nhận phần còn lại, kiểm lại ngôi thứ nhất trước khi giữ một câu mệnh lệnh.',
+    'meaning_extent': 'Giữ mức độ gần như không làm gì. ねえ có thể là dạng khẩu ngữ của ない, べ là trợ từ địa phương.',
+    'meaning_greeting': 'Giữ lời chào khách vào cửa hàng bằng tiếng Việt tự nhiên, kể cả khi âm cuối được kéo dài.',
+    'meaning_listener': (
+        'あなた không xác nhận giới tính. Khi thiếu bằng chứng, bỏ đại từ gán giới, '
+        'giữ nguyên tên vật được hỏi và ý nhấn mạnh chính người đối diện tự tay làm. '
+        'Dùng câu hỏi rút gọn với “tự tay”, không thay danh từ bằng “cái này”.'),
+    'meaning_stature': (
+        '大物になる nói đến địa vị và thành tựu. Sửa cách hiểu “thành người lớn” '
+        'thành “làm nên chuyện” hoặc “trở thành người có tầm cỡ”, giữ đúng phủ định.'),
+    'meaning_topic': (
+        'Tìm danh từ cụ thể lặp ở các câu Nhật ngay trước. Nếu câu lược chủ đề, dùng tên '
+        'đối tượng đó hoặc đại từ chỉ nó. Không mở rộng một món hay nguyên liệu thành cả nhóm.'),
+    'meaning_distal': (
+        'Câu hỏi về hoạt động ở xa có hai phần. Tách tiếng gọi bằng dấu phẩy. '
+        'アンチャン là lời gọi thân mật, ưu tiên “cậu” nếu hợp quan hệ. '
+        'Trong phần hỏi, あれは chỉ việc ở xa. Dùng trạng ngữ “đằng kia” riêng và chủ ngữ “người ta” '
+        'nếu chưa biết ai làm. Không gắn “kia” vào đại từ chỉ người nghe.'),
+    'meaning_echo': (
+        'Câu cảm thán nhắc lại tiếng gọi ở câu liền trước là lời người vừa bị gọi, '
+        'không phải lời gọi người đối diện. アンチャン là tiếng gọi thân mật, ưu tiên “cậu” '
+        'nếu hợp quan hệ. Khi nhại lại, chỉ dùng chính tiếng gọi đó với nhịp nói lắp. '
+        'Tuyệt đối không chèn tên nhân vật hay dịch theo chiều xưng hô ngược lại.'),
+    'meaning_full_name': (
+        'Khi gọi liên tiếp nhiều người, đọc tên đầy đủ theo tiếng Nhật, viết Hepburn. '
+        'Không dùng âm Hán Việt. Chỉ bỏ hậu tố xưng hô, không bỏ chữ cuối của tên. '
+        'Chỉ dùng romaji cho tên riêng. Dịch thán từ mở đầu (ví dụ アラ) sang tiếng Việt. '
+        'Kiểm lại tên có chữ số ở cuối, 一 trong tên nam thường đọc là ichi.'),
+    'meaning_temporary_care': (
+        'Dịch 預かる bằng động từ chỉ sự chăm sóc như “trông nom” hoặc “chăm sóc”, '
+        'tránh “nhận tạm” mơ hồ. まで là mốc thời gian “đến khi”. Giữ ý bỏ lửng, '
+        'không biến dự kiến thành điều kiện ràng buộc.'),
+    'meaning_adoption_added': (
+        'Phân biệt việc đón về với nhận làm con nuôi. Giữ ý định và không bổ sung '
+        'chi tiết pháp lý. Nếu người thụ hưởng chỉ là suy đoán, giữ ẩn như câu gốc.'),
+    'meaning_affiliation': (
+        'Với cách giới thiệu ～さんという方, nếu thiếu căn cứ về giới tính và chức danh, '
+        'dùng “người tên…” kèm cơ quan thay vì gán chức danh hoặc giới tính.'),
+}
+
+
+def turn_checks(payload, positions):
+    previous = None
+    checks = {}
+    for turn in payload.get('context_only', []) + payload['segments']:
+        if not turn.get('jp'):
+            previous = None
+            continue
+        adjacent = (previous and positions and turn['id'] in positions
+                    and positions.get(previous['id']) == positions[turn['id']] - 1)
+        checks[turn['id']] = source_checks(turn, previous['jp'] if adjacent else '')
+        previous = turn
+    return checks
+
+
+def _review_turn(turn):
+    # Validation has already happened locally. Retain the OCR and uncertainty,
+    # leave local validation hashes in the project and draft checkpoint.
+    visual = turn.get('independent_visual_transcription')
+    if not visual:
+        return turn
+    public = {k: v for k, v in visual.items() if k not in ('image_digest', 'based_on_revision', 'profile_revision')}
+    return {**turn, 'independent_visual_transcription': public}
+
+
+def review(profile, system, payload, rows, targets, call, cancel=None, integrated=False, *, positions=None,
+           context_qa_version=1, scene_plan=None):
     """Retry timeout or invalid JSON once with less context; keep the draft on failure."""
     check = lambda: cancel and Path(cancel).exists()
     if check():
         raise ValueError('Đã hủy')
     review_system = system + '\n\n' + (INTEGRATED_REVIEW if integrated else REVIEW_INSTRUCTION)
-    review_payload = {**payload, 'draft_translations': [{'id': r['id'], 'vi': r['vi'], 'flags': r['flags']} for r in rows]}
+    review_payload = {**payload, 'draft_translations': [{'id': r['id'], 'vi': r['vi'], 'flags': list(r['flags'])} for r in rows]}
     meaning_checks = []
+    focus = set()
+    enhanced = integrated and (profile.get('series_memory') or {}).get('context_qa')
+    strict = enhanced and profile['series_memory'].get('require_context')
+    cues = {}
+    if enhanced and context_qa_version >= 2:
+        cues = turn_checks(payload, positions)
+        for section in ('segments', 'context_only'):
+            if section in payload:
+                review_payload[section] = [_review_turn(s) for s in payload[section]]
+    omitted = []
     if integrated:
+        sent = {s['id']: s for s in payload['segments']} if enhanced and context_qa_version >= 4 else {}
         for row, target in zip(rows, targets):
             warning = semantic_warning(target['jp'], row['vi'])
-            if warning:
-                meaning_checks.append({'id': target['id'], 'check': SEMANTIC_REVIEW_CHECKS[warning]})
+            codes = [warning] if warning else []
+            if enhanced:
+                codes.extend(context_warnings(target, row['vi'], payload.get('series_memory', {}).get('facts', []),
+                                              enhanced=context_qa_version >= 3))
+                codes.extend(cues.get(target['id'], []))
+                if target['id'] in sent:
+                    from .qa import grounded_warnings
+                    codes.extend(grounded_warnings(sent[target['id']], row['vi'], payload, positions))
+                    if context_qa_version >= 5:
+                        from .qa import turn_warnings
+                        codes.extend(turn_warnings(sent[target['id']], row['vi'], payload, positions))
+                    if context_qa_version >= 6:
+                        from . import turn_context
+                        codes.extend(turn_context.warnings(sent[target['id']], row['vi'], payload, positions,
+                                                           extended=context_qa_version >= 7))
+                    if context_qa_version >= 8:
+                        from . import verified_terms
+                        codes.extend(verified_terms.warnings(sent[target['id']], row['vi'], payload))
+                    if context_qa_version >= 10:
+                        from . import utterance
+                        codes.extend(utterance.warnings(sent[target['id']], row['vi']))
+                    if context_qa_version >= 11:
+                        from . import turn_review
+                        codes.extend(turn_review.warnings(sent[target['id']], row['vi']))
+            for code in codes:
+                meaning_checks.append({'id': target['id'], 'check': SEMANTIC_REVIEW_CHECKS[code]})
+                if enhanced and context_qa_version >= 2:
+                    focus.add(code)
+    if enhanced and meaning_checks:
+        review_payload['meaning_checks'] = list(meaning_checks)
+    if enhanced and context_qa_version >= 6:
+        from .turn_context import REVIEW
+        candidate = review_system + '\n\n' + REVIEW
+        if len(candidate) + len(json.dumps(review_payload, ensure_ascii=False)) <= int(profile.get('max_input_chars',24000)):
+            review_system = candidate
+    base_review_system = review_system
+    rules = [rule for code, rule in REVIEW_FOCUS.items() if code in focus]
+    if rules:
+        review_system += ('\n\nRà riêng những bóng có meaning_checks tương ứng, dịch lại từ câu Nhật '
+                          'trước khi so với bản nháp. Giữ JSON như cũ.\n' + '\n'.join(rules))
     review_profile = {**profile, 'timeout': min(max(int(profile.get('timeout', 90)), 120), 180),
                       'retries': 1}
     limit = int(profile.get('max_input_chars', 24000))
     def fits():
         return len(review_system) + len(json.dumps(review_payload, ensure_ascii=False)) <= limit
+    if context_qa_version >= 7 and not fits():
+        review_payload.pop('output_ids', None)
+    if enhanced and context_qa_version >= 8 and not fits():
+        # Drop optional hints before cutting previous turns. Keep the actual ruby.
+        from .verified_terms import GUIDE
+        task = review_payload.get('task', {})
+        if task.get('context_check', '').endswith(GUIDE):
+            review_payload['task'] = {**task, 'context_check': task['context_check'].removesuffix(GUIDE)}
+        if not fits():
+            review_payload['segments'] = [{k: v for k, v in s.items() if k != 'name_readings'}
+                                          for s in review_payload['segments']]
+    priorities = {d['id']: d['rank'] for d in scene_plan or []}
     for field in ('dialogue_memory', 'prior_readings', 'prior_translations'):
         while review_payload.get(field) and not fits():
-            review_payload[field] = review_payload[field][1:]
+            if priorities and field == 'prior_translations':
+                _drop_context_item(review_payload, field, priorities)
+            else:
+                review_payload[field] = review_payload[field][1:]
         if not review_payload.get(field):
             review_payload.pop(field, None)
     if not fits():
         review_payload.pop('causal_ledger', None)
     if not fits():
         review_profile, review_payload = _compact_review(review_profile, review_payload)
-    if not fits():
+    while priorities and review_payload.get('context_only') and not fits():
+        if all(priorities.get(t['id'], 0) >= 4 for t in review_payload['context_only']):
+            break
+        _drop_context_item(review_payload, 'context_only', priorities)
+    if not fits() and not strict:
         review_payload.pop('story_rag', None)
+    if enhanced and not strict and not fits() and 'series_memory' in review_payload:
+        section = review_payload['series_memory']
+        facts = list(section['facts'])
+        for fact in reversed(section['facts']):
+            if fits():
+                break
+            if fact['kind'] not in ('address', 'relationship', 'alias', 'character'):
+                facts.remove(fact)
+                if facts:
+                    review_payload['series_memory'] = {**section, 'facts': facts}
+                else:
+                    del review_payload['series_memory']
     while review_payload.get('context_only') and not fits():
-        review_payload['context_only'] = review_payload['context_only'][1:]
+        _drop_context_item(review_payload, 'context_only', priorities)
+    if rules and not fits():
+        # Keep per-target meaning checks ahead of the supplementary guidance.
+        review_system = base_review_system
+        rules = []
+        omitted.append({'item': 'review_focus', 'target_ids': list(dict.fromkeys(c['id'] for c in meaning_checks)),
+                        'reason': 'review_budget'})
+    if enhanced:
+        while review_payload.get('meaning_checks') and not fits():
+            removed = review_payload['meaning_checks'].pop()
+            omitted.append({'item': 'meaning_check', 'target_ids': [removed['id']], 'reason': 'review_budget'})
+            _warn([r for r in rows if r['id'] == removed['id']], 'dialogue_check_omitted')
+            if not review_payload['meaning_checks']:
+                del review_payload['meaning_checks']
     if not fits():
+        if strict:
+            raise ValueError('Không đủ chỗ để giữ ngữ cảnh Review. Hãy giảm số bóng mỗi nhóm.')
         _warn(rows, 'dialogue_review_skipped')
-        return rows, {'status': 'skipped_input_limit', 'changed_ids': [], 'context_requests': []}
-    if meaning_checks:
+        return rows, {'status': 'skipped_input_limit', 'changed_ids': [], 'context_requests': [],
+                      **({'omitted': omitted} if enhanced else {})}
+    if meaning_checks and not enhanced:
         review_payload['meaning_checks'] = meaning_checks
         if not fits():
             review_payload.pop('meaning_checks')
@@ -193,13 +405,29 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
         error = None
         retryable = False
         review_facts = request_facts(review_payload)
-        omitted = {}
+        if strict:
+            from .series_context import check_delivery
+            check_delivery(review_payload, required=True)
+        dropped = {}
         for section, facts in draft_facts.items():
             included = {fact['id'] for fact in review_facts[section]}
             removed = [fact['id'] for fact in facts if fact['id'] not in included]
             if removed:
-                omitted[section] = removed
-        receipt = {'facts': review_facts, 'omitted_from_draft': omitted, 'status': 'attempted'}
+                dropped[section] = removed
+        receipt = {'facts': review_facts, 'omitted_from_draft': dropped, 'status': 'attempted'}
+        if scene_plan is not None:
+            receipt['scene_context'] = scene_receipt(scene_plan, review_payload)
+            if any(d['budget_cut'] and d['rank'] >= 4 for d in receipt['scene_context']['turns']):
+                _warn(rows, 'dialogue_scene_omitted')
+        if enhanced:
+            receipt.update(context_details(review_payload, payload.get('context_only', []), {}))
+            receipt['system_sha256'] = hashlib.sha256(review_system.encode()).hexdigest()
+            if rules:
+                receipt['review_focus'] = rules
+            receipt['omitted'].extend(omitted)
+            for section, ids in dropped.items():
+                receipt['omitted'].extend({'item': f['id'], 'target_ids': f['target_ids'], 'reason': 'review_budget'}
+                                          for f in draft_facts[section] if f['id'] in ids)
         context_requests.append(receipt)
         try:
             # Reserve part of the transport budget for the smaller request.
@@ -221,6 +449,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
         if check():
             raise ValueError('Đã hủy') from error
         meta = dict(meta or {})
+        if meta.get('wire_context'):
+            record_wire(receipt, meta)
         reported = meta.get('usage') or {}
         usage = combined_usage(usage, reported)
         usage_complete = usage_complete and all(type(reported.get(key)) is int

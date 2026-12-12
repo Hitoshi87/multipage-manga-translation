@@ -30,6 +30,8 @@ def archive(project, run, group, sources, pages=()):
         render_snapshot(target)
         return str(target)
     rows = []
+    attempts = group.get('attempts') or [{}]
+    role_map = (attempts[-1].get('draft_context') or {}).get('roles', {})
     images = {p['page_id']: str(Path(p['manifest']).parent / 'original.png') for p in pages}
     for source, result in zip(group['targets'], group['results']):
         current = sources[source['id']]
@@ -40,7 +42,9 @@ def archive(project, run, group, sources, pages=()):
                      'source_status': current.get('source_status'),
                      'vi_draft': result['draft_translation'], 'vi_edited': result['semantic_translation'],
                      'flags': result['flags'], 'qa_warnings': result.get('qa_warnings', []),
-                     'speaker': {'status': 'unknown'}, 'addressee': {'status': 'unknown'}})
+                     **{field: ({'status': 'confirmed', 'id': role_map[source['id']][field]}
+                                if role_map.get(source['id'], {}).get(field) else {'status': 'unknown'})
+                        for field in ('speaker', 'addressee')}})
     write_json(target, {'schema': 1, 'run_id': run['id'], 'group_id': group['id'],
                         'profile_revision': run['profile_revision'], 'rows': rows})
     render_snapshot(target)

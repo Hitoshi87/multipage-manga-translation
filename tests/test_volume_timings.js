@@ -61,6 +61,8 @@ const ctx = {
         const op = request.operation;
         attempts.push(op);
         switch(op) {
+        case 'translation_output_preflight':
+            return {recoverable:[]};
         case 'translation_load':
             return {profiles:[{revision:'r'}], runs:hasRun ? [run] : [], pages:indexed};
         case 'translation_profile':
@@ -97,7 +99,9 @@ const ctx = {
         case 'translation_output_inspect':
             return request.page_id === '001.jpg' ?
                 {state:'verified',files:exported.files,required:1} :
-                {state:'ready',revision:'receipt',mapping_revision:'mapping'};
+                {state:'ready',revision:'receipt',mapping_revision:'mapping',page:{page_id:'002.jpg',manifest:'/work/manifest.json',
+                    mapping:[{id:'B001',translation:'Test',display:'Test'}],required_regions:['B001'],integrity_revision:'mapping',
+                    required_count:1,review:[],source_jpeg:native}};
         case 'translation_output_publish':
             return {state:'verified',files:{pdf:'/out/002.pdf'}};
         case 'translation_output_checkpoint':
@@ -190,7 +194,9 @@ for(const sourcePage of sources)sourcePage.fsName='/input/'+sourcePage.name;
 ctx.runVolume({...cfg,ordered:true,indices:[1],scanIndices:[1],streamLimit:2,nextScanIndices:[2]});
 assert.deepStrictEqual(opened,['002.jpg'],'the only Photoshop open for a JPEG is the export');
 assert(!attempts.includes('translation_auto_ocr_page'));
-assert(attempts.includes('translation_verify_jpeg'));
+assert(attempts.includes('translation_output_inspect'));
+assert(!attempts.includes('translation_verify_jpeg'));
+assert(!attempts.includes('translation_draft_mapping'));
 assert.deepStrictEqual(Array.from(aheadPlan.pages,page=>page.page_id),['003.jpg']);
 
 const buildSource = source.slice(source.indexOf('        function build('),source.indexOf('        // Shared volume pipeline'));

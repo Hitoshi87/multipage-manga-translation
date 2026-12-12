@@ -2,25 +2,34 @@
 from pathlib import Path
 import os
 import re
+from tempfile import TemporaryDirectory
+import unicodedata
 
 from ..io import read_json, write_json
 from ..runtime.resources import sha256_file
 from . import service
 
 
-def _formats(render):
+def _check_render(request):
+    render = request['render']
     formats = render['formats']
-    if (not isinstance(formats, list) or len(formats) != len(set(formats))
+    if (not isinstance(formats, list) or not all(isinstance(fmt, str) for fmt in formats)
+            or len(formats) != len(set(formats))
             or not set(formats) <= {'pdf', 'psd', 'jpg', 'png'}
             or not set(formats) & {'pdf', 'psd'}):
         raise ValueError('Định dạng đầu ra không hợp lệ')
+    flat_pdf = 'pdf' in formats and render.get('pdfLayers') is not True
+    if request.get('editable_only') and (render.get('previewOnly') or flat_pdf):
+        raise ValueError('Chế độ xuất để biên tập yêu cầu PDF giữ layer')
     return formats
 
 
 def _paths(output, page_id, formats):
-    if not page_id or Path(page_id).name != page_id:
+    if not isinstance(page_id, str) or not page_id or Path(page_id).name != page_id or '\\' in page_id:
         raise ValueError('Tên trang không hợp lệ')
     stem = re.sub(r'[/:\x00-\x1f]', '_', re.sub(r'\.[^.]+$', '', page_id))
+    if stem in ('', '.', '..'):
+        raise ValueError('Tên trang không hợp lệ')
     return {fmt: output / (stem + '.' + fmt) for fmt in formats}
 
 
@@ -34,6 +43,35 @@ def _members(paths):
 
 def _pending_dir(output, page_id):
     return output / ('.mmt-publish-' + service.digest(page_id)[:32])
+
+
+def preflight(request):
+    output = _chapter_dir(request)
+    _check_render(request)
+    page_ids = request['page_ids']
+    if not isinstance(page_ids, list) or not page_ids:
+        raise ValueError('Thiếu danh sách trang cần xuất')
+    owners = {}
+    recoverable = []
+    for page_id in page_ids:
+        name = _paths(output, page_id, ['psd'])['psd'].name
+        key = unicodedata.normalize('NFC', name).casefold()
+        if key in owners:
+            raise ValueError(f'Trùng tên đầu ra giữa {owners[key]} và {page_id}')
+        owners[key] = page_id
+        pending = _pending_dir(output, page_id)
+        if pending.is_symlink() or (pending / 'ready.json').is_file():
+            recoverable.append(page_id)
+    if not request['render'].get('previewOnly'):
+        try:
+            with TemporaryDirectory(dir=output, prefix='.mmt-probe-') as folder:
+                source = Path(folder) / 'source'
+                source.write_bytes(b'MMT')
+                os.link(source, Path(folder) / 'link')
+                _sync_directory(folder)
+        except OSError as exc:
+            raise ValueError(f'Ổ đích không ghi và tạo được hard link cho bản xuất. Kiểm tra quyền và dung lượng. {exc}') from exc
+    return {'recoverable': recoverable}
 
 
 def _sync_directory(path):
@@ -118,8 +156,9 @@ def _current(request):
     if page.get('source_jpeg') or page.get('source_snapshot'):
         from .. import volume_scan
         verify = volume_scan.verify_jpeg if page.get('source_jpeg') else volume_scan.verify_snapshot
-        verify(request['project'], page_id, source)
-    source_digest = sha256_file(source)
+        source_digest = verify(request['project'], page_id, source)
+    else:
+        source_digest = sha256_file(source)
     revision = service.digest({'page': page['integrity_revision'], 'source': source_digest,
                                'render': request['render']})
     return page, revision
@@ -150,8 +189,48 @@ def _read_sidecar(path, required):
     return payload
 
 
+def _export_review(payload):
+    saved = payload.get('export_review')
+    if saved is None:
+        return None
+    fields = {'reading_order_review': (str, type(None)), 'clean_skipped': list, 'clean_applied': int,
+              'clean_layers': int, 'geometry_clipped': dict, 'art_inpaint_review': list,
+              'contrast_review': list, 'layout_review': list}
+    if not isinstance(saved, dict) or any(not isinstance(saved[key], fields[key]) for key in fields if key in saved):
+        raise ValueError('Cảnh báo biên tập không hợp lệ')
+    for key in ('clean_skipped', 'art_inpaint_review', 'contrast_review'):
+        if not all(isinstance(region, str) for region in saved.get(key, [])):
+            raise ValueError('Mã vùng cần rà soát không hợp lệ')
+    for item in saved.get('layout_review', []):
+        if (not isinstance(item, dict) or not isinstance(item.get('id'), str)
+                or not isinstance(item.get('flags'), list) or not all(isinstance(flag, str) for flag in item['flags'])):
+            raise ValueError('Cảnh báo dàn chữ không hợp lệ')
+    return {key: saved[key] for key in fields if key in saved}
+
+
+def _native_check(proof, fmt, render, manifest, regions, size):
+    editable = fmt == 'psd' or render.get('pdfLayers', True)
+    if not isinstance(proof, dict) or proof.get('editable') is not editable:
+        raise ValueError(f'Sai chế độ kiểm layer Photoshop cho {fmt}')
+    if proof.get('bytes') != size or any(proof.get(key) != manifest[key] for key in ('width', 'height')):
+        raise ValueError(f'Kích thước file hoặc trang mở lại không khớp cho {fmt}')
+    layers = proof.get('layers')
+    expected = regions if editable else {}
+    if not isinstance(layers, dict) or layers.keys() != expected.keys():
+        raise ValueError(f'Layer mở lại không khớp vùng bắt buộc cho {fmt}')
+    for key, row in expected.items():
+        layer = layers[key]
+        rendered = re.sub(r'\r\n?', '\n', row['renderedText'])
+        if not isinstance(layer, dict) or layer.get('visible') is not True or layer.get('text') != rendered:
+            raise ValueError(f'Chữ mở lại bị ẩn hoặc khác nội dung đã dàn trong {fmt} {key}')
+    return {'mode': 'type_layers' if editable else 'dimensions_only', 'width': proof['width'],
+            'height': proof['height'], 'bytes': size, 'verified_regions': sorted(key[1:] for key in layers)}
+
+
 def _inspect_files(paths, revision, required):
     hashes = {}
+    checks = {}
+    review = None
     for fmt, path in paths.items():
         if path.is_symlink() or not path.is_file():
             raise ValueError('Thiếu output ' + fmt)
@@ -173,12 +252,20 @@ def _inspect_files(paths, revision, required):
             raise ValueError('Source, mapping hoặc cấu hình render đã thay đổi')
         if receipt.get('files') != hashes or receipt.get('sidecar') != service.digest(payload):
             raise ValueError('Output hoặc sidecar đã thay đổi; giữ lại để đối soát')
-    return {fmt: str(path) for fmt, path in paths.items()}
+        saved_review = _export_review(payload)
+        if checks and saved_review != review:
+            raise ValueError('Cảnh báo biên tập giữa các định dạng không khớp')
+        review = saved_review
+        checks[fmt] = payload.get('native_check', {'mode': 'legacy'})
+        if not isinstance(checks[fmt], dict):
+            raise ValueError('Biên nhận layer không hợp lệ')
+    return {'files': {fmt: str(path) for fmt, path in paths.items()},
+            'native_checks': checks, 'export_review': review}
 
 
 def inspect(request):
     output = _chapter_dir(request)
-    paths = _paths(output, request['page_id'], _formats(request['render']))
+    paths = _paths(output, request['page_id'], _check_render(request))
     pending = _pending_dir(output, request['page_id'])
     # Legacy/current outputs at other formats or paths are still protected.
     aliases = _paths(output, request['page_id'], ['pdf', 'psd', 'jpg', 'png'])
@@ -214,17 +301,23 @@ def inspect(request):
             if pending.exists():
                 _discard_pending(pending, paths)
         if files is not None:
-            return {'state': 'verified', 'revision': revision, 'files': files,
+            if request.get('editable_only') and any(check.get('mode') != 'type_layers'
+                                                    for check in files['native_checks'].values()):
+                return {'state': 'attention', 'reason': 'Cần mở kiểm lại layer của bản xuất cũ'}
+            return {'state': 'verified', 'revision': revision, **files,
                     'required': len(required), 'manifest': page['manifest'],
                     'review': page.get('review', [])}
     except (OSError, ValueError, TypeError) as exc:
         return {'state': 'attention', 'reason': str(exc)}
-    return {'state': 'ready', 'revision': revision, 'mapping_revision': page['integrity_revision']}
+    result = {'state': 'ready', 'revision': revision, 'mapping_revision': page['integrity_revision']}
+    if request.get('include_mapping'):
+        result['page'] = page
+    return result
 
 
 def publish(request):
     output = _chapter_dir(request)
-    formats = _formats(request['render'])
+    formats = _check_render(request)
     paths = _paths(output, request['page_id'], formats)
     stage = Path(request['stage']).resolve()
     if stage.parent != output or not stage.name.startswith('.mmt-export-') or not stage.is_dir():
@@ -233,14 +326,22 @@ def publish(request):
     required = page['required_regions']
     if revision != request['revision'] or not _complete_mapping(page):
         raise ValueError('Nguồn hoặc mapping đổi trong khi xuất; output chưa được công nhận')
-    if sorted(request['native_verified']) != sorted(set(formats) & {'pdf', 'psd'}):
+    proofs = request['native_verified']
+    if request.get('editable_only') and not isinstance(proofs, dict):
+        raise ValueError('Cần biên nhận layer riêng cho từng định dạng')
+    if not isinstance(proofs, (dict, list)) or sorted(proofs) != sorted(set(formats) & {'pdf', 'psd'}):
         raise ValueError('Chưa xác minh tài liệu Photoshop đã mở lại')
+    if 'pdf' in formats and 'psd' not in formats and required and request['render'].get('pdfLayers') is False:
+        raise ValueError('PDF phẳng cần kèm PSD có layer chữ')
+    manifest = read_json(page['manifest']) if isinstance(proofs, dict) else None
     staged = {fmt: stage / path.name for fmt, path in paths.items()}
     hashes = {}
     for fmt, path in staged.items():
         if path.is_symlink() or not path.stat().st_size or not path.is_file():
             raise ValueError('File stage không hợp lệ: ' + fmt)
         hashes[fmt] = sha256_file(path)
+    sidecars = {}
+    expected_lettering = None
     for fmt in ('pdf', 'psd'):
         if fmt not in paths:
             continue
@@ -251,11 +352,22 @@ def publish(request):
         for row in page['mapping']:
             if payload['regions']['$' + row['id']]['text'] != row['display']:
                 raise ValueError('Sidecar chứa nội dung khác mapping')
+        payload.pop('integrity', None)
+        payload.pop('native_check', None)
+        lettering = (_export_review(payload), payload['regions'])
+        if expected_lettering is not None and lettering != expected_lettering:
+            raise ValueError('Cảnh báo hoặc chữ đã dàn giữa các định dạng không khớp')
+        expected_lettering = lettering
+        if isinstance(proofs, dict):
+            payload['native_check'] = _native_check(proofs[fmt], fmt, request['render'], manifest,
+                                                    payload['regions'], staged[fmt].stat().st_size)
         payload['integrity'] = {'version': 1, 'revision': revision, 'files': hashes,
                                 'sidecar': service.digest(payload)}
-        write_json(path, payload)
+        sidecars[fmt] = payload
     if any(target.exists() or target.is_symlink() for target in _members(paths)):
         raise ValueError('Output đã tồn tại; giữ nguyên để đối soát')
+    for fmt, payload in sidecars.items():
+        write_json(_sidecar(staged[fmt]), payload)
     pending = _pending_dir(output, request['page_id'])
     if pending.is_symlink():
         raise ValueError('Thư mục xuất dở không hợp lệ')
@@ -273,7 +385,7 @@ def publish(request):
         write_json(pending / 'ready.json', {'version': 1, 'revision': revision, 'formats': sorted(paths)})
         _sync_directory(pending)
         _sync_directory(output)
-    return {'state': 'verified', 'revision': revision, 'files': _finish_pending(pending, paths, revision, required)}
+    return {'state': 'verified', 'revision': revision, **_finish_pending(pending, paths, revision, required)}
 
 
 def checkpoint(request):

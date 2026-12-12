@@ -71,6 +71,22 @@ def replace_glossary_aliases(text, replacements):
     return ''.join(parts), changes
 
 
+def chef_conflict(jp, vi):
+    return ('味沢' in jp and '新宿' not in jp
+            and bool(re.search(r'(?i)\b(?:Shinjuku|Ajizawa)\b', vi)))
+
+
+def chef_name(jp, vi):
+    """Leave place names, placeholders and ambiguous lines for review."""
+    if not chef_conflict(jp, vi):
+        return vi, []
+    names = re.findall(r'(?i)\b(?:Shinjuku|Ajizawa|Ajisawa)\b', vi)
+    if len(names) != jp.count('味沢') or len({name.casefold() for name in names}) != 1:
+        return vi, []
+    text, changes = replace_glossary_aliases(vi, {name: 'Ajisawa' for name in names})
+    return (text, changes) if len(changes) == len(names) else (vi, [])
+
+
 def prior_translations(run, group):
     """Earlier completed snapshots only; unverified dialogue is not canon."""
     prior = {}
@@ -97,6 +113,20 @@ def prior_translations(run, group):
                        'provenance':'human_approved' if row.get('status')=='human_approved' else 'unverified_draft',
                        'flags':row.get('flags', []), 'source_revision':row.get('source_revision'), 'segment_version':row.get('segment_version'), 'speaker':{'status':'unknown'}, 'addressee':{'status':'unknown'}})
     return result
+
+
+def scene_translations(items, decisions):
+    """Join to context_only by ID. Keep revision guards and human/draft provenance."""
+    ranks = {d['id']: d['rank'] for d in decisions}
+    result = []
+    for item in items:
+        if not ranks.get(item['id']):
+            continue
+        if item['status'] != 'human_approved' and set(item['flags']) & {
+                'ocr_suspect', 'speaker_unclear', 'ambiguous_reference', 'glossary_conflict', 'no_dialogue'}:
+            continue
+        result.append({k: v for k, v in item.items() if k not in ('jp', 'page_id', 'speaker', 'addressee')})
+    return sorted(result, key=lambda t: ranks[t['id']])
 
 
 def adds_address_terms(old, new):

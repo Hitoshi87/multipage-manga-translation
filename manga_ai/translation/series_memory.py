@@ -362,7 +362,7 @@ class SeriesMemory:
             raise
 
     def retrieve(self, scope, targets, evidence_revisions, *, limit=12, audit_id=None, explain=False, story=False,
-                 verified_story_refs=None):
+                 verified_story_refs=None, prioritize=False, local_refs=None, prioritize_roles=False):
         """Return approved exact matches enforceable across the entire target group."""
         if not targets or not 1 <= limit <= 32:
             raise ValueError('Invalid Series Memory request')
@@ -374,6 +374,8 @@ class SeriesMemory:
         with self.transaction(write=audit_id is not None):
             revision = self.revision
             matches = {}
+            omitted = []
+            local_names = []
             narratives = []
             if not any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
                 rows = self._eligible(scope, earliest, latest, evidence_revisions, protected)
@@ -393,6 +395,11 @@ class SeriesMemory:
                         if (row['valid_from'] <= position
                                 and (row['valid_until'] is None or row['valid_until'] > position)
                                 and target.matches(row)):
+                            if (prioritize and row['kind'] in {'address', 'relationship'}
+                                    and target.source.strip().startswith(('「', '『'))
+                                    and target.source.strip().endswith(('」', '』'))):
+                                omitted.append({'target_ids': [target.id], 'item': row['kind'], 'reason': 'quotation'})
+                                continue
                             cue = target.name_cue(row)
                             if cue:
                                 key = target.id, 'name_mention', cue
@@ -401,12 +408,21 @@ class SeriesMemory:
                                 key = target.id, row['kind'], row['subject'], row['object']
                                 value = row['value']
                             matches.setdefault(key, {}).setdefault(value, row)
+                # Same-bubble proof is only for local QA after translation. Never
+                # merge it with the strictly earlier facts sent to the model.
+                if prioritize and local_refs:
+                    for target in targets:
+                        reference = local_refs.get(target.id)
+                        if reference:
+                            local_names.extend(self._own_names(scope, target, reference, matches))
             selected = {}
             provenance = {}
             conflicts = 0
             for (target_id, *_), values in matches.items():
                 if len(values) != 1:
                     conflicts += 1
+                    if prioritize:
+                        omitted.append({'target_ids': [target_id], 'item': 'series_memory', 'reason': 'conflict'})
                     continue
                 row = next(iter(values.values()))
                 item = selected.setdefault(row['id'], {
@@ -417,7 +433,26 @@ class SeriesMemory:
                 if explain:
                     provenance[row['id']] = {key: row[key] for key in ('source_ref', 'source_revision',
                                                                       'page_id', 'evidence_position')}
-            snapshot = {'revision': revision, 'facts': list(selected.values())[:limit]}
+            facts = list(selected.values())
+            if prioritize:
+                by_id = {t.id: t for t in targets}
+                def priority(fact):
+                    if fact['kind'] in {'address', 'relationship'}:
+                        return 0
+                    if fact['kind'] in NAME_KINDS:
+                        return 1 if any(by_id[sid].name_cue(fact) for sid in fact['target_ids']) else 2
+                    if prioritize_roles and fact['kind'] == 'role' and any(
+                            fact['subject'] in (by_id[sid].speaker, by_id[sid].addressee) for sid in fact['target_ids']):
+                        return 1
+                    return 3
+                facts.sort(key=priority)
+                omitted.extend({'target_ids': f['target_ids'], 'item': f['id'], 'reason': 'fact_limit',
+                                'required': priority(f) < 3}
+                               for f in facts[limit:])
+            snapshot = {'revision': revision, 'facts': facts[:limit]}
+            if prioritize:
+                snapshot['omitted'] = omitted
+                snapshot['local_names'] = local_names
             if story:
                 snapshot['story'] = narratives
             if explain:
@@ -426,6 +461,27 @@ class SeriesMemory:
             if audit_id is not None:
                 self._record_retrieval(audit_id, scope, earliest, latest, snapshot)
             return snapshot
+
+    def _own_names(self, scope, target, reference, matches):
+        when = target.position.key()
+        rows = self.db.execute(
+            """SELECT f.* FROM facts f JOIN evidence e ON e.id=f.evidence_id
+               WHERE e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
+                 AND e.source_ref=? AND e.source_revision=? AND e.position=? AND f.known_from=?
+                 AND f.status='approved' AND f.kind IN ('alias','character') AND f.valid_from<=?
+                 AND (f.valid_until IS NULL OR f.valid_until>?) ORDER BY f.id""",
+            (scope.series, scope.edition, scope.order_revision, reference[0], reference[1],
+             when, when, when, when))
+        by_cue = {}
+        for row in rows:
+            cue = target.name_cue(row)
+            if cue and (target.id, 'name_mention', cue) not in matches:
+                by_cue.setdefault(cue, {})[row['subject'], row['value']] = row
+        for choices in by_cue.values():
+            if len(choices) == 1:
+                row = next(iter(choices.values()))
+                yield {'target_ids': [target.id], 'value': row['value'], 'object': row['object'],
+                       'kind': row['kind'], 'id': row['id']}
 
     def _has_story_sources(self):
         return bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_sources'").fetchone())

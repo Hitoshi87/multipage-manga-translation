@@ -221,23 +221,25 @@ def _verify_source(source, path):
     actual = Path(path).resolve(strict=True)
     if str(actual) != source['path'] or sha256_file(actual) != source['sha256']:
         raise ValueError('JPEG nguồn đã thay đổi; đã giữ checkpoint')
+    return source['sha256']
 
 
 def verify_jpeg(project, page_id, path):
     page = next((p for p in service.load(project)['pages'] if p['page_id'] == page_id), None)
     if not page or not page.get('source_jpeg'):
         raise ValueError('Không tìm thấy JPEG đã xác minh')
-    _verify_source(page['source_jpeg'], path)
+    return _verify_source(page['source_jpeg'], path)
 
 
 def verify_snapshot(project, page_id, path):
     page = next((p for p in service.load(project)['pages'] if p['page_id'] == page_id), None)
     if not page or not page.get('source_snapshot'):
         raise ValueError('Không tìm thấy snapshot đã xác minh')
-    _verify_source(page['source_snapshot'], path)
+    source_digest = _verify_source(page['source_snapshot'], path)
     manifest = Path(page['manifest'])
     if sha256_file(manifest.parent / 'original.png') != page['image_digest']:
         raise ValueError('Ảnh snapshot đã OCR thay đổi; đã giữ checkpoint')
+    return source_digest
 
 
 def stage(entries, settings, scratch, cancel):

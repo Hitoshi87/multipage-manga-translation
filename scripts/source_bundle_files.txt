@@ -120,6 +120,8 @@ manga_ai/translation/address_review.py
 manga_ai/translation/autopilot.py
 manga_ai/translation/bilingual.py
 manga_ai/translation/cast.py
+manga_ai/translation/chapter_learning.py
+manga_ai/translation/context_repair.py
 manga_ai/translation/continuity.py
 manga_ai/translation/contracts.py
 manga_ai/translation/dialogue.py
@@ -142,8 +144,14 @@ manga_ai/translation/service.py
 manga_ai/translation/story_retrieval.py
 manga_ai/translation/shorten.py
 manga_ai/translation/textnorm.py
+manga_ai/translation/transport_ids.py
 manga_ai/translation/triage.py
+manga_ai/translation/turn_context.py
+manga_ai/translation/turn_review.py
+manga_ai/translation/utterance.py
+manga_ai/translation/verified_terms.py
 manga_ai/translation/vision.py
+manga_ai/translation/visual_roles.py
 manga_ai/ui_capabilities.py
 manga_ai/volume_scan.py
 manga_ai/worker_daemon.py
@@ -223,6 +231,7 @@ tests/test_clean_visibility.js
 tests/test_credential_diagnostics.py
 tests/test_comic_text_ai.py
 tests/test_compact_png_cache.py
+tests/test_context_repair.py
 tests/test_coordinates.py
 tests/test_cover_redraw.py
 tests/test_cover_redraw_ui.js
@@ -303,6 +312,7 @@ tests/test_role_guard.py
 tests/test_save_integrity.js
 tests/test_separator_split.py
 tests/test_scene_context.py
+tests/test_scene_window.py
 tests/test_series_context.py
 tests/test_series_memory.py
 tests/test_story_memory.py
@@ -334,12 +344,18 @@ tests/test_translation_no_dialogue.py
 tests/test_translation_qa_warnings.py
 tests/test_translation_rereview_failed.py
 tests/test_translation_workflow.py
+tests/test_transport_ids.py
 tests/test_triage.py
+tests/test_turn_context.py
+tests/test_turn_review.py
+tests/test_utterance.py
 tests/test_ui_capabilities.py
 tests/test_ui_modes.js
 tests/test_uniform_font_size.js
+tests/test_verified_terms.py
 tests/test_vision_detail.py
 tests/test_visual_ocr.py
+tests/test_visual_roles.py
 tests/test_volume_scan.py
 tests/test_volume_timings.js
 tests/test_watershed_split.py
@@ -348,5 +364,6 @@ tests/test_worker_daemon.py
 tests/test_worker_heartbeat.py
 tests/test_xlsx_import.py
 tools/eval_pages.json
+tools/blind_review.py
 tools/rc_editor.py
 tools/rereview_failed.py
