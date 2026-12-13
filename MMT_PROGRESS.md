@@ -4,6 +4,28 @@
 
 Các mục dưới đây giữ trạng thái tại thời điểm đo, mới nhất ở trên. Tệp trong `work/` chỉ có trên máy chạy thử.
 
+## Đợt 6.4.1 · Visual QA có ngữ cảnh và rà theo vùng · 13/12/2026
+
+Phát lại 42 phản hồi trên 67 vùng Vol 26. 4/8 đề xuất bị chặn chép nhanh, còn 17 vùng cần rà. Rà tập trung chọn 18 vùng trên 9 trang. Cùng phiếu Carbon, tổng lỗi 2 → 3 và 1 → 2 so với chấp nhận toàn bộ đề xuất 6.4. Đối chiếu tranh xác nhận bộ lọc chặn ba đề xuất sai. Kiểm thêm vai, Series Memory và Exact trên bản sao riêng qua transport giả lập. Chi phí mới 0 đ. Giữ Beta.
+
+## Đợt 6.4 · Visual QA Beta · 13/12/2026
+
+Kiểm nghĩa sau dịch theo ảnh đánh số của một trang. Trên 67 vùng Vol 26 trang 100–111, Carbon đề xuất 8 câu và yêu cầu xem lại 2 vùng OCR. Chấm mù hai chiều với cùng model, mô phỏng chấp nhận cả 8 đề xuất. Số vùng có lỗi dịch lần lượt 2 → 2 và 2 → 1 khi tách OCR. Lỗi nghĩa 2 → 1 mỗi lượt. Chưa có bằng chứng giảm ổn định hoặc cải thiện hành động, chủ thể và người nghe. Phí theo giá API 4.200 đ, riêng Visual QA 1.200 đ.
+
+Sau khi chấm, bổ sung cảnh báo tại máy cho thay tên, đổi số người và người nghe chưa xác nhận. Chưa nghiệm thu độc lập. Giữ mặc định tắt và cần editor duyệt. [Hướng dẫn](docs/runtime/upgrade-status.md) · Báo cáo cục bộ `work/phase64/BAO-CAO.md`.
+
+## Đợt 6.3.1 · Đối chiếu vai tại máy · 13/12/2026
+
+Phát lại 28 phản hồi Carbon, giữ cả 5 trang bỏ qua trong bộ 180 vùng Vol 31–33. Không tốn thêm phí API. So với 6.3, sai 57 → 10 và cần xử lý 98 → 69 trên 21 trang. Đúng người nói 101 → 107 trên 152, người nghe 72 → 89 trên 130, cặp 55 → 84 trên 128. Trong 47 vùng giảm sai, 21 đã khớp, 26 còn thiếu hoặc chưa rõ. Thêm 8 vùng thiếu đã khớp. Không có vùng vốn đạt chuyển thành lỗi.
+
+Đạt hai ngưỡng trên bộ đã dùng để chỉnh, giữ Beta. Cần đo độc lập trước khi bật mặc định. Báo cáo cục bộ ở `work/phase631/BAO-CAO.md`. [Kiến trúc trước khi tách app và đề xuất 6.4](docs/architecture/MMT_V6_PRE_DESKTOP.md)
+
+## Đợt 6.1–6.3 · Smart Vision Beta · 13/12/2026
+
+Bổ sung gợi ý người nói và người nghe từ ảnh đánh số, trang trước và mẫu nhân vật. Dùng cùng 180 vùng Vol 31–33, giữ mốc gán mẫu của đợt 3. Vai nói đúng 54 → 101 trên 152, vai nghe 15 → 72 trên 130, cặp đúng 15 → 55 trên 128. Còn 98/180 vùng cần xử lý, gồm 57 sai, 23 thiếu và 18 chưa rõ. So với 6 vùng sai ở MAGI, nguy cơ phải sửa gợi ý tăng. Giữ kiểm duyệt thủ công. Ưu tiên chặn nhầm người mới, người ngoài khung và đo thời gian sửa trên tập độc lập.
+
+28 lượt Carbon cho 132 mục tiêu, ước tính 2.800 đ theo giá tuyến. Kiểm tra bằng chứng SQLite dùng dữ liệu mô phỏng. Báo cáo cục bộ ở `work/phase6/BAO-CAO.md`. [Cách dùng](docs/runtime/upgrade-status.md)
+
 ## Đợt 1.5 · QA v7.4 Beta · 13/12/2026
 
 Thêm mốc chuyển người nghe trong một bóng, kiểm tra tên công ty, tiếng lóng và đối chiếu phiếu chấm đảo nhãn. Mặc định tắt. Đã lưu 7 đề xuất trên bản sao 43 bóng Vol 30. Hai tên công ty chờ xác minh. Nhóm 035 có bản nháp qwen3.8-flash dù yêu cầu Carbon.

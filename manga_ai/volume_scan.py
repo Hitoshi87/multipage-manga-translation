@@ -396,15 +396,19 @@ def existing_replies(project, entries):
                 manifest = Path(page['manifest'])
                 if sha256_file(manifest.parent / 'original.png') != page['image_digest']:
                     raise ValueError('Ảnh đã OCR thay đổi; đã giữ checkpoint')
-                reply.update(status='ready', layout=read_json(manifest).get('layout_model', 'opencv'),
+                stored = read_json(manifest)
+                reply.update(status='ready', layout=stored.get('layout_model', 'opencv'),
+                             checkpoint_detail=stored.get('detection_detail', 'standard'),
                              timings=page.get('jpeg_prepare_timings', {}))
             elif page.get('source_snapshot'):
                 _verify_source(page['source_snapshot'], entry['input'])
                 manifest = Path(page['manifest'])
                 if sha256_file(manifest.parent / 'original.png') != page['image_digest']:
                     raise ValueError('Ảnh snapshot đã OCR thay đổi; đã giữ checkpoint')
+                stored = read_json(manifest)
                 reply.update(status='ready', input_kind='snapshot',
-                             layout=read_json(manifest).get('layout_model', 'opencv'),
+                             layout=stored.get('layout_model', 'opencv'),
+                             checkpoint_detail=stored.get('detection_detail', 'standard'),
                              timings=page.get('snapshot_prepare_timings', {}))
         except (ValueError, OSError) as error:
             reply.update(status='failed', error=str(error))

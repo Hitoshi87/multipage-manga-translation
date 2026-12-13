@@ -340,6 +340,9 @@ def _dispatch(request):
             return triage.auto_exclude(request['project'], dry_run=request.get('dry_run') is True)
         if action == 'run_group':
             return service.run_group(request['project'], request['run_id'], request['group_id'], request.get('cancel'))
+        if action in ('visual_qa_preview', 'visual_qa'):
+            from .translation import visual_qa
+            return visual_qa.review(request)
         if action == 'review_group':
             return service.review_group(request['project'], request['run_id'], request['group_id'], request.get('cancel'))
         if action == 'repair_quote':

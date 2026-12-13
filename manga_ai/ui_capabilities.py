@@ -1,4 +1,5 @@
 """Cheap local readiness checks for optional UI tools; never load/download weights."""
+import os
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -21,6 +22,9 @@ def ui_features(root=None, available=None):
     head = 'models/face/animeheadsv3.onnx'
     feature('scan_ai', ('models/balloon.onnx', text), ('onnxruntime',))
     feature('koharu', (koharu,), ('onnxruntime',))
+    binary = 'Scripts/python.exe' if os.name == 'nt' else 'bin/python'
+    feature('koharu_highres', ('models/koharu_highres/model.safetensors',
+                               'models/koharu_highres/runtime/' + binary))
     feature('magi', tuple('models/magi/' + p for p in (
         'model.safetensors', 'config.json', 'conditional_detr_utils.py',
         'configuration_magi.py', 'modelling_magi.py', 'processing_magi.py', 'utils.py')),

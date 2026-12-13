@@ -87,8 +87,8 @@
         var koharuOrder = layoutOptions.add('checkbox', undefined, 'Sắp thứ tự theo panel Koharu'); koharuOrder.value = false;
         var magiOrder = layoutOptions.add('checkbox', undefined, 'Magi'); magiOrder.value = false; magiOrder.helpTip='Thử dùng Magi thay panel Koharu; nặng hơn.';
         var detectionRow = sourceTab.add('group'); detectionRow.add('statictext', undefined, 'Quét chữ:');
-        var detailChoice = detectionRow.add('dropdownlist', undefined, ['Tiêu chuẩn', 'Kỹ — thêm ảnh phóng lớn', 'Kỹ + Koharu — thêm chữ ngoài bóng']); detailChoice.selection = 1;
-        detailChoice.helpTip = 'Áp dụng khi scan bằng AI, gồm scan cho preview engine và cả chương. Không cấu hình công cụ thử model riêng.';
+        var detailChoice = detectionRow.add('dropdownlist', undefined, ['Tiêu chuẩn', 'Kỹ — thêm ảnh phóng lớn', 'Kỹ + Koharu — thêm chữ ngoài bóng', 'Kỹ + HighRes 1920 (Beta)']); detailChoice.selection = 1;
+        detailChoice.helpTip = 'HighRes cần AI và scripts/setup_koharu_highres.py. Dùng project mới. Bật panel Koharu để dùng thứ tự 1920. Bật dàn nhiều thùy để dùng vùng tách.';
         var hwRow = sourceTab.add('group'); hwRow.add('statictext', undefined, 'Tăng tốc:');
         var hwChoice = hwRow.add('dropdownlist', undefined, ['Tự động (Auto)', 'CPU (Mát máy / Ổn định)', 'CoreML (Apple Silicon)', 'CUDA (NVIDIA GPU)']); hwChoice.selection = 0;
         hwChoice.helpTip = 'Chọn phần cứng chạy AI: Auto tự nhận diện; CPU chạy mát máy và tránh tràn RAM/leak bộ nhớ; CoreML cho Mac M-series; CUDA cho card NVIDIA.';
@@ -140,7 +140,7 @@
         autoSize.value = true;
         var multiLobe = typesetTab.add('checkbox', undefined, 'Dàn theo thùy xếp dọc (thử nghiệm)');
         multiLobe.value = false;
-        multiLobe.helpTip = 'Dùng 2 hoặc 3 đoạn đã ngắt dòng để xếp vào các thùy có lòng rõ. Giữ một layer chữ có thể sửa.';
+        multiLobe.helpTip = 'Dùng 2 hoặc 3 đoạn đã ngắt dòng để xếp vào các thùy có lòng rõ. Giữ một layer chữ có thể sửa. HighRes cũng thử chia vùng cho hai ID theo eo ngang hoặc dọc.';
         var sizingRow=typesetTab.add('group');sizingRow.add('statictext',undefined,'Cỡ toàn truyện:');
         var sizePolicy=sizingRow.add('dropdownlist',undefined,['Tự do theo bong bóng','Đồng đều, co khi bóng hẹp','Cố định tuyệt đối']);sizePolicy.selection=1;
         var standardSize=sizingRow.add('edittext',undefined,'18');standardSize.characters=5;
@@ -344,7 +344,9 @@
             scan.enabled=docs.length>0;alreadyClean.enabled=!batchCleanOnly.value && !modelBatch.value;
             batchCleanOnly.enabled=!alreadyClean.value;reviewAll.enabled=p.review;skipMismatch.enabled=p.skipMismatch;
             detailChoice.enabled=p.detail;aiDetector.enabled=featureReady('scan_ai');
-            koharuOrder.enabled=featureReady('koharu');magiOrder.enabled=featureReady('magi');
+            koharuOrder.enabled=featureReady('koharu') || (aiDetector.value && detailChoice.selection.index===3 && featureReady('koharu_highres'));
+            if(!koharuOrder.enabled)koharuOrder.value=false;
+            magiOrder.enabled=featureReady('magi');
             maskChoice.enabled=p.legacyTools;useLama.enabled=p.legacyTools;
             protectFaces.enabled=p.legacyTools && featureReady('head_guard');
             testModel.enabled=p.legacyTools && modelExperimentReady() && docs.length>0;
@@ -431,7 +433,7 @@
             var input = MTA.snapshot(doc, folder);
             tick((aiDetector.value ? 'AI bo bong bóng + OCR: ' : 'OpenCV + OCR: ') + doc.name, 25);
             var result = rpc({operation: 'scan', input: input.fsName, out: folder.fsName,
-                              lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu'][detailChoice.selection.index], skip_tesseract:reuseOcrEvidence===true});
+                              lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu','koharu_highres'][aiDetector.value ? detailChoice.selection.index : 0], skip_tesseract:reuseOcrEvidence===true});
             var stored=new File(result.manifest),savedData=MJSON.parse(MTA.read(stored));
             savedData.engine_selection=chosen;savedData.ui_version=MTA.uiVersion;MTA.write(stored,MJSON.stringify(savedData));result.engine_selection=chosen;
             return {doc: doc, folder: folder, manifestPath: result.manifest, data: result, mapping: null, engine:chosen,
@@ -878,6 +880,12 @@
                         if(config.multiLobe && lobeBlocked['$'+region.id]){
                             textConfig={};for(var opt in config)textConfig[opt]=config[opt];delete textConfig.multiLobe;
                         }
+                        if(textConfig.multiLobe && region.room_shape && !region.safe_limit){
+                            var roomRegion={};
+                            for(var roomKey in region)roomRegion[roomKey]=region[roomKey];
+                            roomRegion.shape=region.room_shape;
+                            region=roomRegion;
+                        }
                         var textLayer,layoutFailed=false;
                         try { textLayer = MTA.addBubbleText(copy, group, region, (s.mapping[j].display || s.mapping[j].translation), textConfig, s.chapterIntegrity); var placed=MTA.lastLayout(); if(placed){placed.layer=textLayer;layoutInfos.push(placed);} }
                         catch (fitError) {
@@ -1060,7 +1068,7 @@
         function jpegScanSettings(){
             return {lang:lang.selection.text,psm:lang.selection.text==='jpn_vert'?5:11,rtl:rtl.value,
                 detector:aiDetector.value?'ai':'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'),
-                detail:['standard','multiscale','koharu'][detailChoice.selection.index],engine:selectedEngine(),ui_version:MTA.uiVersion};
+                detail:['standard','multiscale','koharu','koharu_highres'][aiDetector.value ? detailChoice.selection.index : 0],engine:selectedEngine(),ui_version:MTA.uiVersion};
         }
         function cleanupAheadScratch(folder){
             if(!folder || !folder.exists)return;
@@ -1209,6 +1217,8 @@
                             if(pageTimes.baberu===undefined && typeof nativeTimes.baberu==='number')addVolumeTiming(pageTimes,'baberu',nativeTimes.baberu);
                             var desiredLayout=magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv');
                             if(nativePage.layout!==desiredLayout)layoutWarnings[page]=nativePage.layout;
+                            if(nativePage.checkpoint_detail && jpegScanSettings().detail==='koharu_highres' && nativePage.checkpoint_detail!=='koharu_highres')
+                                layoutWarnings[page]='Giữ checkpoint '+nativePage.checkpoint_detail+' / '+nativePage.layout+' (chưa quét HighRes)';
                             return;
                         }
                         var openScanTok = (srcFolder && MTA.perf && MTA.perf.enabled()) ? MTA.perf.begin('photoshop_open', { page_id: page, stage_name: 'scan' }) : null;
@@ -1221,6 +1231,8 @@
                             var oldLayout=oldManifest.layout_model||'opencv';
                             if(canRefreshPageLayout(data,existing,oldLayout,wantedLayout)){
                                 var rescanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:rescanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});
+                            }else if(jpegScanSettings().detail==='koharu_highres' && !oldManifest.koharu_highres){
+                                layoutWarnings[decodeURI(doc.name)]='Giữ checkpoint '+oldLayout+' (chưa quét HighRes)';
                             }else if(oldLayout!==wantedLayout)layoutWarnings[decodeURI(doc.name)]=oldLayout;
                         }
                         else{var scanned=detect(doc,true);rpc({operation:'translation_index',project:project,manifest:scanned.manifestPath,page_id:decodeURI(doc.name),ordinal:ix+1});}
@@ -1836,6 +1848,62 @@
             var lettering=r.add('edittext',undefined,'',{multiline:true,scrolling:true});lettering.preferredSize=[700,60];
             var buttons=r.add('group');buttons.add('statictext',undefined,'Điểm thủ công (1–5, tùy chọn):');var score=buttons.add('edittext',undefined,'');score.characters=3;var approve=buttons.add('button',undefined,'Lưu và xác nhận câu');var qa=buttons.add('button',undefined,'QA nhóm (dùng API)');buttons.add('button',undefined,'Đóng',{name:'cancel'});
             var approveLettering=buttons.add('button',undefined,'Duyệt bản rút gọn');
+            var visualActions=r.add('group');
+            var visualQA=visualActions.add('button',undefined,'Visual QA · Rà vùng nghi ngờ… (Beta)');
+            var visualFull=visualActions.add('button',undefined,'Visual QA · Rà cả trang…');
+            visualQA.helpTip='Dùng OCR và bản dịch đã lưu. Xem đề xuất rồi tự xác nhận từng câu.';
+            visualQA.onClick=function(){reviewVisual(true);};
+            visualFull.onClick=function(){reviewVisual(false);};
+            function reviewVisual(focused){
+                if(!list.selection)return;
+                try{
+                    var row=rows[list.selection.index];
+                    if(vi.text!==row.semantic_translation)throw Error('Ô dịch đang có thay đổi chưa lưu. Kiểm tra bản đã lưu trước khi dùng Visual QA.');
+                    var req={operation:'translation_visual_qa_preview',project:targetProject,run_id:run.id,segment_id:row.id,focused:focused};
+                    var plan=rpc(req).data;
+                    if(plan.skipped){alert('Chưa có cờ cần rà trên trang. Có thể chọn Rà cả trang.');return;}
+                    if(!plan.cached&&!confirm('Gửi '+(focused?'ảnh vùng nghi ngờ có lề ngữ cảnh':'ảnh toàn trang')+' '+plan.page_id+
+                        ', OCR và '+plan.count+'/'+plan.page_count+' câu dịch đã lưu đến '+plan.endpoint+' ('+plan.model+')?\n'+
+                        'Ngữ cảnh đi kèm · '+MJSON.stringify(plan.context_counts)+'\nMột lượt API có thể tính phí. Chỉ tạo gợi ý.'))return;
+                    req.operation='translation_visual_qa';req.key=plan.key;req.image_sha256=plan.image_sha256;req.allow_images=!plan.cached;
+                    var result=rpc(req).data;
+                    result.issues=result.issues.concat(result.listener_checks);
+                    if(!result.issues.length){alert('Visual QA chưa phát hiện lỗi rõ ràng trên '+plan.count+' vùng. Vẫn cần duyệt bản dịch.');return;}
+                    var dialog=new Window('dialog','Visual QA · '+plan.page_id+(result.cached?' · Cache':''));
+                    dialog.alignChildren='fill';
+                    var choices=dialog.add('listbox',undefined,[]);choices.preferredSize=[630,130];
+                    var detail=dialog.add('edittext',undefined,'',{multiline:true,readonly:true,scrolling:true});detail.preferredSize=[630,235];
+                    var actions=dialog.add('group'),copy=actions.add('button',undefined,'Chép gợi ý vào ô dịch');
+                    actions.add('button',undefined,'Đóng',{name:'cancel'});
+                    var labels={meaning:'Nghĩa',action:'Hành động',subject:'Chủ thể',listener:'Người nghe',ocr:'Kiểm OCR',
+                        local_listener:'Rà người nghe tại máy',local_ocr:'Đối chiếu OCR tại máy',local_memory:'Rà dữ kiện tại máy'};
+                    for(var i=0;i<result.issues.length;i++){
+                        var item=result.issues[i],types=[];
+                        for(var j=0;j<item.kinds.length;j++)types.push(labels[item.kinds[j]]);
+                        choices.add('item',item.region_id+' · '+types.join(', ')+(item.warnings.length?' · Cần đối chiếu':''));
+                    }
+                    choices.onChange=function(){
+                        if(!choices.selection)return;
+                        var x=result.issues[choices.selection.index];
+                        var localCheck=x.kinds[0].indexOf('local_')===0;
+                        detail.text=(x.warnings.length?x.warnings.join('\n')+'\n\n':'')+
+                            source[x.segment_id].jp+'\n\nBản đã lưu · '+x.draft+
+                            (localCheck?'\n\nKiểm tra tại máy · ':'\n\nNhận xét của model · ')+x.why+
+                            (localCheck?'':'\n\n'+(x.fix?'Đề xuất · '+x.fix:'Kiểm lại OCR trên ảnh trước khi dịch lại.'));
+                        copy.enabled=!!x.fix&&!x.warnings.length;
+                    };
+                    copy.onClick=function(){
+                        if(!choices.selection)return;
+                        var x=result.issues[choices.selection.index];
+                        if(!x.fix||x.warnings.length)return;
+                        for(var i=0;i<rows.length;i++)if(rows[i].id===x.segment_id&&rows[i].semantic_translation===x.draft){
+                            list.selection=i;list.onChange();vi.text=x.fix;dialog.close();return;
+                        }
+                        alert('Bản dịch đã thay đổi. Hãy mở lại cửa sổ duyệt.');
+                    };
+                    choices.selection=0;choices.onChange();dialog.show();
+                }catch(e){alert(e.message);}
+            };
             qa.helpTip='Gợi ý độc lập cùng provider, có thể vẫn sai hoặc trùng thiên lệch; không tự sửa bản dịch.';
             var lastAction=null,lastError=null;
             function syncDraftButtons(row){
@@ -2186,7 +2254,15 @@
         page.onChange = function () { state = null; };
         rtl.onClick = function () { state = null; };
         aiDetector.onClick = function () { state = null; syncInputs(); };
-        detailChoice.onChange = function () { state = null; };
+        detailChoice.onChange = function () {
+            state = null;
+            if(detailChoice.selection.index===3 && !featureReady('koharu_highres')){
+                alert('Cần chạy scripts/setup_koharu_highres.py rồi mở lại MMT.');
+                detailChoice.selection=1;
+            }
+            koharuOrder.enabled=featureReady('koharu') || (detailChoice.selection.index===3 && featureReady('koharu_highres'));
+            if(!koharuOrder.enabled)koharuOrder.value=false;
+        };
         koharuOrder.onClick = function () { if(koharuOrder.value)magiOrder.value=false; state = null; if(lastEnv)easyRenderPlan(lastEnv); };
         magiOrder.onClick = function () { if(magiOrder.value)koharuOrder.value=false; state = null; if(lastEnv)easyRenderPlan(lastEnv); };
         lang.onChange = function () { state = null; };
@@ -2567,6 +2643,9 @@
                     var info=rpc({operation:'translation_ocr_crop',project:project,segment_id:item.id}).data;
                     picture.image=ScriptUI.newImage(new File(info.crop));
                     original.text='OCR gốc: '+(item.raw_ocr || '')+'\nTrạng thái: '+(item.source_status || 'unreviewed');
+                    if(info.ocr_review && info.ocr_review.reason==='highres_proposal'){
+                        original.text+='\nHighRes tìm thêm vùng chữ, cần duyệt trước khi dịch. Baberu đọc '+info.ocr_review.candidate;
+                    }
                     if(info.ocr_review && info.ocr_review.reason==='no_text_evidence'){
                         original.text+='\nCần xem lại ảnh — thiếu bằng chứng có chữ. Baberu đọc: '+info.ocr_review.candidate;
                     }

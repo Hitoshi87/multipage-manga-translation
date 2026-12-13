@@ -4,7 +4,7 @@
 
 **Cập nhật trên main · 13/12/2026** — Series Memory nối tập, lọc ngữ cảnh theo cảnh, gợi ý vai từ ảnh, tóm tắt chương, Story RAG Exact/E5 và QA v7.4 Beta. Trên 85 bóng Vol 29, số bóng nhận cả Memory và RAG tăng từ 62 lên 78. Hai lượt chấm mù đều chưa giảm lỗi so với đợt 1. Các tùy chọn nâng cao vẫn cần bật cho lượt mới.
 
-[Hướng dẫn bật và kiểm tra](docs/runtime/upgrade-status.md) · [Nghiên cứu và số liệu 5 đợt](docs/research/README.md) · [Tiến độ](MMT_PROGRESS.md) · [Kế hoạch app desktop](docs/plans/MMT_DESKTOP_EXPORT_PLAN.md)
+[Koharu HighRes 1920 Beta · cách bật và kết quả Vol 24, 26](docs/architecture/KOHARU_MMT.md) · [Kiến trúc MMT trước khi tách app](docs/architecture/MMT_V6_PRE_DESKTOP.md) · [Hướng dẫn bật và kiểm tra](docs/runtime/upgrade-status.md) · [Nghiên cứu và số liệu 5 đợt](docs/research/README.md) · [Tiến độ](MMT_PROGRESS.md) · [Kế hoạch app desktop](docs/plans/MMT_DESKTOP_EXPORT_PLAN.md)
 
 [Bản chính thức V6.0.0 trên GitHub](https://github.com/Hitoshi87/multipage-manga-translation/releases/tag/v6.0.0) · [Thay đổi, lỗi còn lại và kế hoạch cải thiện](CHANGELOG.md#mmt-v600--2026-12-11)
 

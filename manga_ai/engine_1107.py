@@ -70,6 +70,15 @@ def render(manifest_path, mapping, cancel=None, preview=False):
         clean,mask,finish=finish_page(original,clean,mask,manifest['regions'],selected,ot,heads,[aw,ah],cancel,finish_artifacts)
         from .engines import role_guard
         guarded=role_guard.guarded_regions(manifest['regions'],selected,np.asarray(Image.fromarray(original).convert('L')))
+        if manifest.get('koharu_highres'):
+            from .koharu_highres import protected_pixels
+            protected = protected_pixels(manifest, selected)
+            clean[protected] = original[protected]
+            mask[protected] = False
+            del protected
+            for r in manifest['regions']:
+                if r['id'] in selected and (r.get('highres_conflict') or r.get('proposal_model') == 'koharu_highres'):
+                    guarded[r['id']] = 'HIGHRES_PROTECTED'
         clean,mask,restored=role_guard.restore_regions(original,clean,mask,manifest['regions'],guarded,selected)
         outside=int((np.any(original!=clean,axis=2)&~mask).sum())
         del original

@@ -446,6 +446,29 @@ class StoryMemoryTest(unittest.TestCase):
             self.assertEqual(wire['payload_sha256'], record['payload_sha256'])
             self.assertEqual((wire['http_status'], wire['both']), (200, 1))
 
+    def test_visual_qa_uses_scoped_roles_and_retrieves_approved_context(self):
+        from manga_ai.translation import visual_qa
+
+        project = self.volume2
+        self.roles(project, self.rows(project, '001.png')[0], 'mio', 'ren')
+        state = service.load(project)
+        page = state['pages'][0]
+        segment = page['segments'][0]
+        segment['visual_decision'] = dict(source_revision=segment['source_revision'],
+                                          scope=['Synthetic', 'ja', 'story-v1'],
+                                          editor='fixture', confirmed=['mio', 'ren'])
+        profile = {'series_memory': self.settings(project, 'exact')}
+        roles, smart, facts = visual_qa._context(project, state, profile, page, [segment])
+        packed = visual_qa._target_context([segment], roles, smart, facts)
+        self.assertEqual(packed['approved_roles'], [
+            dict(id=1, via='smart_vision', speaker='P1', addressee='P2')])
+        self.assertIn('em → anh', [f['value'] for f in packed['series_memory']])
+        self.assertTrue(packed['story_rag'])
+        self.assertFalse(any(value in str(packed) for value in
+                             ('SPOILER', 'OTHER_EDITION', 'PROPOSED_UNREVIEWED', 'source_ref')))
+        segment['visual_decision']['source_revision'] = 'obsolete'
+        self.assertFalse(visual_qa._context(project, state, profile, page, [segment])[1])
+
     def test_strict_missing_data_stops_before_draft(self):
         project = self.first
         config = dict(self.settings(project, 'exact'), context_qa=True, require_context=True)

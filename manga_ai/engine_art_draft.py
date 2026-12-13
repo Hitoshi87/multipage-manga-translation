@@ -59,6 +59,8 @@ def render(manifest_path,mapping,cancel=None,preview=False):
     overlay,result=clean_overlay(original,manifest,mapping,root,cancel)
     skipped=set(result['skipped']);regions={r['id']:r for r in manifest['regions']}
     selected = [m['id'] for m in mapping if m['clean'] and m['id'] in skipped
+                and not regions[m['id']].get('highres_conflict')
+                and result.get('skip_reason_codes', {}).get(m['id']) != 'HIGHRES_PROTECTED'
                 and regions[m['id']].get('detector') == 'ai_balloon'
                 and len(regions[m['id']].get('outline') or []) >= 3
                 and regions[m['id']].get('clean_method') != 'review_only'
@@ -131,8 +133,16 @@ def render(manifest_path,mapping,cancel=None,preview=False):
             else:
                 art_mask=np.maximum(art_mask,candidate);risk.append(rid)
     if risk:
-        reconstructed=lama_clean(original,art_mask,cancel);active=(art_mask>0)&(overlay[:,:,3]==0)
+        if manifest.get('koharu_highres'):
+            from .koharu_highres import panel_inpaint
+            reconstructed = panel_inpaint(original, art_mask, manifest['koharu_highres'], lama_clean, cancel)
+        else:
+            reconstructed = lama_clean(original, art_mask, cancel)
+        active=(art_mask>0)&(overlay[:,:,3]==0)
         overlay[active,:3]=reconstructed[active];overlay[active,3]=255
+    if manifest.get('koharu_highres'):
+        from .koharu_highres import protected_pixels
+        overlay[protected_pixels(manifest, {m['id'] for m in mapping if m['clean']})] = 0
     path=root/('trial_art_draft_overlay.png' if preview else 'art_draft_overlay.png');save_image(path,overlay)
     restored_ids.update(tone_ids + risk)
     return {'overlay':str(path),'applied':result['applied']+flat_ids+tone_ids+risk,'skipped':[x for x in result['skipped'] if x not in restored_ids],

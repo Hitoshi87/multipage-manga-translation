@@ -24,6 +24,8 @@ assets/fonts/sriracha/OFL.txt
 assets/fonts/sriracha/Sriracha-Regular.ttf
 demo_project/pages/001_page1/bubbles.tsv
 demo_project/pages/001_page1/original.png
+docs/architecture/KOHARU_MMT.md
+docs/architecture/MMT_V6_PRE_DESKTOP.md
 docs/architecture/automation_v2.md
 docs/architecture/data_contracts.md
 docs/architecture/engine_evolution.md
@@ -91,10 +93,14 @@ manga_ai/head_protection.py
 manga_ai/held_out.py
 manga_ai/input_memory.py
 manga_ai/io.py
+manga_ai/koharu_highres.py
+manga_ai/koharu_worker.py
 manga_ai/layout_plan.py
 manga_ai/magi_layout.py
 manga_ai/model_preview.py
 manga_ai/model_registry.py
+manga_ai/ocr_highres.py
+manga_ai/ocr_print.py
 manga_ai/ocr_refinement.py
 manga_ai/ocr_runtime.py
 manga_ai/paper_finish.py
@@ -137,10 +143,12 @@ manga_ai/translation/providers.py
 manga_ai/translation/qa.py
 manga_ai/translation/reference_review.py
 manga_ai/translation/replay_fixture.py
+manga_ai/translation/role_consensus.py
 manga_ai/translation/scene_context.py
 manga_ai/translation/series_context.py
 manga_ai/translation/series_memory.py
 manga_ai/translation/service.py
+manga_ai/translation/smart_vision.py
 manga_ai/translation/story_retrieval.py
 manga_ai/translation/shorten.py
 manga_ai/translation/textnorm.py
@@ -151,6 +159,7 @@ manga_ai/translation/turn_review.py
 manga_ai/translation/utterance.py
 manga_ai/translation/verified_terms.py
 manga_ai/translation/vision.py
+manga_ai/translation/visual_qa.py
 manga_ai/translation/visual_roles.py
 manga_ai/ui_capabilities.py
 manga_ai/volume_scan.py
@@ -194,6 +203,7 @@ scripts/setup_ai.py
 scripts/setup_aot.py
 scripts/setup_assist_models.py
 scripts/setup_heavy_assist.py
+scripts/setup_koharu_highres.py
 scripts/setup_preview_models.py
 scripts/source_bundle_files.txt
 scripts/style_manager.jsxinc
@@ -269,6 +279,7 @@ tests/test_input_memory.py
 tests/test_installation.py
 tests/test_integrated_review.py
 tests/test_japanese_ink.py
+tests/test_koharu_highres.py
 tests/test_layout_plan_parity.py
 tests/test_lettering_planner.js
 tests/test_local_provider.py
@@ -355,6 +366,7 @@ tests/test_uniform_font_size.js
 tests/test_verified_terms.py
 tests/test_vision_detail.py
 tests/test_visual_ocr.py
+tests/test_visual_qa.py
 tests/test_visual_roles.py
 tests/test_volume_scan.py
 tests/test_volume_timings.js

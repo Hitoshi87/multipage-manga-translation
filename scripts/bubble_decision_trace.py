@@ -11,7 +11,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from manga_ai import engine,comic_text_ai,model_preview,head_protection
 from manga_ai.coordinates import analysis_image
 
-p=argparse.ArgumentParser();p.add_argument('--input',type=Path,required=True);p.add_argument('--box',nargs=4,type=int,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--lang',default='jpn_vert');p.add_argument('--detail',choices=['standard','multiscale','koharu'],default='multiscale');p.add_argument('--layout',choices=['opencv','magi','koharu'],default='opencv');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--input',type=Path,required=True);p.add_argument('--box',nargs=4,type=int,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--lang',default='jpn_vert');p.add_argument('--detail',choices=['standard','multiscale','koharu','koharu_highres'],default='multiscale');p.add_argument('--layout',choices=['opencv','magi','koharu'],default='opencv');args=p.parse_args()
 out=args.out.resolve();out.mkdir(parents=True,exist_ok=False);scan=out/'baseline_scan';rgb=engine.read_image(args.input);h,w=rgb.shape[:2];scaled=analysis_image(rgb,'ai');ah,aw=scaled.shape[:2];sx=w/aw;sy=h/ah;target=args.box;tx,ty,tw,th=target
 page_id=args.input.parent.name if args.input.stem=='original' else args.input.stem
 

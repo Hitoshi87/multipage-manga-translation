@@ -45,7 +45,8 @@ def sessions():
     return load('onnx/vision_int4.onnx'),load('onnx/decoder_prefill_int8.onnx'),load('onnx/decoder_step_int8.onnx'),chars
 
 
-def read(rgb,max_tokens=160,*,cancel=None):
+def read(rgb,max_tokens=160,*,cancel=None,token_costs=None):
+    """Optionally collect greedy token costs for comparing crops of the same text."""
     from .engine import check_cancel
     check_cancel(cancel)
     vis,pre,step,chars=sessions()
@@ -65,6 +66,8 @@ def read(rgb,max_tokens=160,*,cancel=None):
             if len(tokens)>=cap and all(t==last for t in tokens[-cap:]):logits[last]=-np.inf
         token=int(np.argmax(logits))
         if token==2:break
+        if token_costs is not None:
+            token_costs.append(float(np.log(np.exp(logits - logits[token]).sum())))
         tokens.append(token);seq.append(token)
         if len(tokens)>=max_tokens:break
         feed={'input_ids':np.array([[token]],np.int64),'position_ids':np.array([[pos]],np.int64)}

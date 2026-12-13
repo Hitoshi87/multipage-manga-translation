@@ -2,6 +2,23 @@
 
 Lịch sử dưới đây bắt đầu từ Engine 1107 và mốc `8a33183`. Phần xuất và khôi phục được cập nhật ngày 12/12/2026 trên bản phát triển sau `74c91bb`. [Lịch sử thay đổi](../../CHANGELOG.md)
 
+## Đợt 6.4.1 · Visual QA sau dịch (Beta)
+
+Trong **Duyệt bản dịch**, chọn **Visual QA · Rà vùng nghi ngờ** hoặc **Rà cả trang**. Rà vùng nghi ngờ dựa vào cờ dịch, cách gọi người nghe, bất đồng OCR và câu Nhật có dấu hiệu bỏ lửng. Trang không có ứng viên được bỏ qua. Vùng được chọn dùng ảnh có lề giữ ngữ cảnh. Rà cả trang phù hợp khi muốn kiểm các lỗi không có cờ.
+
+Màn hình xác nhận hiển thị nơi nhận, số vùng và số mục ngữ cảnh trước khi gửi. Khi thiết lập Series Memory, Visual QA lấy vai editor đã duyệt, gồm vai xác nhận từ Smart Vision, và dữ kiện có hiệu lực theo từng vùng. Story RAG tuân theo chế độ của profile. Dùng OCR độc lập và kết quả OCR ảnh còn khớp revision để phát hiện bất đồng. Bản dịch giữ trạng thái chờ editor xác nhận. Đề xuất đổi tên, đổi số người hoặc mâu thuẫn nguồn có thể bị khóa chép nhanh.
+
+Trên bản phát lại Vol 26, rà tập trung chọn 18/67 vùng trên 9/12 trang. Còn 17 vùng đưa vào hàng rà. Hai phiếu Carbon cũ chưa cho thấy giảm tổng lỗi khi mô phỏng chép đề xuất qua các bộ lọc mới.
+
+## Đợt 6.1–6.3.1 · Smart Vision hỗ trợ vai thoại (Beta)
+
+1. Lưu profile API HTTPS tương thích OpenAI có model đọc được ảnh. Có thể giữ chế độ dịch chỉ văn bản cho QA v7.4. Mở **Series Memory → Vai từ ảnh · Beta**. Quét MAGI và gán ID mẫu từ trang trước của cùng tập. Khi không bấm Smart Vision, quét MAGI vẫn chạy tại máy.
+2. Chọn **Smart Vision · Bổ sung vai thiếu…** trên một trang. Xem nơi nhận, model và số mục trước khi xác nhận. Mỗi lần chưa có cache có thể tốn phí một yêu cầu. MMT gửi ảnh trang đánh số, tối đa 12 ảnh mẫu từ các trang trước, ảnh thu nhỏ của trang liền trước nếu cùng chương, OCR và ID tạm. Ảnh trang có thể chứa cả nội dung ngoài vùng thoại. Không gửi SQLite. Bước này có quyền gửi ảnh riêng kể cả khi dịch chỉ văn bản. Không có mẫu hoặc không thiếu vai phù hợp thì bỏ qua.
+3. So với ảnh và kiểm tra người mới, người ngoài khung, chỗ đổi cảnh và các xung đột. Giữ trống vai chưa rõ. Từ 6.3.1, khi có phản hồi Smart Vision hoặc cache hợp lệ, bộ lọc tại máy đối chiếu mẫu, liên kết MAGI, khung và lượt thoại. Bộ lọc có thể đổi hoặc bỏ gợi ý chưa duyệt. Xem cặp trước đối chiếu, nhân vật trong khung và lý do. Vai đã nhập được giữ nguyên. Xác nhận OCR và đăng ký lại trang trước khi ghi vai. Khi editor xác nhận, project lưu quyết định và liên kết bằng chứng. Đề xuất xưng hô hoặc quan hệ thủ công khớp chiều đã xác nhận sẽ lưu thêm mã ảnh và model trong SQLite. Dữ kiện vẫn chờ duyệt riêng. Không tự suy quan hệ từ ảnh.
+4. Cache nằm ở `.mmt-visual/` trong thư mục project và có thể chứa thông tin truyện. Phiếu sai model, sai mã trên ảnh hoặc trùng ID bị từ chối. Quét lại nếu nguồn hoặc mẫu thay đổi. Cần kiểm tra giá API của profile đang chọn. Hạn mức của benchmark chỉ áp dụng cho lần chạy thử.
+
+Trên 180 vùng phát triển Vol 31–33, theo thứ tự MAGI → Smart Vision 6.3 → 6.3.1, cặp đúng tăng 15 → 55 → 84 trên 128 cặp có nhãn. Số vùng cần thao tác 139 → 98 → 69 và số vùng sai 6 → 57 → 10. Đợt 6.3.1 dùng lại 28 phản hồi cũ. Chưa kiểm trên mẫu độc lập. Chưa bật mặc định. Chưa đo ảnh hưởng lên chất lượng dịch hay thời gian editor.
+
 ## Đợt 1.5 · QA v7.4 đổi người nghe và kiểm tra tên (Beta)
 
 Trong Series Memory, bật các tùy chọn đến v7.3 rồi chọn **QA v7.4 · Đổi người nghe, tên công ty và tiếng lóng**. Bắt đầu lượt mới. Cấu hình `series_memory.turn_review: true` dùng schema 11, mặc định tắt. Các lượt v7.3 vẫn dùng schema 10.

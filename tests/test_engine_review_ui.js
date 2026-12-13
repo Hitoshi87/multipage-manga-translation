@@ -123,5 +123,17 @@ assert.strictEqual(m.savedEngine({engine:{id:'pinned'}}, {engine:{id:'1107'}}, {
 const summary = m.cleanResultSummary({skipped:['B001','B002'], review_ids:['B001']});
 assert(summary.includes('cần duyệt kết quả: B001') && summary.includes('chưa clean: B002'));
 assert(!summary.includes('chưa clean: B001'));
-assert(source.includes('detailChoice.onChange = function () { state = null; }'));
+const handler = source.match(/detailChoice\.onChange = function \(\) \{[\s\S]*?\n        \};/)[0];
+for (const ready of [false, true]) {
+    let warnings = 0;
+    const ctx = {state: {}, detailChoice:{selection:{index:3}}, koharuOrder:{value:true},
+        featureReady: name => ready && name === 'koharu_highres', alert: () => warnings++};
+    vm.runInNewContext(handler, ctx);
+    ctx.detailChoice.onChange();
+    assert.strictEqual(ctx.state, null);
+    assert.strictEqual(warnings, ready ? 0 : 1);
+    assert.strictEqual(ctx.koharuOrder.enabled, ready);
+    if (!ready) assert.strictEqual(ctx.detailChoice.selection, 1);
+}
+assert.strictEqual(source.split("['standard','multiscale','koharu','koharu_highres']").length, 3);
 console.log('Engine review callbacks: selection, missing mask, opt-out, preview dispatch, legacy force, saved engine and review status PASS');

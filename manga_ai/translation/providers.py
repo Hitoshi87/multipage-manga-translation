@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 
 API_DEADLINE_SECONDS = 160  # The Photoshop bridge waits 180 seconds per RPC.
 DEFAULT_KEY_ENV = 'MANGA_TRANSLATION_API_KEY'
@@ -80,6 +80,11 @@ def _context_receipt(request, payload, settings):
             'body_sha256': hashlib.sha256(request.data).hexdigest()}
 
 
+class _NoImageRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def openai_compatible(profile, system, payload):
     mapping = None
     if (profile.get('_compact_target_ids') or 'output_ids' in payload) and not profile.get('_vision_images'):
@@ -118,12 +123,13 @@ def openai_compatible(profile, system, payload):
     deadline = review_deadline if review_deadline is not None else started + API_DEADLINE_SECONDS
     # The reviewer owns the retry so it can change the next request's payload.
     retries = 0 if review_deadline is not None else int(profile['retries'])
+    send = build_opener(_NoImageRedirect()).open if images and profile.get('_reject_redirect') else urlopen
     for attempt in range(retries + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ProviderTimeoutError('Đã hết thời gian thử API; tiếp tục nhóm sau')
         try:
-            with urlopen(request, timeout=min(int(profile['timeout']), max(1,remaining))) as response:
+            with send(request, timeout=min(int(profile['timeout']), max(1,remaining))) as response:
                 status = getattr(response, 'status', None)
                 chunks = []
                 length = 0

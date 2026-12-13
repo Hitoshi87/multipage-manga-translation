@@ -420,6 +420,8 @@ def clean_block_reason(manifest, region):
     Re-evaluate legacy manifests too: a new scan is not required for the gate.
     This is a confidence/geometry guard, not a semantic face detector.
     """
+    if region.get('highres_conflict'):
+        return 'HighRes phát hiện mask chạm SFX hoặc chữ vùng khác'
     if region.get('detector') == 'comic_text_ai':
         return 'Khung AI chữ chưa phải mask nét chữ: cần clean thủ công'
     if region.get('clean_method')=='model_supported_text' and region.get('auto_clean'):
@@ -483,8 +485,14 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
     analysis_size=[rgb.shape[1],rgb.shape[0]]
     original_size=[original_rgb.shape[1],original_rgb.shape[0]]
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    if detail not in ('standard', 'multiscale', 'koharu'):
+    if detail not in ('standard', 'multiscale', 'koharu', 'koharu_highres'):
         raise ValueError('Chế độ quét không hợp lệ')
+    highres = None
+    if detail == 'koharu_highres':
+        if detector != 'ai':
+            raise ValueError('HighRes cần bật detector AI')
+        from . import koharu_highres
+        highres = koharu_highres.detect(original_rgb, cancel)
     layout_tensors = None
     if detector == 'ai':
         from .balloon_ai import detect
@@ -761,7 +769,12 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                 if proof is not None:
                     region.update(_mask=proof,clean_method='model_supported_text',auto_clean=True,warnings=[],fill=[255,255,255])
     if layout not in ('opencv','koharu','magi'):raise ValueError('Model bố cục không hợp lệ')
-    if layout=='koharu':
+    if layout == 'koharu' and highres is not None:
+        panels = [p['box'] for p in highres['panel']]
+        if not panels:
+            panels = panel_rectangles(gray)
+            highres['panel_fallback'] = 'opencv'
+    elif layout=='koharu':
         from .model_preview import koharu_panels, koharu_mask, koharu_outputs, MODELS
         tensors=layout_tensors if layout_tensors is not None else koharu_outputs(rgb)
         panels=koharu_panels(rgb,tensors)
@@ -777,15 +790,27 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         from .magi_layout import panels as magi_panels
         panels=magi_panels(rgb)
     else:panels = panel_rectangles(gray) if detector == 'ai' else []
-    regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl)
+    if highres is None:
+        regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl)
     project_regions(regions,analysis_size,original_size)
-    panels=[project_box(box,analysis_size,original_size) for box in panels]
+    if highres is None or layout != 'koharu' or not highres['panel']:
+        panels=[project_box(box,analysis_size,original_size) for box in panels]
+    else:
+        panels=panel_order(panels, rtl)
+    if highres is not None:
+        extra = koharu_highres.extra_regions(highres, regions, original_size)
+        extra_text_count += len(extra)
+        regions.extend(extra)
+        regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl)
+    for index, region in enumerate(regions, 1):
+        region['id'] = f'B{index:03d}'
+    if highres is not None:
+        koharu_highres.annotate(highres, regions, original_rgb)
     preview = original_rgb.copy()
     preview_scale=max(1,max(original_size)/1440)
     masks = out / "masks"
     masks.mkdir(exist_ok=True)
-    for index, region in enumerate(regions, 1):
-        region["id"] = f"B{index:03d}"
+    for region in regions:
         region['bubble_font_style'] = bubble_font_style(region)
         save_image(masks / (region["id"] + ".png"), region.pop("_mask"))
         x, y, w, h = region["box"]
@@ -808,6 +833,8 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                 "ignored_words": max(0, ignored), "seconds": round(time.monotonic()-started, 3),
                 "mapping": [], 'detector': detector, 'panels': panels,
                 'extra_text_regions': extra_text_count,'layout_model':layout}
+    if highres is not None:
+        manifest['koharu_highres'] = highres
     if detector=='ai':
         from .hardware import runtime_info, SESSION_REPORTS
         manifest['hardware']={'profile':runtime_info(),'sessions':dict(SESSION_REPORTS)}
@@ -828,6 +855,10 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
         raise ValueError("Ảnh gốc không khớp kích thước manifest")
     overlay = np.zeros((*rgb.shape[:2], 4), np.uint8)
     applied, skipped, blocked, skip_reason_codes = [], [], {}, {}
+    protected = None
+    if manifest.get('koharu_highres'):
+        from .koharu_highres import protected_pixels
+        protected = protected_pixels(manifest, selected)
     proof_rgb=None
     model_proof=None
     for region in manifest["regions"]:
@@ -857,6 +888,11 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
             mask = np.array(image.convert("L"))
         if mask.shape != (h, w):
             raise ValueError("Mask không khớp kích thước vùng: " + region["id"])
+        if protected is not None and np.any(protected[y:y+h, x:x+w] & (mask > 0)):
+            skipped.append(region['id'])
+            blocked[region['id']] = 'HighRes giữ lại chữ hoặc SFX chưa duyệt'
+            skip_reason_codes[region['id']] = 'HIGHRES_PROTECTED'
+            continue
         if not np.any(mask):
             skipped.append(region['id'])
             blocked[region['id']] = 'Mask rỗng: chưa xóa được chữ, cần clean thủ công'

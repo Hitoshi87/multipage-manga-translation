@@ -115,6 +115,9 @@ def _clear_targets(targets) -> list[str]:
 def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool = False) -> dict:
     """Evict cached model sessions according to stage or full release."""
     cleared = []
+    highres = sys.modules.get('manga_ai.koharu_highres')
+    if keep_stage != 'scan' and highres and highres.release_worker():
+        cleared.append('manga_ai.koharu_highres.worker')
     if keep_stage is None:
         cleared.extend(_clear_targets(SCAN_CACHES + CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
     elif keep_stage == 'scan':

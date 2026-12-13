@@ -144,6 +144,12 @@ def _list(store, binding, root, query):
             WHERE e.series=? AND e.edition=? AND e.order_revision=? AND (f.subject LIKE ? OR f.value LIKE ?)
             ORDER BY (f.status='proposed') DESC, f.known_from DESC, f.id LIMIT 150
             """, (*params, pattern, pattern))]
+        if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='visual_sources'").fetchone():
+            for fact in facts:
+                source = store.db.execute('SELECT cache_key,image_sha256,model FROM visual_sources WHERE fact_id=?',
+                                          (fact['id'],)).fetchone()
+                if source:
+                    fact['visual_source'] = dict(source)
         has_story = store._has_story_sources()
         for fact in facts:
             sources = store.story_sources(fact['id'], exists=has_story) if fact['kind'] in STORY_KINDS else []
@@ -192,12 +198,20 @@ def _propose(store, root, binding, request):
     if not isinstance(supporting, list) or len(supporting) > 7 or (supporting and not is_story):
         raise ValueError('Nguồn bổ sung chỉ áp dụng cho fact truyện, tối đa 7 nguồn')
     evidence = {}
+    visual_source = None
     for source in references + supporting:
         reference = source['reference']
         entry, row = _registered(root, binding, reference)
         if (row['source_status'] != 'verified' or row['source_revision'] != source['revision']
                 or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
             raise ValueError('Cần xác nhận lại OCR trước khi tạo đề xuất')
+        decision = row.get('visual_decision')
+        if (decision and reference == request['source_ref'] and request['kind'] in ('address', 'relationship')
+                and decision.get('scope') == [scope.series, scope.edition, scope.order_revision]
+                and decision.get('source_revision') == row['source_revision']
+                and decision.get('confirmed') == [request['subject'], request.get('object')]
+                == [context._confirmed(row, k, scope=scope) for k in ('speaker', 'addressee')]):
+            visual_source = (decision['key'], decision['image_sha256'], decision['model'])
         position = Position(*entry['position'])
         evidence_id = service.digest([reference, row['source_revision'], vars(scope)])
         evidence.setdefault(reference, Evidence(evidence_id, scope.series, scope.edition, position, entry['source_page'],
@@ -217,7 +231,8 @@ def _propose(store, root, binding, request):
             change['expected_revision'] = store.add_evidence(item, **{**change, 'operation_id': change['operation_id'] + f'-source-{index}'})
         elif not prior['active']:
             raise ValueError('Nguồn đã bị thu hồi')
-    return {'revision': store.propose(fact, story_sources=[item.id for item in evidence.values()] if is_story else None,
+    return {'revision': store.propose(fact, visual_source=visual_source,
+                                      story_sources=[item.id for item in evidence.values()] if is_story else None,
                                       **change), 'fact_id': fact.id}
 
 
@@ -272,6 +287,11 @@ def _assign_roles(project, binding, request):
     actor = request['editor'].strip()
     if not actor:
         raise ValueError('Cần tên người đối chiếu')
+    if request.get('smart_key') is not None:
+        from .smart_vision import approval
+        row['visual_decision'] = approval(project, state, binding, page, row, request)
+    else:
+        row.pop('visual_decision', None)
     for role in ('speaker', 'addressee'):
         value = request.get(role, '').strip()
         if len(value) > 120:
@@ -371,6 +391,10 @@ def dispatch(request):
         if action in ('learning_preview', 'learning_propose'):
             from .chapter_learning import workbench
             return workbench(store, project, binding_path, binding, request)
+        if action in ('smart_preview', 'smart_roles'):
+            from . import smart_vision, visual_roles
+            batch = visual_roles.workbench(store, project, binding, dict(request, action='visual_prescan', warm=False))
+            return smart_vision.workbench(store, project, binding, request, batch)
         if action in ('visual_prescan', 'visual_reference'):
             from .visual_roles import workbench
             return workbench(store, project, binding, request)

@@ -14,7 +14,9 @@ Export SHA-256: `88b84105ad2faec516fd164a2783fa6b6007dfd6ab07aa90e92b0241e51ea4c
 
 The setup script downloads individually pinned weights, verifies SHA-256 and does not commit weights. Preview runs locally. [Comic Text Detector ONNX](https://huggingface.co/lemondouble/lemon-manga-translator) is distributed as GPL-3.0. [Comic Text Mask](https://huggingface.co/TareHimself/comic-text-mask) declares MIT. [LaMa Manga ONNX](https://huggingface.co/ogkalu/lama-manga-onnx-dynamic) is based on the manga inpainting model; consult the model and upstream licenses before distribution. These masks may include drawing pixels and the previews are not automatically applied to chapter output.
 
-[Koharu Layout 1152 ONNX](https://huggingface.co/ShiniShiho/koharu-layout-rfdetr-seg-2xl-1152-onnx) is an export of [mayocream's original model](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152). The publisher specifies a custom license and conditions connected to Manga109 academic-use data; check the model card and data terms before use. This is the 1152 model, not the newer Koharu-only HighRes model.
+[Koharu Layout 1152 ONNX](https://huggingface.co/ShiniShiho/koharu-layout-rfdetr-seg-2xl-1152-onnx) is an export of [mayocream's original model](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152). The publisher specifies a custom license and conditions connected to Manga109 academic-use data; check the model card and data terms before use. The terms for this export are separate from HighRes.
+
+[Koharu Layout HighRes 1920](https://huggingface.co/mayocream/koharu-layout-highres/tree/68077eb09401a46e548190ff2786bd405113ea8b) © 2026 Mayo Takanashi. The pinned card declares Apache-2.0. Read its LICENSE and NOTICE including RF-DETR attribution. Manga109 images remain subject to their own terms. The optional installer downloads the unmodified safetensors separately, SHA-256 `03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255`. Neither model weights nor manga pages are in the source bundle.
 
 # Optional assistance models
 

@@ -235,7 +235,7 @@ class SeriesMemory:
 
         return self._change('evidence', fields, apply=apply, **change)
 
-    def propose(self, fact, *, story_sources=None, **change):
+    def propose(self, fact, *, story_sources=None, visual_source=None, **change):
         # Old clients can open this database. Keep story cues out of their single-source matcher.
         fields = (fact.id, fact.evidence_id, fact.kind, fact.subject, fact.object if story_sources is None else '', fact.value,
                   fact.known_from.key(), fact.valid_from.key(),
@@ -246,6 +246,15 @@ class SeriesMemory:
                     or (fact.kind == 'chapter_summary' and len(story_sources) < 2)):
                 raise ValueError('Story Memory requires registered evidence for the story fact')
 
+        history = fields if story_sources is None else (*fields, fact.object, story_sources)
+        if visual_source is not None:
+            if (fact.kind not in ('address', 'relationship') or len(visual_source) != 3
+                    or any(not isinstance(h, str) or len(h) != 64 or set(h)-set('0123456789abcdef')
+                           for h in visual_source[:2])):
+                raise ValueError('Invalid visual provenance')
+            _text(visual_source[2], limit=256)
+            history = (*history, tuple(visual_source))
+
         def apply(revision):
             evidence = self.db.execute('SELECT position,active FROM evidence WHERE id=?',
                                        (fact.evidence_id,)).fetchone()
@@ -253,6 +262,12 @@ class SeriesMemory:
                 raise MemoryConflict('Fact requires active evidence at or before known-from')
             self.db.execute('INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                             (*fields, 'proposed', revision))
+            if visual_source is not None:
+                # Keep local provenance separate from story text and the retrieval payload.
+                self.db.execute("""CREATE TABLE IF NOT EXISTS visual_sources (
+                    fact_id TEXT PRIMARY KEY REFERENCES facts(id), cache_key TEXT NOT NULL,
+                    image_sha256 TEXT NOT NULL, model TEXT NOT NULL)""")
+                self.db.execute('INSERT INTO visual_sources VALUES (?,?,?,?)', (fact.id, *visual_source))
             if story_sources is not None:
                 self.db.execute('''CREATE TABLE IF NOT EXISTS story_facts (
                     id TEXT PRIMARY KEY REFERENCES facts(id), cue TEXT NOT NULL)''')
@@ -269,8 +284,7 @@ class SeriesMemory:
                         raise MemoryConflict('Story fact requires live evidence within its scope and known-from')
                     self.db.execute('INSERT INTO story_sources VALUES (?,?)', (fact.id, identifier))
 
-        return self._change('propose', fields if story_sources is None else (*fields, fact.object, story_sources),
-                            apply=apply, **change)
+        return self._change('propose', history, apply=apply, **change)
 
     def revise_proposal(self, fact_id, value, known_from, valid_from, valid_until, **change):
         """Edit an existing proposal without changing evidence or approval status."""

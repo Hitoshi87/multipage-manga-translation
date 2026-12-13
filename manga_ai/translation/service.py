@@ -350,7 +350,10 @@ def ocr_crop(path, segment_id, candidate=False, cancel=None):
             if candidate:
                 import numpy as np
                 from ..baberu_ocr import read
-                suggestion = read(np.asarray(crop))
+                from ..ocr_highres import read_region
+                from ..ocr_print import glossary_names
+                _, suggestion, _ = read_region(np.asarray(crop), manifest, region, read, cancel,
+                                                names=glossary_names(state))
                 if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
             crop.thumbnail((400, 300))
             directory = manifest_path.parent / 'translation_crops'
@@ -386,6 +389,7 @@ def auto_ocr_page(path, page_id, cancel=None):
     import numpy as np
     from ..baberu_ocr import read
     from .. import ocr_refinement
+    from ..ocr_highres import read_region
     with Image.open(image_path) as image:
         if image.size!=(manifest['width'],manifest['height']):raise ValueError('Ảnh không khớp manifest')
         pixels=np.asarray(image.convert('RGB'))
@@ -397,6 +401,9 @@ def auto_ocr_page(path, page_id, cancel=None):
     japanese = vertical_japanese or 'jpn' in languages
     evidence = None
     evidence_checked = False
+    readings = {}
+    from ..ocr_print import glossary_names
+    names = glossary_names(state)
     for s in page['segments']:
         check_cancel(cancel)
         if s.get('source_status') in ('user_corrected','verified','excluded'):continue
@@ -405,8 +412,9 @@ def auto_ocr_page(path, page_id, cancel=None):
         if region.get('ocr_status') == 'printed_text':
             continue  # Indexing already kept the consensus reading as unreviewed.
         x,y,w,h=region['box']
-        crop = pixels[y:y+h, x:x+w]
-        value = read(crop, cancel=cancel).strip()
+        crop, value, trace = read_region(pixels[y:y+h, x:x+w], manifest, region, read, cancel, names=names)
+        if trace:
+            readings[s['id']] = trace
         if is_sentinel(value):
             continue
         if japanese and ocr_refinement.needs_evidence(value, region):
@@ -419,6 +427,9 @@ def auto_ocr_page(path, page_id, cancel=None):
             if finding:
                 review[s['id']] = finding
                 continue
+        if region.get('proposal_model') == 'koharu_highres':
+            review[s['id']] = {'reason':'highres_proposal', 'candidate':value}
+            continue
         suggestions[s['id']] = ocr_refinement.resolve_common_glyphs(value) if japanese else value
     check_cancel(cancel)
     if sha256_file(image_path)!=page.get('image_digest'):raise ValueError('Ảnh nguồn đã đổi trong khi OCR')
@@ -428,6 +439,8 @@ def auto_ocr_page(path, page_id, cancel=None):
     for s in target['segments']:
         previous=old.get(s['id'])
         if not previous or segment_version(s)!=segment_version(previous):raise ValueError('Nguồn đã thay đổi trong khi OCR')
+        if s['id'] in readings:
+            s['highres_ocr'] = readings[s['id']]
         if finding := review.get(s['id']):
             s.pop('ruby', None)
             s.pop('visual_ocr', None)
