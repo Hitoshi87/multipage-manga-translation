@@ -150,6 +150,26 @@ def duplicate(a, b):
     return small >= .70 and large >= .82
 
 
+def _title_candidate(item, size):
+    """Require a substantial line of distinct glyphs above the page body."""
+    if not size or item['confidence'] < .18:
+        return False
+    width, height = size
+    _, y, w, h = item['box']
+    if not (y+h < .08*height and .012*height <= h <= .05*height
+            and w >= .10*width and 3*h <= w <= 20*h):
+        return False
+    spans = []
+    for polygon in item['polygons']:
+        if len(polygon) < 3:
+            continue
+        xs, ys = zip(*polygon)
+        if max(ys)-min(ys) >= .4*h:
+            spans.append((min(xs), max(xs)))
+    return (len(spans) >= 3 and
+            max(end for _, end in spans) - min(start for start, _ in spans) >= .6*w)
+
+
 def decode(raw, width, height):
     """Map the white-padded square back to page space. Keep non-rectangular contours."""
     side = max(width, height)
@@ -178,7 +198,10 @@ def decode(raw, width, height):
             poly = cv2.approxPolyDP(c, 1., True).reshape(-1, 2)
             if len(poly) >= 3:
                 polygons.append(poly.tolist())
-        page[kind].append(dict(box=box, confidence=round(float(score), 4), polygons=polygons))
+        item = dict(box=box, confidence=round(float(score), 4), polygons=polygons)
+        if kind == 'text' and score <= .25 and not _title_candidate(item, (width, height)):
+            continue
+        page[kind].append(item)
     for t in page['text']:
         t['ambiguous_sfx'] = any(coverage(t['box'], s['box']) > .65 for s in page['sfx'])
     return page
@@ -190,10 +213,12 @@ def extra_regions(page, regions, size=None):
     for item in page['text']:
         box = item['box']
         x, y, w, h = box
-        if size and (w*h > .20*size[0]*size[1] or
-                     (w > 6*h and (y+h < .08*size[1] or y > .92*size[1]))):
+        if item['ambiguous_sfx'] or min(w,h) < 10:
             continue
-        if item['ambiguous_sfx'] or item['confidence'] < .35 or min(w,h) < 10:
+        if size and w*h > .20*size[0]*size[1]:
+            continue
+        thin_margin = size and w > 6*h and (y+h < .08*size[1] or y > .92*size[1])
+        if (thin_margin or item['confidence'] < .35) and not _title_candidate(item, size):
             continue
         if not item['polygons'] and item['confidence'] < .60:
             continue

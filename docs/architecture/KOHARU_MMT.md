@@ -13,8 +13,8 @@
 
 | Phần | MMT hiện xử lý | Giới hạn |
 |---|---|---|
-| RF-DETR Seg 2XL | [Worker riêng](../../manga_ai/koharu_worker.py) nhận ảnh RGB đã giữ tỉ lệ và đệm trắng phía phải và dưới, cạnh 1920. Xếp 160 cặp truy vấn và lớp, ngưỡng chữ 0,25, SFX 0,30, bóng 0,50, panel 0,40 | CPU, giữ model tối đa 60 giây khi rảnh, giải phóng khi chuyển qua clean trong daemon. Kiểm SHA-256 và nạp trọng số nghiêm ngặt. Có hủy và giới hạn 240 giây. Không tải model trong lúc scan |
-| Phát hiện và lọc trùng | [Bộ xử lý](../../manga_ai/koharu_highres.py) lưu điểm, hộp và đường bao theo pixel gốc. Lọc trùng cùng lớp, đối chiếu vùng MMT, giữ riêng SFX. Chỉ đề xuất chữ mới từ 0,35, lọc tiêu đề mỏng ở mép, hộp lớn, chữ đè SFX và hộp thiếu bằng chứng | Điểm phát hiện không đo độ đúng của OCR. Không loại vùng MMT chỉ vì HighRes phân loại khác |
+| RF-DETR Seg 2XL | [Worker riêng](../../manga_ai/koharu_worker.py) nhận ảnh RGB đã giữ tỉ lệ và đệm trắng phía phải và dưới, cạnh 1920. Xếp 160 cặp truy vấn và lớp, ngưỡng chữ 0,25, SFX 0,30, bóng 0,50, panel 0,40. Riêng hộp chữ ngang ở lề trên được chuyển thêm từ 0,18 để xét tiêu đề | CPU, giữ model tối đa 60 giây khi rảnh, giải phóng khi chuyển qua clean trong daemon. Kiểm SHA-256 và nạp trọng số nghiêm ngặt. Có hủy và giới hạn 240 giây. Không tải model trong lúc scan |
+| Phát hiện và lọc trùng | [Bộ xử lý](../../manga_ai/koharu_highres.py) lưu điểm, hộp và đường bao theo pixel gốc. Lọc trùng cùng lớp, đối chiếu vùng MMT, giữ riêng SFX. Đề xuất chữ mới từ 0,35 với ngoại lệ tiêu đề lề trên bên dưới. Lọc hộp quá lớn, chữ đè SFX và hộp thiếu bằng chứng | Điểm phát hiện không đo độ đúng của OCR. Không loại vùng MMT chỉ vì HighRes phân loại khác |
 | Khung và thứ tự đọc | [Engine](../../manga_ai/engine.py) dùng đường cắt theo khoảng trống giữa hộp panel, xếp theo chiều đọc, đưa bóng về từng khung. Thiếu panel thì dùng OpenCV, có thoại tự clean nằm ngoài khung thì dùng thứ tự không gian | Chưa dùng đa giác để phân giải mọi khung chồng, nghiêng hoặc lồng nhau |
 | OCR | [Baberu](../../manga_ai/translation/service.py) nhận bản sao crop. Che phần mặt nạ của chữ hàng xóm và SFX bằng màu trung vị, giữ hộp chữ đích, bỏ qua nếu thiếu chủ sở hữu hoặc phải che quá 35% | Ảnh gốc, ảnh cho người duyệt và Tesseract lấy bằng chứng clean vẫn giữ nguyên |
 | Kiểu chữ nguồn | Ước lượng màu mực, màu nền, kích thước thành phần liên thông và góc nghiêng tại `text[].style_hint` | Dùng để chọn cách đọc OCR. Kích thước thành phần khác cỡ font, chưa suy ra tên font hoặc tự xoay chữ Việt |
@@ -142,3 +142,19 @@ Mã chạy tại [ocr_highres.py](../../manga_ai/ocr_highres.py) và [ocr_print.
 - Mỗi nhóm ban đầu là một lần thử trên trang mới. Cả hai lượt đầu không giảm số vùng. Sau đó dùng lỗi vừa quan sát để chỉnh tiếp và chạy lại OCR trên hộp cũ. Không dùng kết quả chạy lại hai nhóm này để kết luận đạt mốc 30%.
 - Vol 25 giữ đáp án chép ban đầu ở 038/B005 để báo cáo bảo thủ. Khi soi lớn thấy gốc in 痛根, khác cách viết thường gặp 痛恨. Nếu đối chiếu theo nét in thì còn 5 lỗi ở 2 vùng. Trang 076 không trả vùng dù có biển hiệu. Vol 23 trang 065 bỏ sót bảng tên.
 - Thời gian đo riêng HighRes ở lượt đầu Vol 25 tăng từ 175,08 lên 185,74 giây khi có chạy thử đồng thời. Ở Vol 23 đo tuần tự, riêng HighRes 171,86 → 170,43 giây, lập chỉ mục và OCR 23,54 → 26,56 giây, quét và OCR 232,66 → 236,75 giây. Đây là số đo trước lượt chỉnh cuối. Cùng mã HighRes, mỗi bản chạy một lần từ thư mục trống. Chưa đo tốc độ xuất cả tập.
+
+
+## Kiểm tra tiêu đề lề trên · 13/12/2026
+
+Tách ba bước kiểm tra gồm điểm mô hình trước khi lọc, hộp còn lại sau worker và quyết định thêm vùng ở `extra_regions()`. Manifest cũ chỉ chứa các hộp đã qua worker và giải mã. Khi cần phục hồi hộp dưới ngưỡng worker, hãy quét lại trên bản sao trong thư mục mới, giữ nguyên project đã biên tập.
+
+| Bản sao | Điểm chữ / SFX cùng hộp | Nguyên nhân trước sửa | Quyết định |
+|---|---:|---|---|
+| Vol 21 · 017 | 0,1916 / 0,0596 | Worker loại trước khi giải mã. Hộp cũng rộng hơn 6 lần chiều cao | Đề xuất B006 để duyệt |
+| Vol 21 · 143 | 0,4613 / 0,0428 | Worker đã trả hộp 654 × 81 px. Bộ lọc lề trên loại hộp theo tỷ lệ | Đề xuất B008 để duyệt |
+| Vol 23 · 148 | 0,2241 / 0,3075 | Biển phía dưới qua ngưỡng SFX, dưới ngưỡng chữ | Giữ bảo vệ SFX |
+| Vol 25 · 076 | 0,0630 / 0,1611 | Hộp biển dọc bên phải dưới cả hai ngưỡng | Cần khoanh vùng thủ công nếu dịch biển |
+
+Ngoại lệ chỉ áp dụng cho hộp trong 8% lề trên, cao 1,2–5% chiều cao trang, rộng ít nhất 10% chiều rộng trang và tỷ lệ rộng/cao 3–20. Cần ít nhất ba đường bao cao từ 40% chiều cao hộp, trải trên ít nhất 60% chiều rộng. Vẫn kiểm tra trùng và SFX. Đây là tiêu chí thử nghiệm trên The Chef. Có thể nhầm đầu trang lặp lại có cỡ chữ lớn với tiêu đề chương.
+
+Hai tiêu đề được tìm lại có phần chữ đúng nhưng thiếu cặp ngoặc. Vùng mới có trạng thái `blocked_source`, `review_only`, không tự dịch và không tự xóa. Số tiêu đề tìm thấy tăng không đồng nghĩa giảm số vùng phải duyệt. Chưa nghiệm thu trên bộ truyện khác.

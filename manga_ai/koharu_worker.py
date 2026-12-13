@@ -34,6 +34,10 @@ def main(weights):
         scores, indices = pred["pred_logits"].sigmoid().flatten().topk(160)
         labels = indices % 5
         keep = scores > torch.tensor([.25, .30, .50, .40, 1.])[labels]
+        # Forward a narrow set of weaker text masks for title review. The
+        # parent checks the unpadded page height and actual contours.
+        _, cy, w, h = pred["pred_boxes"][0, indices // 5].unbind(-1)
+        keep |= (labels == 0) & (scores >= .18) & (cy < .08) & (w >= 3*h)
         ids = indices[keep] // 5
         partial = os.path.join(job, 'pending.npz')
         np.savez(partial, labels=labels[keep].numpy(), scores=scores[keep].numpy(),

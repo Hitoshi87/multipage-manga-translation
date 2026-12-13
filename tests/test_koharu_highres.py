@@ -13,6 +13,43 @@ def rect(x, y, w, h, **extra):
 
 
 class HighResTests(unittest.TestCase):
+    def test_top_title_keeps_review_gate_and_deduplicates(self):
+        title = rect(100, 40, 240, 20, ambiguous_sfx=False)
+        title['polygons'] = [rect(x, 42, 15, 16)['polygons'][0] for x in range(105,330,22)]
+        for score in (.19, .46):
+            page = dict(text=[dict(title, confidence=score)], balloon=[], sfx=[])
+            added = k.extra_regions(page, [], (700, 1000))
+            self.assertEqual(len(added), 1)
+            self.assertEqual(added[0]['proposal_model'], 'koharu_highres')
+            self.assertEqual(added[0]['ocr_status'], 'unconfirmed')
+            self.assertFalse(added[0]['auto_clean'])
+            self.assertFalse(added[0]['_mask'].any())
+            self.assertFalse(k.extra_regions(page, added, (700, 1000)))
+
+    def test_title_exception_rejects_rules_footer_sfx_and_weak_body(self):
+        for x,y,w,h,count,score,sfx in [
+            (100,40,240,20,1,.9,False), (100,40,240,20,6,.17,False),
+            (100,40,240,10,6,.7,False), (100,945,240,20,6,.9,False),
+            (100,40,240,20,6,.7,True), (100,480,240,20,6,.24,False),
+            (100,40,50,15,3,.28,False),
+        ]:
+            item = rect(x,y,w,h,ambiguous_sfx=sfx)
+            item.update(confidence=score, polygons=[
+                rect(x+i*w//count, y, w//count-1, h)['polygons'][0] for i in range(count)])
+            with self.subTest(box=item['box'], score=score, sfx=sfx):
+                self.assertFalse(k.extra_regions(dict(text=[item], balloon=[]), [], (700,1000)))
+
+    def test_weak_text_is_not_general_page_evidence(self):
+        masks = np.full((3, 400, 400), -1, np.float32)
+        for x in range(50,185,20):
+            masks[:, 10:18, x:x+11] = 1
+            masks[:, 190:198, x:x+11] = 1
+        raw = dict(labels=[0,0,0], scores=[.19,.19,.19], masks=masks,
+                   boxes=[[.3,.035,.36,.025],[.3,.485,.36,.025],[.3,.075,.36,.02]])
+        page = k.decode(raw, 300, 400)
+        self.assertEqual([t['box'] for t in page['text']], [[48,9,144,10]])
+        self.assertEqual(len(k.extra_regions(page, [], (300,400))), 1)
+
     def test_crop_square_padding_filter_duplicate_and_sfx(self):
         raw = dict(labels=[0, 0, 1, 2, 3], scores=[.9]*5, masks=np.ones((5, 48, 48)),
                    boxes=[[.25,.5,.2,.3]]*3 + [[.85,.5,.2,.2], [.5,.5,1.,1.]])
