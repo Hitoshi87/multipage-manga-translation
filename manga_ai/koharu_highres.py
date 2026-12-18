@@ -22,7 +22,7 @@ WEIGHTS = HOME / 'model.safetensors'
 CLASSES = ('text', 'sfx', 'balloon', 'panel')
 
 
-_IDLE_SECONDS = 180
+_IDLE_SECONDS = 45
 _lock = threading.RLock()
 _session = None
 

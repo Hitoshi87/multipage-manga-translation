@@ -19,9 +19,11 @@ const profileContext={dialogueLoadError:'',dialogueSeriesName:()=> 'The Chef',di
     MTADialogue:{find:()=>({}),merge:prior=>({...prior})},easyHost:{text:'https://example.test/v1'},easyModelName:{text:'model'},EASY_KEY_ENV:'TEST_KEY',
     rpc:()=>({profiles:[],runs:[]})};
 vm.createContext(profileContext);vm.runInContext(easyProfileCode,profileContext);
-const fresh=profileContext.easyProfile('project.json',1);
+const fresh=profileContext.easyProfile('project.json',2);
 assert.strictEqual(fresh.group_size,20);assert.strictEqual(fresh.max_input_chars,64000);assert.strictEqual(fresh.max_tokens,8192);
 assert.strictEqual(fresh.context_segments,12);assert.strictEqual(fresh.vision_mode,'page');assert.strictEqual(fresh.retries,0);
+const balanced=profileContext.easyProfile('project.json',1);
+assert.strictEqual(balanced.vision_mode,'target_crop');
 profileContext.rpc=()=>({profiles:[{values:{group_size:7,max_input_chars:24000,max_tokens:24576,context_segments:6,timeout:150,retries:1}}],runs:[{}]});
 const existing=profileContext.easyProfile('old.json',0);
 assert.strictEqual(existing.group_size,7);assert.strictEqual(existing.max_input_chars,24000);assert.strictEqual(existing.max_tokens,24576);

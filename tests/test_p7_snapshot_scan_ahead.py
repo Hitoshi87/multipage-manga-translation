@@ -126,8 +126,10 @@ class P7SnapshotScanAheadTests(unittest.TestCase):
 
     def test_snapshot_never_mislabeled_as_source_jpeg_and_reused_on_next_batch(self):
         self.prepare_first_window()
-        snap3 = self.make_snapshot_entry(self.entries[2])
-        snap4 = self.make_snapshot_entry(self.entries[3])
+        Image.new('CMYK', (80, 100), (0, 0, 0, 90)).save(self.entries[2]['input'])
+        Image.new('CMYK', (80, 100), (0, 0, 0, 120)).save(self.entries[3]['input'])
+        snap3 = self.make_snapshot_entry(self.entries[2], color_mode='CMYK')
+        snap4 = self.make_snapshot_entry(self.entries[3], color_mode='CMYK')
         self.assertFalse(volume_scan.can_scan(snap3['input']))
         self.assertTrue(volume_scan.can_scan_entry(snap3))
 
@@ -158,7 +160,7 @@ class P7SnapshotScanAheadTests(unittest.TestCase):
         self.assertEqual(snap_meta['kind'], 'photoshop_snapshot')
         self.assertEqual(snap_meta['size'], [80, 100])
         self.assertEqual(snap_meta['orientation'], 1)
-        self.assertEqual(snap_meta['color_mode'], 'GRAYSCALE')
+        self.assertEqual(snap_meta['color_mode'], 'CMYK')
         self.assertEqual(snap_meta['color_profile'], 'Dot Gain 20%')
         self.assertEqual(snap_meta['ordinal'], 3)
         self.assertTrue(snap_meta['settings_digest'])

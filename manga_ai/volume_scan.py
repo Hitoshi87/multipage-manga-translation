@@ -103,11 +103,12 @@ def estimate_decoded_bytes(path, *, channels=4):
 
 
 def _native_jpeg_size(path):
-    # Photoshop converts gray and CMYK into its working RGB space for the
-    # legacy scan. Direct decoding can change OCR on those pages.
+    # Direct Pillow decoding supports RGB and Grayscale ('L') JPEGs without EXIF
+    # rotation (engine.read_image promotes 'L' to 3-channel RGB without Photoshop's
+    # working-space gamma transform). CMYK and rotated JPEGs still route via Photoshop.
     try:
         with Image.open(path) as image:
-            if (image.format != 'JPEG' or image.mode != 'RGB'
+            if (image.format != 'JPEG' or image.mode not in ('RGB', 'L')
                     or image.getexif().get(274, 1) != 1):
                 return None
             return image.size
@@ -133,7 +134,7 @@ def _jpeg_header(path):
 
 def _native_snapshot_size(path):
     info = estimate_decoded_bytes(path, channels=3)
-    if not info or info['format'] != 'PNG' or info['mode'] != 'RGB' or info['bytes_per_channel'] != 1:
+    if not info or info['format'] != 'PNG' or info['mode'] not in ('RGB', 'L') or info['bytes_per_channel'] != 1:
         return None
     return (info['width'], info['height'])
 
@@ -188,7 +189,7 @@ def _snapshot_provenance(entry, settings):
     snapshot_path = Path(entry['snapshot']).resolve(strict=True)
     snap_size = _native_snapshot_size(snapshot_path)
     if snap_size is None:
-        raise ValueError('Snapshot phải là ảnh PNG RGB 8-bit hợp lệ')
+        raise ValueError('Snapshot phải là ảnh PNG RGB hoặc Grayscale 8-bit hợp lệ')
     snap_w, snap_h = snap_size
     if entry.get('size') is not None and list(entry['size']) != [snap_w, snap_h]:
         raise ValueError('Kích thước snapshot không khớp metadata')

@@ -22,6 +22,16 @@ var MTAMemory = (function () {
         var binding = field(files, 'Binding', initial && initial.binding, 24);
         if (!binding.text) binding.text = decodeURI(new File(project).name).replace(/\.json$/i, '') + '.memory.json';
         var database = field(files, 'SQLite', initial && initial.database || 'series-memory.sqlite3', 24);
+        var rootRow = line();
+        rootRow.add('statictext', undefined, 'Thư mục gốc:');
+        var rootValues = ['.', '..', '../..'];
+        var seriesRoot = rootRow.add('dropdownlist', undefined, [
+            '. (thư mục project — riêng tập này)',
+            '.. (thư mục cha — dùng chung nhiều tập)',
+            '../.. (2 cấp cha — nhiều tập lồng thư mục)'
+        ]);
+        var initRoot = (initial && initial.series_root) ? String(initial.series_root).replace(/^\s+|\s+$/g, '') : '.';
+        seriesRoot.selection = initRoot === '..' ? 1 : (initRoot === '../..' ? 2 : 0);
         var scope = line();
         var series = field(scope, 'Series ID', seriesName, 16);
         var edition = field(scope, 'Edition', 'ja', 8);
@@ -46,6 +56,8 @@ var MTAMemory = (function () {
         frames.value = !!(initial && initial.utterance_context);
         var turnReview = line().add('checkbox', undefined, 'Beta · QA v7.4 · Đổi người nghe, tên công ty và tiếng lóng');
         turnReview.value=!!(initial && initial.turn_review);
+        var allowDraft = line().add('checkbox', undefined, 'Chế độ nháp: dùng ngữ cảnh/vai từ OCR chưa bấm verified (không tự sửa câu hay auto-accept)');
+        allowDraft.value = !(initial && initial.allow_unverified_context === false);
         function syncFrames(){
             frames.enabled = strict.value && repair.value;
             if(!frames.enabled)frames.value=false;
@@ -88,6 +100,10 @@ var MTAMemory = (function () {
         var snapshot = null, facts = [], pages = [], candidates = [], result, supporting = [];
         function settings() {
             var selected={binding:binding.text, database:database.text};
+            var srIdx = seriesRoot.selection ? seriesRoot.selection.index : 0;
+            if (srIdx > 0) selected.series_root = rootValues[srIdx];
+            else if (initial && initial.series_root === '.') selected.series_root = '.';
+            selected.allow_unverified_context = allowDraft.value === true;
             if(storyMode.selection.index>0)selected.story_mode=storyModes[storyMode.selection.index];
             if(contextQA.value)selected.context_qa=true;
             if(strict.value)selected.require_context=true;

@@ -289,6 +289,17 @@ class MemoryBudgetTracker:
         return []
 
 
+def _release_highres_worker() -> bool:
+    highres = sys.modules.get('manga_ai.koharu_highres')
+    fn = getattr(highres, 'release_worker', None) if highres is not None else None
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
 def scan_and_ocr_batch(project, entries, settings, cancel=None):
     from . import volume_scan
 
@@ -297,10 +308,15 @@ def scan_and_ocr_batch(project, entries, settings, cancel=None):
     todo = [entry for entry in entries if entry['page_id'] not in known]
     if todo:
         volume_scan.PAGES_ROOT.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='.jpeg-scan-', dir=volume_scan.PAGES_ROOT) as scratch:
-            staged = volume_scan.stage(todo, settings, Path(scratch), cancel)
-            volume_scan.publish(project, staged, cancel)
-            known.update((reply['page_id'], reply) for reply in staged)
+        try:
+            with tempfile.TemporaryDirectory(prefix='.jpeg-scan-', dir=volume_scan.PAGES_ROOT) as scratch:
+                staged = volume_scan.stage(todo, settings, Path(scratch), cancel)
+                volume_scan.publish(project, staged, cancel)
+                known.update((reply['page_id'], reply) for reply in staged)
+        finally:
+            # Release Koharu HighRes child (~750 MiB) immediately after the scan
+            # batch so it does not linger in RAM alongside Clean/Export/Photoshop.
+            _release_highres_worker()
     return {'pages':volume_scan.public_replies([known[entry['page_id']] for entry in entries])}
 
 
@@ -373,65 +389,70 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
         return stop.is_set() or (cancel and Path(cancel).exists()) or (pressure and Path(pressure).exists())
 
     volume_scan.PAGES_ROOT.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(prefix='.jpeg-ahead-', dir=volume_scan.PAGES_ROOT) as scratch,
-          ThreadPoolExecutor(max_workers=1, thread_name_prefix='manga-scan-ahead') as pool):
-        future = None
-        bg_timing = {'started': None, 'ended': None}
-        fg_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
+    future = None
+    try:
+        with (tempfile.TemporaryDirectory(prefix='.jpeg-ahead-', dir=volume_scan.PAGES_ROOT) as scratch,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix='manga-scan-ahead') as pool):
+            bg_timing = {'started': None, 'ended': None}
+            fg_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
 
-        def _run_bg_stage():
-            bg_timing['started'] = time.perf_counter()
+            def _run_bg_stage():
+                bg_timing['started'] = time.perf_counter()
+                try:
+                    return volume_scan.stage(entries, plan['settings'], Path(scratch), cancelled)
+                finally:
+                    bg_timing['ended'] = time.perf_counter()
+
+            def start():
+                nonlocal future
+                if future is None and not cancelled():
+                    if _scan_ahead_memory_blocked(pressure, check_memory_pressure=check_memory) is not None:
+                        return
+                    # The API is the only foreground work during prefetch.
+                    # Release clean/inpaint models before the private scan.
+                    release_models(keep_stage='scan')
+                    future = pool.submit(_run_bg_stage)
+
             try:
-                return volume_scan.stage(entries, plan['settings'], Path(scratch), cancelled)
+                report = translate(start)
+                fg_ended = time.perf_counter() if perf_trace.is_enabled() else 0.0
+                if future is None:
+                    return report
+                if not report['done'] or report['aborted'] or cancelled():
+                    stop.set()
+                    return report
+                try:
+                    join_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
+                    staged = future.result()
+                    join_wait_ms = (time.perf_counter() - join_started) * 1000.0 if perf_trace.is_enabled() else 0.0
+                    volume_scan.publish(project, staged, cancelled)
+                    report['scan_ahead'] = volume_scan.public_replies(staged)
+                    if perf_trace.is_enabled() and bg_timing['started'] is not None:
+                        bg_end = bg_timing['ended'] or time.perf_counter()
+                        ov_start = max(fg_started, bg_timing['started'])
+                        ov_end = min(fg_ended, bg_end)
+                        overlap_ms = max(0.0, (ov_end - ov_start) * 1000.0)
+                        perf_trace.record_event(
+                            'scan_ahead_overlap',
+                            wall_ms=(time.perf_counter() - fg_started) * 1000.0,
+                            elapsed_ms=(bg_end - bg_timing['started']) * 1000.0,
+                            wait_ms=join_wait_ms,
+                            overlap_ms=overlap_ms,
+                            bytes=queued_bytes,
+                            count=len(staged),
+                            ok=True,
+                        )
+                except Cancelled:
+                    pass
+                except (OSError, ValueError, RuntimeError) as exc:
+                    report['scan_ahead_error'] = str(exc)
+                return report
             finally:
-                bg_timing['ended'] = time.perf_counter()
-
-        def start():
-            nonlocal future
-            if future is None and not cancelled():
-                if _scan_ahead_memory_blocked(pressure, check_memory_pressure=check_memory) is not None:
-                    return
-                # The API is the only foreground work during prefetch.
-                # Release clean/inpaint models before the private scan.
-                release_models(keep_stage='scan')
-                future = pool.submit(_run_bg_stage)
-
-        try:
-            report = translate(start)
-            fg_ended = time.perf_counter() if perf_trace.is_enabled() else 0.0
-            if future is None:
-                return report
-            if not report['done'] or report['aborted'] or cancelled():
                 stop.set()
-                return report
-            try:
-                join_started = time.perf_counter() if perf_trace.is_enabled() else 0.0
-                staged = future.result()
-                join_wait_ms = (time.perf_counter() - join_started) * 1000.0 if perf_trace.is_enabled() else 0.0
-                volume_scan.publish(project, staged, cancelled)
-                report['scan_ahead'] = volume_scan.public_replies(staged)
-                if perf_trace.is_enabled() and bg_timing['started'] is not None:
-                    bg_end = bg_timing['ended'] or time.perf_counter()
-                    ov_start = max(fg_started, bg_timing['started'])
-                    ov_end = min(fg_ended, bg_end)
-                    overlap_ms = max(0.0, (ov_end - ov_start) * 1000.0)
-                    perf_trace.record_event(
-                        'scan_ahead_overlap',
-                        wall_ms=(time.perf_counter() - fg_started) * 1000.0,
-                        elapsed_ms=(bg_end - bg_timing['started']) * 1000.0,
-                        wait_ms=join_wait_ms,
-                        overlap_ms=overlap_ms,
-                        bytes=queued_bytes,
-                        count=len(staged),
-                        ok=True,
-                    )
-            except Cancelled:
-                pass
-            except (OSError, ValueError, RuntimeError) as exc:
-                report['scan_ahead_error'] = str(exc)
-            return report
-        finally:
-            stop.set()
+    finally:
+        # Pool has joined the background scan thread; release HighRes worker before export.
+        if future is not None:
+            _release_highres_worker()
 
 
 def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudgetTracker, *, emit_heartbeat: bool = True) -> int:

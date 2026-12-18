@@ -37,7 +37,7 @@ def inspect_inputs(paths, requested_channels=0, heavy_bytes=HEAVY_RAW_BYTES):
                         orientation = int(image.getexif().get(274, 1) or 1)
                     except Exception:
                         orientation = 1
-                    direct_jpeg = (image.format == 'JPEG' and mode == 'RGB' and orientation == 1)
+                    direct_jpeg = (image.format == 'JPEG' and mode in ('RGB', 'L') and orientation == 1)
                     result.append({'path':str(path), 'width':width, 'height':height, 'mode':mode,
                                    'raw_bytes':raw_bytes, 'heavy':heavy,
                                    'orientation':orientation, 'direct_jpeg':direct_jpeg})

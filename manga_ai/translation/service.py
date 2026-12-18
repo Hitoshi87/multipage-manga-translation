@@ -1426,7 +1426,7 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
 def _group_context(path, state, run, group, current, positions, profile, *, explain=False, scene_plan=None):
     from .grouping import completed_before, payload_for_group, prior_readings
     from .dialogue import chef_conflict, prior_translations, scene_translations
-    from .ledger import causal_ledger
+    from .ledger import causal_ledger, repeating_jp_terms
     from .prompts import LEDGER_OUTPUT, VISION_LABELS
 
     scene = run.get('scene_context_version') == 1
@@ -1554,6 +1554,14 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
             selected_terms.append(term)
     if selected_terms:
         payload['causal_ledger'] = {'terms': selected_terms}
+    selected_repeating = []
+    for item in repeating_jp_terms(state, run, group, existing={t['jp'] for t in selected_terms},
+                                   glossary=profile.get('glossary', '')):
+        trial = {**payload, 'repeating_terms': selected_repeating + [item]}
+        if fits(trial):
+            selected_repeating.append(item)
+    if selected_repeating:
+        payload['repeating_terms'] = selected_repeating
     if run.get('translation_quality_version', 0) >= 2:
         # Add the most recent aligned pairs first, within the existing input budget.
         selected=[]

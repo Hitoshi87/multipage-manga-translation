@@ -460,6 +460,16 @@ def qa_warnings(source, text, *, forbidden_terms=(), previous_text='', speaker=N
             result.append('ellipsis_heavy')
     if check_honorifics and strip_honorifics(text)[1]:
         result.append('honorific_left')
+    if (check_honorifics
+            and re.search(r'[\u4e00-\u9fffァ-ヶー]{1,6}(?:さん|先生|様|さま)', source)
+            and re.search(r'(?:です|ます|ません|でした|まし(?:た|ょう)|でしょう|ください|下さい|ございま)', source)
+            and re.search(
+                r'(?:^|[.!?…\n]\s*|“)(?:Chào|Cảm ơn|Xin lỗi|Tạm biệt|Thưa)\s+'
+                r'(?!(?i:anh|chị|em|ông|bà|cô|chú|bác|thầy|sếp|ngài|bác sĩ|giáo sư|quý|mọi|các|cậu|bạn|tất cả)\b)'
+                r'[A-Z][a-z]{2,}(?=[,!.?…\s”]|$)',
+                text,
+            )):
+        result.append('bare_polite_vocative')
     if _choppy_commas(text):
         result.append('choppy_commas')
     if AI_APPOSITIVE.search(text):

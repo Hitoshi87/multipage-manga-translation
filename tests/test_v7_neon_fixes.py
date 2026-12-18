@@ -142,5 +142,113 @@ class P1DraftSafetyAndMaskProofTests(unittest.TestCase):
             self.assertEqual(res_sha['applied'], [])
 
 
+class PracticalVol35AndPromptTests(unittest.TestCase):
+    def test_prompt_restores_five_rules_from_0e6630b_and_stays_under_budget(self):
+        from manga_ai.translation.prompts import compose
+        text = compose({'vision_mode': 'off'})
+        self.assertLess(len(text), 9000)
+        # (a) Hepburn for place names, titles, set phrases
+        self.assertIn('place names, titles, set phrases', text)
+        self.assertIn('Hepburn romaji without macrons', text)
+        # (b) Different speakers may legitimately use different pronouns
+        self.assertIn('Different speakers may legitimately use different pronouns', text)
+        # (c) Do not put “ạ” on every polite line
+        self.assertIn('do not put “ạ” on every polite line', text)
+        # (e) Ledger never evidence of future events
+        self.assertIn('evidence of future events', text)
+        # U4 salutation retention on polite speech + repeating_terms
+        self.assertIn('です/ます', text)
+        self.assertIn('repeating_terms', text)
+        # (d) Vision prompt includes adjacent non-target text + compare with OCR
+        vtext = compose({'vision_mode': 'target_crop'})
+        self.assertIn('adjacent non-target text', vtext)
+        self.assertIn('Compare the image with OCR', vtext)
+
+    def test_qa_flags_bare_polite_vocative_only_when_polite_and_missing_title(self):
+        from manga_ai.translation.qa import qa_warnings
+        self.assertIn('bare_polite_vocative', qa_warnings(
+            '味沢さん、お待ちしておりました。', 'Chào Ajisawa, tôi đợi anh nãy giờ.',
+        ))
+        self.assertNotIn('bare_polite_vocative', qa_warnings(
+            '味沢さん、お待ちしておりました。', 'Chào anh Ajisawa, tôi đợi anh nãy giờ.',
+        ))
+        self.assertNotIn('bare_polite_vocative', qa_warnings(
+            '味沢、待ってたぞ！', 'Chào Ajisawa, đợi mãi!',
+        ))
+
+    def test_repeating_jp_terms_is_causal_and_requires_two_occurrences(self):
+        from manga_ai.translation.ledger import repeating_jp_terms
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'p.json'
+            service.save_profile(project, {'group_size': 1, 'context_segments': 0, 'glossary': '既知用語 → Known'})
+            for i, jp in enumerate([
+                '希望の里へようこそ',
+                '希望の里の料理です',
+                '一度だけ登場',
+                '既知用語と既知用語',
+                '希望の里と一度だけ登場と既知用語',
+                '未来の地名が未来の地名',
+            ], 1):
+                m = root / f'p{i}' / 'manifest.json'
+                write_json(m, {'schema': 1, 'width': 10, 'height': 10, 'regions': [
+                    {'id': 'B001', 'box': [1, 1, 8, 8], 'safe': [1, 1, 8, 8],
+                     'fill': [255, 255, 255], 'auto_clean': False, 'source': jp}]})
+                service.index_page(project, m, f'{i:03d}.png', i)
+            run = service.prepare(project)['data']
+            # Complete pages 1..4 and future page 6.
+            vi_map = {
+                0: 'Chào mừng đến Làng Hy Vọng.',
+                1: 'Món ăn của Làng Hy Vọng.',
+                2: 'Chỉ xuất hiện một lần.',
+                3: 'Known và Known.',
+                5: 'Địa danh tương lai.',
+            }
+            for idx, vi in vi_map.items():
+                gid = run['groups'][idx]['id']
+                sid = run['groups'][idx]['targets'][0]['id']
+                reply = json.dumps({'translations': [{'id': sid, 'vi': vi, 'flags': []}]})
+                with patch.object(service, 'call_provider', return_value=(reply, {})):
+                    service.run_group(project, run['id'], gid)
+            state = service.load(project)
+            cur_run = state['runs'][-1]
+            cur_group = cur_run['groups'][4]
+            found = repeating_jp_terms(state, cur_run, cur_group, glossary='既知用語 → Known')
+            self.assertEqual([item['jp'] for item in found], ['希望の里'])
+            self.assertEqual(found[0]['count'], 2)
+            self.assertIn('Làng Hy Vọng', found[0]['first_vi'])
+
+    def test_grayscale_direct_jpeg_and_highres_worker_released_after_batch(self):
+        import sys
+        from types import SimpleNamespace
+        from manga_ai import input_memory, koharu_highres, volume_scan, worker_daemon
+
+        self.assertLessEqual(koharu_highres._IDLE_SECONDS, 60)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gray_jpg = root / '001.jpg'
+            cmyk_jpg = root / '002.jpg'
+            Image.new('L', (40, 60), 180).save(gray_jpg)
+            Image.new('CMYK', (40, 60), (0, 0, 0, 50)).save(cmyk_jpg)
+            self.assertTrue(volume_scan.can_scan(gray_jpg))
+            self.assertFalse(volume_scan.can_scan(cmyk_jpg))
+            rows = input_memory.inspect_inputs([str(gray_jpg), str(cmyk_jpg)])
+            self.assertTrue(rows[0]['direct_jpeg'])
+            self.assertFalse(rows[1]['direct_jpeg'])
+
+            project = root / 'p.json'
+            service.save_profile(project, {})
+            released = []
+            fake_hr = SimpleNamespace(release_worker=lambda: (released.append(1) or True))
+            with (patch.dict(sys.modules, {'manga_ai.koharu_highres': fake_hr}),
+                  patch.object(volume_scan, 'PAGES_ROOT', root / 'pages'),
+                  patch.object(volume_scan, 'stage', return_value=[{'page_id': '001.jpg', 'ordinal': 1, 'status': 'fallback'}]),
+                  patch.object(volume_scan, 'publish')):
+                worker_daemon.scan_and_ocr_batch(
+                    str(project), [{'input': str(gray_jpg), 'page_id': '001.jpg', 'ordinal': 1}], {},
+                )
+            self.assertEqual(len(released), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
