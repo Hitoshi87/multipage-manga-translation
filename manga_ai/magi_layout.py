@@ -143,7 +143,6 @@ def _clear_model_cache():
                 **perf_trace.sample_memory(include_system=False),
             )
     _load_model.cache_clear()
-    _load_roles_model.cache_clear()
 
 
 def model():

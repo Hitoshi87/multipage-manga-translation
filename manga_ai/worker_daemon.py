@@ -48,12 +48,21 @@ SCAN_OPERATIONS = frozenset((
 CLEAN_OPERATIONS = frozenset((
     'run_engine', 'clean', 'clean_1107', 'model_preview', 'model_batch_clean', 'region_shadow_preview',
 ))
+TRANSLATION_OPERATIONS = frozenset((
+    'translation_run_group', 'translation_preview_group', 'translation_review_group',
+    'translation_repair_quote', 'translation_repair_slip', 'translation_autopilot',
+    'translation_memory', 'translation_visual_qa', 'translation_visual_qa_preview',
+    'translation_address_prepare', 'translation_address_step', 'translation_cast_analyse',
+    'translation_auto_shorten', 'translation_prepare', 'translation_resume_or_prepare',
+    'translation_reference_propose', 'series_memory', 'memory_workbench',
+    'visual_qa', 'address_review_step',
+))
 HEAVY_INPAINT_CACHES = (
     ('manga_ai.model_preview', 'lama_session'),
     ('manga_ai.aot_inpaint', 'session'),
 )
 
-MAX_DAEMON_RSS_KIB = int(3.8 * 1024 * 1024)
+MAX_DAEMON_RSS_KIB = int(3.0 * 1024 * 1024)
 
 
 def current_rss_kib() -> int:
@@ -115,6 +124,59 @@ def _clear_targets(targets) -> list[str]:
     return cleared
 
 
+def _clear_aux_caches(*, include_all: bool = False) -> list[str]:
+    cleared = []
+    balloon = sys.modules.get('manga_ai.balloon_clean')
+    if balloon is not None and callable(getattr(balloon, 'clear_caches', None)):
+        had = bool(getattr(balloon, '_PAGE_EVIDENCE', None) or getattr(balloon, '_REFINED_CACHE', None))
+        balloon.clear_caches()
+        if had:
+            cleared.append('manga_ai.balloon_clean.caches')
+    baberu = sys.modules.get('manga_ai.baberu_ocr')
+    if baberu is not None and callable(getattr(baberu, 'clear_crop_cache', None)):
+        crop_cache = getattr(baberu, '_CROP_CACHE', None)
+        had = bool(crop_cache)
+        baberu.clear_crop_cache()
+        if had:
+            cleared.append('manga_ai.baberu_ocr.crop_cache')
+    if not include_all:
+        return cleared
+    engine = sys.modules.get('manga_ai.engine')
+    if engine is not None:
+        for attr in ('_OCR_EVIDENCE', '_TESS_LANG_CACHE'):
+            cache = getattr(engine, attr, None)
+            if isinstance(cache, dict) and cache:
+                cache.clear()
+                cleared.append(f'manga_ai.engine.{attr}')
+    resources = sys.modules.get('manga_ai.runtime.resources')
+    sha_fn = getattr(resources, 'sha256_file', None) if resources is not None else None
+    sha_clear = getattr(sha_fn, 'cache_clear', None)
+    if callable(sha_clear):
+        sha_clear()
+        cleared.append('manga_ai.runtime.resources.sha256_file')
+    providers = sys.modules.get('manga_ai.translation.providers')
+    probe = getattr(providers, '_HYBRID_PROBE_CACHE', None) if providers is not None else None
+    if isinstance(probe, dict) and probe:
+        probe.clear()
+        cleared.append('manga_ai.translation.providers._HYBRID_PROBE_CACHE')
+    return cleared
+
+
+def _empty_torch_cache():
+    torch = sys.modules.get('torch')
+    if torch is None:
+        return
+    for backend in ('mps', 'cuda'):
+        sub = getattr(torch, backend, None)
+        empty = getattr(sub, 'empty_cache', None) if sub is not None else None
+        avail = getattr(sub, 'is_available', None) if sub is not None else None
+        if callable(empty) and (not callable(avail) or avail()):
+            try:
+                empty()
+            except Exception:
+                pass
+
+
 def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool = False) -> dict:
     """Evict cached model sessions according to stage or full release."""
     cleared = []
@@ -123,17 +185,24 @@ def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool
         cleared.append('manga_ai.koharu_highres.worker')
     if keep_stage is None:
         cleared.extend(_clear_targets(SCAN_CACHES + TRANSLATION_CACHES + CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
+        cleared.extend(_clear_aux_caches(include_all=True))
     elif keep_stage == 'scan':
         # Keep SHARED_CACHES (ctd/comic_text/head) warm across scan <-> clean unless under RAM pressure.
-        cleared.extend(_clear_targets(CLEAN_CACHES + HEAVY_INPAINT_CACHES))
+        cleared.extend(_clear_targets(CLEAN_CACHES + HEAVY_INPAINT_CACHES + TRANSLATION_CACHES))
     elif keep_stage == 'clean':
-        cleared.extend(_clear_targets(SCAN_CACHES))
+        cleared.extend(_clear_targets(SCAN_CACHES + TRANSLATION_CACHES))
+    elif keep_stage == 'translation':
+        cleared.extend(_clear_targets(SCAN_CACHES + CLEAN_CACHES + HEAVY_INPAINT_CACHES))
+        cleared.extend(_clear_aux_caches(include_all=False))
+    if keep_stage in ('scan', 'clean', 'translation') and (current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20)):
+        cleared.extend(_clear_targets(SHARED_CACHES))
     if release_heavy_inpaint:
         for name in _clear_targets(HEAVY_INPAINT_CACHES):
             if name not in cleared:
                 cleared.append(name)
     if cleared:
         gc.collect()
+        _empty_torch_cache()
         if perf_trace.is_enabled():
             perf_trace.record_event(
                 'daemon_model_eviction',
@@ -163,6 +232,8 @@ def stage_for_operation(operation: str | None) -> str | None:
         return 'scan'
     if operation in CLEAN_OPERATIONS:
         return 'clean'
+    if operation in TRANSLATION_OPERATIONS or operation.startswith('series_memory'):
+        return 'translation'
     return None
 
 
@@ -176,7 +247,7 @@ class MemoryBudgetTracker:
         self.last_pressure_check = -float('inf')
 
     def _release_under_pressure(self):
-        if self.active_stage is None or time.monotonic() - self.last_pressure_check < 2:
+        if time.monotonic() - self.last_pressure_check < 2:
             return []
         self.last_pressure_check = time.monotonic()
         if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):

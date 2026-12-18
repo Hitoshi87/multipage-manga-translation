@@ -121,7 +121,7 @@ def _summary(rows, cue, scope):
     return cue, ' / '.join(lines), sources
 
 
-def _rows(project, binding, end, state, *, include_accepted=False):
+def _rows(project, binding, end, state, *, include_accepted=False, storage_root=None):
     approvals = current_semantic_approvals(state)
     accepted_rows = {}
     if include_accepted and state.get('runs'):
@@ -135,9 +135,11 @@ def _rows(project, binding, end, state, *, include_accepted=False):
                         'changed': row['semantic_translation'] != (row.get('draft_translation') or ''),
                         'volume': str(end[0]),
                     }
-    active = context._evidence_revisions(project.parent, binding, service.load, verified_only=True)
+    root = storage_root if storage_root is not None else project.parent
+    project_rel = context._project_rel(project, root)
+    active = context._evidence_revisions(root, binding, service.load, verified_only=True)
     by_id = {e['segment_id']: e for key, e in binding['sources'].items()
-             if key in active and e['project'] == project.name and 'learning' not in e}
+             if key in active and e['project'] == project_rel and 'learning' not in e}
     for page in sorted(state['pages'], key=lambda p: p['ordinal']):
         location = binding['pages'].get(page['page_id'])
         if (not location or location['position'][:2] != end[:2] or location['position'] > end
@@ -156,15 +158,16 @@ def _rows(project, binding, end, state, *, include_accepted=False):
             yield dict(page=page['page_id'], entry=entry, segment=s, approval=approval)
 
 
-def workbench(store, project, binding_path, binding, request):
+def workbench(store, project, binding_path, binding, request, *, storage_root=None):
     from .memory_workbench import _propose
+    root = storage_root if storage_root is not None else project.parent
     scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
     end = binding['pages'][request['page_id']]['position']
     cue = request.get('cue', '').strip()
     if cue and not 2 <= len(cue) <= 40:
         raise ValueError('Cụm từ tóm tắt cần 2–40 ký tự.')
     state = service.load(project)
-    rows = list(_rows(project, binding, end, state))
+    rows = list(_rows(project, binding, end, state, storage_root=root))
     glossary = state['profiles'][-1]['values'].get('glossary', '') if state.get('profiles') else ''
     proposals = []
     entries = {}
@@ -175,7 +178,7 @@ def workbench(store, project, binding_path, binding, request):
             s = r['segment']
             decision = r['approval']
             entry = dict(r['entry'], learning=evidence_stamp(s, decision, roles))
-            ref = context._source_entry(project.parent, entry)[2]
+            ref = context._source_entry(root, entry)[2]
             entries[ref] = entry
             refs.append(dict(reference=ref, revision=s['source_revision'], page=r['page'],
                              region=s['region_id'], jp=s['jp'], decision=decision['id'] if decision else None,
@@ -222,7 +225,7 @@ def workbench(store, project, binding_path, binding, request):
         raise ValueError('Binding quá lớn, cần tách project theo chương.')
     # Persist locators first. An interrupted retry can reuse them, never a fact without proof.
     write_json(binding_path, binding)
-    result = _propose(store, project.parent, binding, dict(
+    result = _propose(store, root, binding, dict(
         fact_id=selected['id'], kind=selected['kind'], subject=selected['subject'], object=selected['object'],
         value=selected['value'], valid_from=selected['valid_from'], source_ref=first['reference'],
         source_revision=first['revision'], supporting_sources=extra, editor=request['editor'], revision=revision))
@@ -241,7 +244,7 @@ _EXTRACT_SYSTEM = (
 )
 
 
-def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=True, cancel=None):
+def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=True, cancel=None, storage_root=None):
     """Propose causal, evidence-pinned chapter memory facts via the project's LLM profile.
 
     Never auto-approves or writes to SQLite; returns reviewable proposals ready for editor approval.
@@ -251,7 +254,14 @@ def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=T
     from .transport_ids import extract_json_text
 
     project = Path(project).resolve()
-    binding = context._binding(Path(binding_path).resolve())[0]
+    binding_file = Path(binding_path).resolve()
+    if storage_root is not None:
+        root = Path(storage_root).resolve()
+    elif project.is_relative_to(binding_file.parent):
+        root = binding_file.parent
+    else:
+        root = project.parent
+    binding = context._binding(binding_file)[0]
     scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
     if page_id not in binding['pages']:
         raise ValueError('Trang chưa được đăng ký trong binding.')
@@ -260,13 +270,13 @@ def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=T
     if not state.get('profiles'):
         raise ValueError('Cần cấu hình profile API trước khi trích xuất memory.')
     profile = state['profiles'][-1]['values']
-    rows = list(_rows(project, binding, end, state, include_accepted=include_accepted))
+    rows = list(_rows(project, binding, end, state, include_accepted=include_accepted, storage_root=root))
     if not rows:
         return {'proposals': [], 'verified': 0}
     lines = []
     by_ref = {}
     for r in rows:
-        ref = context._source_entry(project.parent, r['entry'])[2]
+        ref = context._source_entry(root, r['entry'])[2]
         by_ref[ref] = r
         seg = r['segment']
         item = {'source_ref': ref, 'page': r['page'], 'jp': seg['jp']}

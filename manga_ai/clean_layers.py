@@ -244,7 +244,7 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
         overlay=np.asarray(image.convert('RGBA')).copy()
     if overlay.shape[:2] != gray.shape:
         return {}
-    shapes={}; clipped={}; ink_clipped=[]
+    shapes={}; clipped={}; ink_clipped=[]; review_clipped=[]; margin_clipped=[]
     rgb = None
     heads = None
     text_support = None
@@ -341,17 +341,27 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
                 outside &= ~glyphs
                 restored = True
         if outside.any():
-            if np.count_nonzero(outside & review_dark) >= 8:
+            is_ink = np.count_nonzero(outside & review_dark) >= 8
+            non_white = np.count_nonzero(outside & (review_dark | (gray[y0:y1, x0:x1] < 235)))
+            if is_ink:
                 ink_clipped.append(rid)
+                review_clipped.append(rid)
+            elif non_white >= 8:
+                review_clipped.append(rid)
+            else:
+                margin_clipped.append(rid)
             clipped[rid]=int(outside.sum());target[outside]=0
     if clipped or restored:
         Image.fromarray(overlay,'RGBA').save(overlay_path, compress_level=3)
     if clipped:
-        clipped_set=set(clipped)
         result['geometry_clipped']=clipped
+    if review_clipped:
+        review_set=set(review_clipped)
         if 'applied' in result:
-            result['applied']=[rid for rid in result['applied'] if rid not in clipped_set]
-        result['review_ids']=list(dict.fromkeys(result.get('review_ids',[])+list(clipped)))
+            result['applied']=[rid for rid in result['applied'] if rid not in review_set]
+        result['review_ids']=list(dict.fromkeys(result.get('review_ids',[])+review_clipped))
+    if margin_clipped:
+        result['margin_clipped_ids']=margin_clipped
     if ink_clipped:
         result['ink_clipped_ids'] = ink_clipped
     return shapes

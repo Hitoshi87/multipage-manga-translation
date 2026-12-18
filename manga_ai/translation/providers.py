@@ -64,17 +64,29 @@ def collect_request_keys(request=None, project_path=None):
     return keys
 
 
+_ROUTING_TAGS = re.compile(r':(?:free|beta|extended|nitro|floor|online|exacto|thinking)$', re.I)
+_SNAPSHOT_SUFFIX = re.compile(
+    r'^(?:20\d{2}[-.]?\d{2}[-.]?\d{2}|\d{3,4}|latest|preview(?:-\d{2,4}(?:-\d{2})?)?|exp(?:-\d{2,4})?)$', re.I)
+
+
+def _normalize_model_id(name):
+    text = str(name).strip().casefold()
+    if '/' in text:
+        text = text.rsplit('/', 1)[-1]
+    return _ROUTING_TAGS.sub('', text)
+
+
 def models_match(requested, returned):
-    """Check whether gateway-returned model matches requested (allowing vendor prefix stripping)."""
+    """Check whether gateway-returned model matches requested (vendor prefix & date-snapshot safe)."""
     if not returned or not requested:
         return True
-    req = str(requested).strip()
-    ret = str(returned).strip()
+    req = _normalize_model_id(requested)
+    ret = _normalize_model_id(returned)
     if req == ret:
         return True
-    if '/' in req and req.rsplit('/', 1)[-1] == ret:
+    if ret.startswith(req + '-') and _SNAPSHOT_SUFFIX.fullmatch(ret[len(req) + 1:]):
         return True
-    if '/' in ret and ret.rsplit('/', 1)[-1] == req:
+    if req.startswith(ret + '-') and _SNAPSHOT_SUFFIX.fullmatch(req[len(ret) + 1:]):
         return True
     return False
 
@@ -252,11 +264,8 @@ def openai_compatible(profile, system, payload):
             if choice.get('finish_reason') not in _STOP_FINISH_REASONS:
                 raise ProviderResponseError('API trả kết quả chưa hoàn tất', meta)
             if not models_match(profile.get('model'), meta.get('model_returned')):
-                if attempt < retries:
-                    delay = min(2 ** attempt, 4, max(0, deadline - time.monotonic()))
-                    if delay:
-                        time.sleep(delay)
-                    continue
+                # HTTP 200 with finish_reason=stop already consumed/billed tokens;
+                # never burn extra paid retries on a deterministic model mismatch.
                 raise ProviderResponseError(
                     f"API trả sai model: yêu cầu {profile.get('model')}, nhận {meta.get('model_returned')}", meta)
             if mapping is not None:

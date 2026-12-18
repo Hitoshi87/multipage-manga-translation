@@ -258,7 +258,7 @@ def workbench(store, project, binding, request, batch):
         raw, meta = providers.openai_compatible(options, SYSTEM, payload)
         record = dict(key=key, meta=meta, raw=raw, image_sha256=hashlib.sha256(image).hexdigest())
     meta = record['meta']
-    if record['key'] != key or meta['model_returned'] not in (profile['model'], profile['model'].split('/')[-1]):
+    if record['key'] != key or not providers.models_match(profile['model'], meta['model_returned']):
         raise ValueError('Sai model hoặc dữ liệu Smart Vision.')
     results = parse(record['raw'], code, payload)
     receipt = dict(key=key, model=meta['model_returned'], image_sha256=record['image_sha256'],

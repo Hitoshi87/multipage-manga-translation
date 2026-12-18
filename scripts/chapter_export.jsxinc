@@ -58,7 +58,7 @@ var MTAChapterExport = (function () {
             var dupTok = perfOn ? MTA.perf.begin('photoshop_duplicate') : null;
             copy = s.doc.duplicate(s.doc.name.replace(/\.[^.]+$/, '') + (onlyClean ? ' — CLEAN' : ' — Typeset'));
             if (dupTok) MTA.perf.end(dupTok, { ok: true });
-            if (result.applied.length || (result.full_page && result.mask_pixels > 0)) {
+            if (result.applied.length || (result.review_ids && result.review_ids.length && result.region_layers && result.region_layers.length) || (result.full_page && result.mask_pixels > 0)) {
                 // Prefer one layer per bubble; the single page overlay is the fallback.
                 var ovTok = perfOn ? MTA.perf.begin('overlay_creation') : null;
                 var cleanLayers = 0;

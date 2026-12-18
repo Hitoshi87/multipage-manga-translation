@@ -109,6 +109,14 @@ def _storage_root(root, settings):
     return root
 
 
+def _project_rel(project, storage_root):
+    proj = Path(project).resolve()
+    base = Path(storage_root).resolve()
+    if not proj.is_relative_to(base):
+        raise ValueError('series_root phải là thư mục cha chứa project (ví dụ ".." cho cấu trúc nhiều tập)')
+    return proj.relative_to(base).as_posix()
+
+
 def _resolve_database(root, settings):
     return _resolve(_storage_root(root, settings), settings['database'])
 
@@ -260,10 +268,11 @@ def _inputs(path, settings, group, current, load_project, *, skipped=None):
     revisions = _evidence_revisions(storage_root, binding, load_project, verified_refs=verified_refs)
     local_refs = {}
     if settings.get('context_qa'):
+        project_rel = _project_rel(path, storage_root)
         for target in targets:
             row = current[target.id]
             page = binding['pages'][row['page_id']]
-            ref = source_reference(Path(path).resolve().name, row['page_id'], target.id,
+            ref = source_reference(project_rel, row['page_id'], target.id,
                                    page['ordinal'], target.position, page['source_page'])
             if ref in verified_refs:
                 local_refs[target.id] = (ref, row['source_revision'])

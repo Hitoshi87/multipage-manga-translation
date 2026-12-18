@@ -9,9 +9,15 @@ MAX_ITEMS = 8
 MAX_CHARS = 2800
 MAX_SEMANTIC_ITEMS = 24
 MAX_SEMANTIC_TARGETS = 8
-SEMANTIC_THRESHOLD = 0.78
-SEMANTIC_TOP_K = 4
-SEMANTIC_MARGIN = 0.08
+# Calibrated on intfloat/multilingual-e5-small (query:/passage:) against Vol 35:
+# flat 0.78 yields ~94% false positives because E5 cosines cluster in [0.74, 0.83].
+SEMANTIC_ABS_THRESHOLD = 0.85
+SEMANTIC_THRESHOLD = 0.815
+SEMANTIC_GAP_MEDIAN = 0.045
+SEMANTIC_RUNNER_UP_MARGIN = 0.035
+SEMANTIC_MIN_QUERY_CHARS = 8
+SEMANTIC_TOP_K = 2
+SEMANTIC_MARGIN = 0.015
 _KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
 
 
@@ -38,12 +44,9 @@ def contains(text, cue):
 def _semantic(rows, targets, *, store=None, model_id='e5-small'):
     import numpy as np
     from ..alignment_assist import encode
-    # Causal local query window: include at most 2 preceding lines inside this batch,
-    # never later lines.
-    queries = []
-    for i, target in enumerate(targets):
-        window = [targets[j].source for j in range(max(0, i - 2), i + 1) if targets[j].source]
-        queries.append(' '.join(window)[-512:])
+    # Keep each query tied to a single target so an earlier bubble's topic does
+    # not bleed onto an unrelated short reaction (e.g. "はい") or leak future lines.
+    queries = [str(target.source or '')[:512] for target in targets]
     q_vecs = encode(queries, prefix='query: ')
     passages = [' '.join(filter(None, (row['subject'], row['object'], row['value'])))[:768] for row in rows]
     cached = {}
@@ -208,9 +211,15 @@ def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=
             'omitted_targets': {key: ids for key, ids in omitted.items() if ids}}
 
 
+def _alnum_len(text):
+    return sum(1 for c in unicodedata.normalize('NFKC', str(text or '')) if c.isalnum())
+
+
 def _semantic_matches(rows, targets, eligible, scores, stats, *, store=None):
     """Score all eligible pairs in bounded local batches without increasing the prompt budget."""
-    per_target_hits = {}
+    import statistics
+    target_by_id = {t.id: t for t in targets}
+    all_target_scores = {}
     for start in range(0, len(targets), MAX_SEMANTIC_TARGETS):
         batch = targets[start:start + MAX_SEMANTIC_TARGETS]
         pending = {t.id: {key for key in eligible[t.id] if t.id not in scores.get(key, {})} for t in batch}
@@ -232,15 +241,29 @@ def _semantic_matches(rows, targets, eligible, scores, stats, *, store=None):
                     if row['id'] not in pending[target.id]:
                         continue
                     stats['semantic_pairs'] += 1
-                    score = float(matrix[i, j])
-                    if score >= SEMANTIC_THRESHOLD:
-                        per_target_hits.setdefault(target.id, []).append((score, row['id']))
+                    all_target_scores.setdefault(target.id, []).append((float(matrix[i, j]), row['id']))
     extra = {}
-    for tid, hits in per_target_hits.items():
+    for tid, hits in all_target_scores.items():
+        if not hits:
+            continue
         hits.sort(key=lambda item: (-item[0], item[1]))
-        best = hits[0][0]
-        floor = max(SEMANTIC_THRESHOLD, best - SEMANTIC_MARGIN)
-        for score, fact_id in hits[:SEMANTIC_TOP_K]:
-            if score >= floor:
-                extra.setdefault(fact_id, {})[tid] = (score, 'semantic')
+        vals = [s for s, _ in hits]
+        n = len(vals)
+        med = statistics.median(vals)
+        best = vals[0]
+        q_len = _alnum_len(target_by_id[tid].source)
+        accepted = []
+        for idx, (score, fact_id) in enumerate(hits[:SEMANTIC_TOP_K]):
+            if score >= SEMANTIC_ABS_THRESHOLD and (n < 4 or (score - med) >= SEMANTIC_GAP_MEDIAN * 0.8):
+                accepted.append((score, fact_id))
+            elif (n >= 4 and q_len >= SEMANTIC_MIN_QUERY_CHARS
+                  and score >= SEMANTIC_THRESHOLD and (score - med) >= SEMANTIC_GAP_MEDIAN):
+                if idx == 0:
+                    runner = vals[1] if n > 1 else med
+                    if (score - runner) >= SEMANTIC_RUNNER_UP_MARGIN:
+                        accepted.append((score, fact_id))
+                elif accepted and (best - score) <= SEMANTIC_MARGIN:
+                    accepted.append((score, fact_id))
+        for score, fact_id in accepted:
+            extra.setdefault(fact_id, {})[tid] = (score, 'semantic')
     return extra

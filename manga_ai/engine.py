@@ -214,11 +214,30 @@ def panel_rectangles(gray):
     return [a for a in boxes if not any(b!=a and b[2]*b[3]>a[2]*a[3] and contains(b,a) for b in boxes)]
 
 
+def _is_spread(page_size):
+    return bool(page_size and len(page_size) >= 2 and page_size[0] > page_size[1] * 1.1)
+
+
+def _sub_page_size(group, axis, page_size):
+    if not _is_spread(page_size) or len(group) < 2:
+        return None
+    mid = page_size[0] / 2.0
+    left = min(b[0] for b in group)
+    right = max(b[0] + b[2] for b in group)
+    # After a horizontal cut on a spread (e.g. below a full-width top banner),
+    # keep spread spine splitting for any band that still straddles both pages.
+    if left < mid - 4 and right > mid + 4:
+        if axis == 1 or (right - left) > page_size[1] * 1.1:
+            return page_size
+    return None
+
+
 def panel_order(boxes, rtl, *, page_size=None):
-    """Recursive gutter cuts handle a tall panel beside multiple stacked panels."""
+    """Recursive gutter cuts handle a tall panel beside multiple stacked panels and spreads."""
     if len(boxes)<2:
         return boxes
-    axes = (0, 1) if (page_size and page_size[0] > page_size[1] * 1.1) else (1, 0)
+    spread = _is_spread(page_size)
+    axes = (0, 1) if spread else (1, 0)
     for axis in axes:
         ordered=sorted(boxes,key=lambda b:b[axis]); end=ordered[0][axis]+ordered[0][axis+2]
         groups=[];group=[ordered[0]]
@@ -227,9 +246,42 @@ def panel_order(boxes, rtl, *, page_size=None):
                 groups.append(group);group=[]
             group.append(b);end=max(end,b[axis]+b[axis+2])
         groups.append(group)
+        if len(groups) > 1 and axis == 1 and spread:
+            # Keep consecutive non-spanning rows together so the recursive call
+            # splits right-page and left-page along the spine instead of interleaving rows.
+            mid = page_size[0] / 2.0
+            tol = max(6.0, page_size[0] * 0.008)
+            merged = []
+            prev_spans = None
+            for grp in groups:
+                spans = any(b[0] < mid - tol and b[0] + b[2] > mid + tol for b in grp)
+                if merged and not spans and not prev_spans:
+                    merged[-1].extend(grp)
+                else:
+                    merged.append(list(grp))
+                    prev_spans = spans
+            groups = merged
         if len(groups)>1:
             if axis==0 and rtl:groups.reverse()
-            return [b for group in groups for b in panel_order(group,rtl)]
+            return [b for grp in groups for b in panel_order(grp, rtl, page_size=_sub_page_size(grp, axis, page_size))]
+        if axis == 0 and spread:
+            # Handle tight/zero-gap spine bindings where adjacent half-page borders touch.
+            mid = page_size[0] / 2.0
+            tol = max(6.0, page_size[0] * 0.008)
+            left = [b for b in boxes if b[0] + b[2] <= mid + tol and (b[0] + b[2] / 2.0) < mid]
+            right = [b for b in boxes if b[0] >= mid - tol and (b[0] + b[2] / 2.0) >= mid]
+            if left and right and len(left) + len(right) == len(boxes):
+                halves = (right, left) if rtl else (left, right)
+                return [b for half in halves for b in panel_order(half, rtl)]
+    if spread:
+        mid = page_size[0] / 2.0
+        span = [b for b in boxes if b[2] > page_size[0] * 0.60]
+        if not span:
+            left = [b for b in boxes if (b[0] + b[2] / 2.0) < mid]
+            right = [b for b in boxes if (b[0] + b[2] / 2.0) >= mid]
+            if left and right:
+                halves = (right, left) if rtl else (left, right)
+                return [b for half in halves for b in panel_order(half, rtl)]
     return sorted(boxes,key=lambda b:(b[1],-(b[0]+b[2]) if rtl else b[0]))
 
 
@@ -290,6 +342,18 @@ def reading_order(regions, rtl, panels=None, panels_sorted=False, *, page_size=N
                     return (dx * dx + dy * dy, pw * ph)
                 buckets[min(range(len(ordered_panels)), key=lambda i: _dist(ordered_panels[i]))].append(r)
         return [r for group in buckets for r in reading_order(group,rtl)]
+    if _is_spread(page_size) and len(regions) >= 2:
+        # Without panels on a double-page spread, split along the center spine
+        # so rows do not interleave right-page and left-page dialogue.
+        mid = page_size[0] / 2.0
+        tol = max(10.0, page_size[0] * 0.01)
+        crossing = any(r['box'][0] < mid - tol and r['box'][0] + r['box'][2] > mid + tol for r in regions)
+        if not crossing:
+            left = [r for r in regions if (r['box'][0] + r['box'][2] / 2.0) < mid]
+            right = [r for r in regions if (r['box'][0] + r['box'][2] / 2.0) >= mid]
+            if left and right:
+                halves = (right, left) if rtl else (left, right)
+                return [r for half in halves for r in reading_order(half, rtl)]
     """Group vertically overlapping bubbles into rows, then sort within each row."""
     rows = []
     for region in sorted(regions, key=lambda r: (r["box"][1], -(r["box"][0] + r["box"][2]) if rtl else r["box"][0])):
@@ -902,12 +966,12 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
     if highres is None or layout != 'koharu' or not highres['panel']:
         panels=[project_box(box,analysis_size,original_size) for box in panels]
     else:
-        panels=panel_order(panels, rtl)
+        panels=panel_order(panels, rtl, page_size=original_size)
     if highres is not None:
         extra = koharu_highres.extra_regions(highres, regions, original_size)
         extra_text_count += len(extra)
         regions.extend(extra)
-        regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl)
+        regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl, page_size=original_size)
     for index, region in enumerate(regions, 1):
         region['id'] = f'B{index:03d}'
     if highres is not None:

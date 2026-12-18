@@ -18,6 +18,7 @@ PERMANENT = ('Chưa có API key', 'API HTTP 4', 'Nguồn đã thay đổi', 'Ngu
              'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn',
              'Không tìm thấy', 'Thiếu Series Memory')
 SYSTEMIC = ('Chưa có API key', 'API HTTP 401', 'API HTTP 403', 'Đã hủy',
+            'API trả sai model', 'Local model response does not identify',
             'API upstream temporarily unavailable', 'Upstream temporarily unavailable, please retry.')
 
 

@@ -49,7 +49,7 @@ def _register(project, binding, request, root):
     track = Position(request['volume'], request['chapter'], 0)
     if not track.volume or not track.chapter:
         raise ValueError('Volume và chương phải từ 1 trở lên')
-    root_project = project.relative_to(root).as_posix()
+    root_project = context._project_rel(project, root)
     state = service.load(project)
     from ..feedback_importer import _infer_volume
     known_volume = _infer_volume(project, state)
@@ -389,7 +389,7 @@ def dispatch(request):
                 issues = store.integrity_issues(store.db)
                 return {'revision': store.revision, 'ok': not issues, 'issues': issues or ['ok']}
         if action == 'sources':
-            return _candidates(root, binding, request.get('source_project') or project.name, request['page_id'])
+            return _candidates(root, binding, request.get('source_project') or context._project_rel(project, root), request['page_id'])
         if action == 'roles':
             if request.get('prescan_revision') is not None and request['prescan_revision'] != store.revision:
                 raise ValueError('Series Memory đã đổi; chạy lại pre-scan')
@@ -398,7 +398,7 @@ def dispatch(request):
             return _prescan(store, project, root, binding, request)
         if action in ('learning_preview', 'learning_propose'):
             from .chapter_learning import workbench
-            return workbench(store, project, binding_path, binding, request)
+            return workbench(store, project, binding_path, binding, request, storage_root=root)
         if action in ('smart_preview', 'smart_roles'):
             from . import smart_vision, visual_roles
             batch = visual_roles.workbench(store, project, binding, dict(request, action='visual_prescan', warm=False))
@@ -431,5 +431,5 @@ def dispatch(request):
             from .chapter_learning import extract_chapter_memory
             return extract_chapter_memory(project, binding_path, request['page_id'],
                                           include_accepted=request.get('include_accepted', True),
-                                          cancel=request.get('cancel'))
+                                          cancel=request.get('cancel'), storage_root=root)
     raise ValueError('Thao tác Series Memory không hợp lệ')

@@ -373,7 +373,7 @@ def review(request):
         record = dict(key=key, image_sha256=sha, raw=raw, meta=meta)
     meta = record['meta']
     if (record['key'] != key or record['image_sha256'] != sha or
-            meta['model_returned'] not in (profile['model'], profile['model'].split('/')[-1])):
+            not providers.models_match(profile['model'], meta['model_returned'])):
         raise ValueError('Sai model hoặc ảnh Visual QA.')
     issues = parse(record['raw'], code, rows)
     if not info['cached']:

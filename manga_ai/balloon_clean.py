@@ -35,7 +35,7 @@ def page_evidence(rgb, *, remember=False):
     evidence = (ctd_mask(rgb), detect_text(rgb), detect_heads(rgb))
     if remember:
         _PAGE_EVIDENCE[key] = evidence
-        if len(_PAGE_EVIDENCE) > 6:
+        if len(_PAGE_EVIDENCE) > 4:
             _PAGE_EVIDENCE.popitem(last=False)
     return evidence
 
@@ -67,7 +67,7 @@ def supported_mask(rgb, region, text_mask, detections, heads):
         refined = complete_glyphs(rgb, text_mask, detections)
         enclosed_full = enclosed_text_support(rgb, detections) if heads else None
         _REFINED_CACHE[rc_key] = (rgb, text_mask, detections, refined, enclosed_full)
-        if len(_REFINED_CACHE) > 4:
+        if len(_REFINED_CACHE) > 2:
             _REFINED_CACHE.popitem(last=False)
     target=(refined[y:y+h,x:x+w]>0)&(support>0)
     if target.sum()<8:return None

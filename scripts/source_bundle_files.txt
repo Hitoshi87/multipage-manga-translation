@@ -293,6 +293,7 @@ tests/test_model_downloads.py
 tests/test_model_preview.py
 tests/test_name_replacements.js
 tests/test_native_smoke.js
+tests/test_p0_v7_regressions.py
 tests/test_p1_jsx_perf.js
 tests/test_p1_perf_trace.py
 tests/test_p2_feedback_importer.py
