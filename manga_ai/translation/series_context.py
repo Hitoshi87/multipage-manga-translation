@@ -18,9 +18,9 @@ GUIDANCE = ('Use these approved facts only for their target IDs and only as cont
             'A listed name is a spelling, not an assignment of speaker. '
             'Keep source meaning. Do not add story facts to the dialogue.')
 UNAVAILABLE = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
-MAX_FACTS = 12
-MAX_CHARS = 2400
-BINDING_LIMIT = 2_000_000
+MAX_FACTS = 20
+MAX_CHARS = 4800
+BINDING_LIMIT = 20_000_000
 
 
 def _relative_path(name):
@@ -37,7 +37,8 @@ def validate_setting(value):
     if value is False:
         return
     required = {'binding', 'database'}
-    options = {'story_mode', 'context_qa', 'require_context', 'repair_context', 'utterance_context', 'turn_review'}
+    options = {'story_mode', 'context_qa', 'require_context', 'repair_context', 'utterance_context',
+               'turn_review', 'allow_unverified_context', 'series_root'}
     if not isinstance(value, dict) or not required <= value.keys() <= required | options:
         raise ValueError('Series Memory requires a project-relative binding and database')
     if type(value.get('context_qa', False)) is not bool:
@@ -57,6 +58,12 @@ def validate_setting(value):
     if type(value.get('turn_review', False)) is not bool or (
             value.get('turn_review') and not value.get('utterance_context')):
         raise ValueError('QA v7.4 cần bật ngữ cảnh v7.3')
+    if type(value.get('allow_unverified_context', False)) is not bool:
+        raise ValueError('Invalid allow_unverified_context setting')
+    if 'series_root' in value:
+        sr = value['series_root']
+        if not isinstance(sr, str) or not sr.strip() or Path(sr).name.casefold() == 'key.json':
+            raise ValueError('Invalid Series Memory series_root')
     for key in required:
         _relative_path(value[key])
 
@@ -91,6 +98,23 @@ def _resolve(root, name):
     return location
 
 
+def _storage_root(root, settings):
+    sr = settings.get('series_root') if isinstance(settings, dict) else None
+    if sr:
+        base = Path(sr)
+        resolved = (base if base.is_absolute() else (root / base)).resolve()
+        if resolved.name.casefold() == 'key.json':
+            raise ValueError('Invalid Series Memory series_root')
+        return resolved
+    return root
+
+
+def _resolve_database(root, settings):
+    return _resolve(_storage_root(root, settings), settings['database'])
+
+
+def _resolve_binding(root, settings):
+    return _resolve(_storage_root(root, settings), settings['binding'])
 def _object(pairs):
     result = {}
     for key, value in pairs:
@@ -144,7 +168,7 @@ def _source_entry(root, entry):
 def _evidence_revisions(root, binding, load_project, *, verified_only=False, verified_refs=None):
     from ..feedback_importer import _infer_volume, current_semantic_approvals
     from .chapter_learning import evidence_stamp
-    protected = protected_pages()
+    protected = protected_pages(series=binding.get('series'))
     projects = {}
     approvals = {}
     needs_feedback = {s.get('project') for s in binding['sources'].values() if isinstance(s, dict) and 'learning' in s}
@@ -203,13 +227,16 @@ def _confirmed(segment, field, *, scope=None):
     return ''
 
 
-def _targets(group, current, binding, *, scope=None):
+def _targets(group, current, binding, *, scope=None, skipped=None):
     for segment in group['targets']:
         live = current[segment['id']]
         page = binding['pages'][live['page_id']]
         if (page['revisions'][live['id']] != live['source_revision']
                 or page['ordinal'] != live['page_ordinal'] or is_sentinel(live.get('jp'))
                 or live['source_revision'] != revision(live['jp'])):
+            if skipped is not None:
+                skipped.append({'target_id': live['id'], 'reason': 'stale_target_binding'})
+                continue
             raise MemoryConflict('Series Memory target binding is stale')
         position = Position(*page['position'])
         locator = _page_locator(position, page['source_page'])
@@ -217,17 +244,20 @@ def _targets(group, current, binding, *, scope=None):
                      _confirmed(live, 'speaker', scope=scope), _confirmed(live, 'addressee', scope=scope))
 
 
-def _inputs(path, settings, group, current, load_project):
+def _inputs(path, settings, group, current, load_project, *, skipped=None):
     root = Path(path).resolve().parent
     validate_setting(settings)
-    binding, binding_digest = _binding(_resolve(root, settings['binding']))
-    database_path = _resolve(root, settings['database'])
+    storage_root = _storage_root(root, settings)
+    binding, binding_digest = _binding(_resolve_binding(root, settings))
+    database_path = _resolve_database(root, settings)
     scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
-    targets = list(_targets(group, current, binding, scope=scope if settings.get('context_qa') else None))
+    targets = list(_targets(group, current, binding, scope=scope if settings.get('context_qa') else None, skipped=skipped))
+    if not targets:
+        raise MemoryConflict('Series Memory target binding is stale')
     if any(right.position < left.position for left, right in zip(targets, targets[1:])):
         raise ValueError('Series Memory page order conflicts with project order')
     verified_refs = set()
-    revisions = _evidence_revisions(root, binding, load_project, verified_refs=verified_refs)
+    revisions = _evidence_revisions(storage_root, binding, load_project, verified_refs=verified_refs)
     local_refs = {}
     if settings.get('context_qa'):
         for target in targets:
@@ -258,17 +288,20 @@ def _exclude_legacy_names(result):
 
 def snapshot(path, settings, group, current, load_project, *, explain=False):
     """Return no memory on invalid or unavailable configuration, with an audit status."""
+    skipped_targets = []
     try:
         database_path, scope, targets, revisions, binding_digest, verified_refs, local_refs, binding = _inputs(
-            path, settings, group, current, load_project)
+            path, settings, group, current, load_project, skipped=skipped_targets)
         story = settings.get('story_mode', 'off') != 'off'
         enhanced = settings.get('context_qa', False)
         with SeriesMemory(database_path) as store:
             result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain,
                                     story=story, verified_story_refs=verified_refs, prioritize=enhanced,
                                     local_refs=local_refs, prioritize_roles=settings.get('utterance_context', False))
+        if skipped_targets:
+            result['skipped_targets'] = skipped_targets
         if enhanced:
-            protected = protected_pages()
+            protected = protected_pages(series=scope.series)
             eligible = not any(is_held_out(protected, t.position.volume, t.page_id) for t in targets)
             if eligible and settings.get('utterance_context'):
                 from .utterance import timeline
@@ -283,6 +316,13 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
                     if isinstance(record, dict) and record.get('candidate') and field not in result['roles'][target.id]:
                         result['omitted'].append({'target_ids': [target.id], 'item': field,
                                                   'reason': 'role_unverified_or_out_of_scope'})
+            for ctx in group.get('context', []):
+                live_ctx = current.get(ctx['id'])
+                if live_ctx and ctx['id'] not in result['roles']:
+                    ctx_roles = {field: val for field in ('speaker', 'addressee')
+                                 for val in [_confirmed(live_ctx, field, scope=scope)] if eligible and val}
+                    if ctx_roles:
+                        result['roles'][ctx['id']] = ctx_roles
         if story:
             result['story_targets'] = targets
         from .prompts import is_chef
@@ -298,7 +338,7 @@ def suggest_terms(path, settings, group, current, load_project):
     if not settings:
         return {'status': 'memory_off', 'candidates': []}
     database, scope, targets, revisions, _, _, _, _ = _inputs(path, settings, group, current, load_project)
-    protected = protected_pages()
+    protected = protected_pages(series=scope.series)
     if not targets or any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
         return {'status': 'not_eligible', 'candidates': []}
     first = targets[0]
@@ -311,11 +351,12 @@ def suggest_terms(path, settings, group, current, load_project):
     if not rows:
         return {'status': 'no_candidates', 'revision': revision, 'candidates': []}
     from ..alignment_assist import encode
-    vectors = encode([first.source, *(row['subject'] for row in rows)])
-    ranked = sorted(zip(vectors[1:] @ vectors[0], rows), key=lambda pair: (-pair[0], pair[1]['id']))
+    q_vec = encode([first.source], prefix='query: ')[0]
+    p_vecs = encode([row['subject'] for row in rows], prefix='passage: ')
+    ranked = sorted(zip(p_vecs @ q_vec, rows), key=lambda pair: (-pair[0], pair[1]['id']))
     return {'status': 'review_only', 'revision': revision, 'target_id': first.id, 'target_ocr': first.source,
             'candidates': [{**{key: row[key] for key in ('id', 'subject', 'value', 'source_revision', 'page_id')},
-                            'score': round(float(score), 4)} for score, row in ranked[:5] if score >= .85]}
+                            'score': round(float(score), 4)} for score, row in ranked[:5] if score >= .78]}
 
 
 def add_context(payload, facts, fits, *, prioritize=False, compact_ids=None):
@@ -342,17 +383,31 @@ def add_context(payload, facts, fits, *, prioritize=False, compact_ids=None):
         payload['series_memory'] = context
 
 
+def snapshot_content_key(snap):
+    """Compare only the facts/roles/story relevant to this group, ignoring unrelated DB revisions."""
+    out = {}
+    for k, v in snap.items():
+        if k == 'revision':
+            continue
+        if k == 'story_targets' and isinstance(v, list):
+            out[k] = [[t.id, t.position.key(), t.page_id, t.source, t.speaker, t.addressee] for t in v]
+        else:
+            out[k] = v
+    return out
+
+
 @contextmanager
 def publish(path, settings, initial, group, current, load_project):
     """Check source projects under nonblocking locks, then serialize SQLite edits."""
     project = Path(path).resolve()
     root = project.parent
-    binding, digest = _binding(_resolve(root, settings['binding']))
+    storage_root = _storage_root(root, settings)
+    binding, digest = _binding(_resolve_binding(root, settings))
     if digest != initial[1]:
         raise MemoryConflict('Series Memory evidence or context changed while translating')
     origins = set()
     for reference in initial[2]:
-        origin, _, expected = _source_entry(root, binding['sources'][reference])
+        origin, _, expected = _source_entry(storage_root, binding['sources'][reference])
         if reference != expected:
             raise MemoryConflict('Series Memory evidence location changed while translating')
         if origin != project:
@@ -363,11 +418,12 @@ def publish(path, settings, initial, group, current, load_project):
                 stack.enter_context(project_lock(origin, timeout=0))
         except TimeoutError as exc:
             raise MemoryConflict('Series Memory source project is being edited; retry the group') from exc
-        latest = snapshot(path, settings, group, current, load_project)
-        if latest != initial:
-            raise MemoryConflict('Series Memory evidence or context changed while translating')
-        with SeriesMemory(_resolve(root, settings['database'])) as store:
-            with store.guard(initial[0]['revision']):
+        with SeriesMemory(_resolve_database(root, settings)) as store:
+            with store.transaction(write=True):
+                latest = snapshot(path, settings, group, current, load_project)
+                if (latest is None or latest[1] != initial[1] or latest[2] != initial[2]
+                        or snapshot_content_key(latest[0]) != snapshot_content_key(initial[0])):
+                    raise MemoryConflict('Series Memory evidence or context changed while translating')
                 yield
 
 

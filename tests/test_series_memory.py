@@ -6,11 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from manga_ai.held_out import protected_pages
-from manga_ai.translation.series_memory import Evidence, Fact, MemoryConflict, Position, SeriesMemory
+from manga_ai.translation.series_memory import Evidence, Fact, MemoryConflict, Position, SCHEMA_VERSION, SeriesMemory
 
 
-def evidence(*, evidence_id='e1', edition='ja', page_id='001', volume=1):
-    return Evidence(evidence_id, 'fixture', edition, Position(volume, 1, 1), page_id,
+def evidence(*, evidence_id='e1', series='fixture', edition='ja', page_id='001', volume=1):
+    return Evidence(evidence_id, series, edition, Position(volume, 1, 1), page_id,
                     'ocr-r1', 'order-r1', 'synthetic-page')
 
 
@@ -48,9 +48,13 @@ class SeriesMemoryTest(unittest.TestCase):
 
     def test_held_out_evidence_is_rejected(self):
         volume, pages = next(iter(protected_pages().items()))
+        page_id = sorted(pages)[0]
         with self.assertRaisesRegex(ValueError, 'Held-out'):
-            self.memory.add_evidence(evidence(volume=int(volume), page_id=sorted(pages)[0]),
+            self.memory.add_evidence(evidence(series='The Chef', volume=int(volume), page_id=page_id),
                                      **self.change('held-out'))
+        # Other manga series are not blocked by The Chef's frozen evaluation split.
+        self.memory.add_evidence(evidence(series='Other Manga', volume=int(volume), page_id=page_id),
+                                 **self.change('other-series'))
 
     def test_backup_restore_changes_identity_and_preserves_provenance(self):
         self.memory.add_evidence(evidence(), **self.change('source'))
@@ -185,7 +189,7 @@ os._exit(27)
         self.assertEqual(old_path.read_bytes(), original_bytes)
         with SeriesMemory(restored_path) as restored:
             self.assertNotEqual(restored.revision, old_revision)
-            self.assertEqual(restored.db.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(restored.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(restored.db.execute('SELECT COUNT(*) FROM retrievals').fetchone()[0], 0)
 
     def test_corrupt_backup_does_not_create_recovery_destination(self):

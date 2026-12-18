@@ -12,7 +12,7 @@ class UtteranceTests(unittest.TestCase):
     def test_memory_budget_measures_short_wire_ids_without_mutating_local_ids(self):
         from manga_ai.translation.transport_ids import compact, fact_chars
         ids = ['seg_' + str(i).zfill(32) for i in range(16)]
-        facts = [dict(kind='role', subject=f'p{i}', target_ids=ids, value='Chủ quán') for i in range(4)]
+        facts = [dict(kind='role', subject=f'p{i}', target_ids=ids, value='Chủ quán') for i in range(8)]
         payload = dict(segments=[dict(id=k) for k in ids], task=dict(target_ids=ids))
         legacy = dict(payload)
         series_context.add_context(legacy, facts, lambda p: True)

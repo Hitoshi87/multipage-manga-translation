@@ -20,17 +20,20 @@ def runtime():
         f=ROOT/name
         if not f.is_file() or sha256_file(f)!=digest:
             raise RuntimeError('Thiếu model đối chiếu E5; chạy scripts/setup_assist_models.py')
-    tok=Tokenizer.from_file(str(ROOT/'tokenizer.json'));tok.enable_truncation(max_length=256);tok.enable_padding()
-    opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
-    opts.enable_cpu_mem_arena=False;opts.enable_mem_pattern=False
+    tok=Tokenizer.from_file(str(ROOT/'tokenizer.json'));tok.enable_truncation(max_length=512);tok.enable_padding()
+    opts=ort.SessionOptions()
+    from .hardware import configure_worker_session_options
+    configure_worker_session_options(opts)
     net=ort.InferenceSession(str(ROOT/'model_qint8_avx512_vnni.onnx'),sess_options=opts,providers=['CPUExecutionProvider'])
     return tok,net
 
 
-def encode(texts):
+def encode(texts, *, prefix='query: '):
+    if not texts:
+        return np.zeros((0, 384), dtype=np.float32)
     tok,net=runtime();all_vectors=[]
     for offset in range(0,len(texts),16):
-        batch=tok.encode_batch(['query: '+t for t in texts[offset:offset+16]])
+        batch=tok.encode_batch([prefix + t for t in texts[offset:offset+16]])
         feeds={'input_ids':np.asarray([x.ids for x in batch],np.int64),
                'attention_mask':np.asarray([x.attention_mask for x in batch],np.int64),
                'token_type_ids':np.asarray([x.type_ids for x in batch],np.int64)}
@@ -38,7 +41,7 @@ def encode(texts):
         vec=(hidden*mask).sum(axis=1)/np.maximum(mask.sum(axis=1),1)
         vec/=np.maximum(np.linalg.norm(vec,axis=1,keepdims=True),1e-12)
         all_vectors.extend(vec)
-    return np.asarray(all_vectors)
+    return np.asarray(all_vectors, dtype=np.float32)
 
 
 def suggest(manifest_path, translations, cancel=None):

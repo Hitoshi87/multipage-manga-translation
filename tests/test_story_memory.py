@@ -51,10 +51,10 @@ class StoryRetrievalTest(unittest.TestCase):
         payload = {'series_memory': {'facts': [dict(kind='alias', subject='A', object='味沢', value='Ajisawa',
                                                     target_ids=['a'])]}}
         rows = [dict(id=str(i), kind='event', subject='A', object=str(i), value='Đầu bếp',
-                     valid_from=pos.key(), valid_until=None, known_from=pos.key(), sources=[]) for i in range(5)]
+                     valid_from=pos.key(), valid_until=None, known_from=pos.key(), sources=[]) for i in range(9)]
         rows.append(dict(rows[0], id='last', subject='港町'))
         report = story_retrieval.add(payload, rows, targets, lambda _: True)
-        self.assertEqual(report['selected'], 4)
+        self.assertEqual(report['selected'], story_retrieval.MAX_ITEMS)
         self.assertIn('last', report['evidence'])
         self.assertEqual(report['evidence']['0']['reasons'], {'a': 'approved_name'})
         self.assertEqual(len(report['omitted_by_budget']), 2)
@@ -742,6 +742,7 @@ class StoryMemoryTest(unittest.TestCase):
             self.roles(chapter, scan['rows'][0], 'ren', 'mio', prescan_revision=scan['revision'])
 
     def test_held_out_target_never_enters_prescan_or_story_retrieval(self):
+        from manga_ai import held_out
         volume, pages = next(iter(protected_pages().items()))
         protected = sorted(pages)[0]
         chapter = self.chapter('heldout_fixture', int(volume), 1, ['蓮：美緒、灯台で星図を見よう。'],
@@ -753,14 +754,15 @@ class StoryMemoryTest(unittest.TestCase):
         service.save(chapter, state)
         result = service.index_page(chapter, manifest, protected, 1)['data']
         service.edit_source(chapter, result['segments'][0]['id'], result['segments'][0]['jp'], verified=True)
-        self.register(chapter, import_from=self.first)
-        scan = self.memory(chapter, 'prescan')
-        self.assertEqual(scan['rows'], [])
-        with patch('manga_ai.translation.story_retrieval._semantic') as rank:
-            view = self.preview(chapter, self.prepare(chapter, 'semantic'))
-        rank.assert_not_called()
-        self.assertNotIn('series_memory', view['payload'])
-        self.assertNotIn('story_rag', view['payload'])
+        with patch.object(held_out, '_DEFAULT_SPLIT_SERIES', held_out._DEFAULT_SPLIT_SERIES | {'synthetic'}):
+            self.register(chapter, import_from=self.first)
+            scan = self.memory(chapter, 'prescan')
+            self.assertEqual(scan['rows'], [])
+            with patch('manga_ai.translation.story_retrieval._semantic') as rank:
+                view = self.preview(chapter, self.prepare(chapter, 'semantic'))
+            rank.assert_not_called()
+            self.assertNotIn('series_memory', view['payload'])
+            self.assertNotIn('story_rag', view['payload'])
 
     def test_legacy_matcher_cannot_follow_new_story_cue(self):
         from manga_ai.translation.series_memory import Position, SeriesMemory, Target

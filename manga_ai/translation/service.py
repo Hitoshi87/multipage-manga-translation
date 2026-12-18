@@ -1396,7 +1396,7 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
         if memory_snapshot is not None and memory_settings.get('context_qa'):
             memory = memory_snapshot[0]
             for segment in payload['segments']:
-                for field, identity in memory['roles'][segment['id']].items():
+                for field, identity in (memory['roles'].get(segment['id']) or {}).items():
                     segment[field] = {'status': 'confirmed', 'id': identity}
             for ctx in payload.get('context_only', []):
                 for field, identity in (memory['roles'].get(ctx['id']) or {}).items():
@@ -1421,8 +1421,20 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
             series_context.add_context(payload, memory['facts'], fits)
         if 'story' in memory:
             from .story_retrieval import add
+            use_semantic = memory_settings.get('story_mode') == 'semantic'
+            if use_semantic:
+                from .series_context import _resolve_database
+                from .series_memory import SeriesMemory
+                try:
+                    with SeriesMemory(_resolve_database(Path(path).resolve().parent, memory_settings)) as store:
+                        return add(payload, memory['story'], memory['story_targets'], fits,
+                                   semantic=True,
+                                   cuts=memory.get('cuts') if scoped_turns else None,
+                                   compact_ids=compact_ids, store=store)
+                except OSError:
+                    pass
             return add(payload, memory['story'], memory['story_targets'], fits,
-                       semantic=memory_settings.get('story_mode') == 'semantic',
+                       semantic=use_semantic,
                        cuts=memory.get('cuts') if scoped_turns else None,
                        compact_ids=compact_ids)
     if scoped_turns and memory_snapshot:
@@ -1671,8 +1683,9 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                     signature['selected_provider'] = [call_profile['provider_kind'], call_profile['base_url'],
                                                       call_profile['model']]
                 if memory_snapshot is not None:
+                    from .series_context import snapshot_content_key
                     snapshot, binding_digest, evidence_revisions = memory_snapshot
-                    signature['series_memory_revision'] = [snapshot['revision'], binding_digest, evidence_revisions]
+                    signature['series_memory_revision'] = [digest(snapshot_content_key(snapshot)), binding_digest, evidence_revisions]
                 draft_signature = digest(signature)
                 cached=cached_draft(path,run,group,draft_signature)
             if cached:

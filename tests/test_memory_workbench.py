@@ -138,9 +138,13 @@ class MemoryWorkbenchTests(unittest.TestCase):
 
             approve_term(first, '航路灯')
             approve_term(later, '未公開')
-            with patch('manga_ai.alignment_assist.encode', return_value=np.array([[1.0, 0.0], [1.0, 0.0]])) as encode:
+            with patch('manga_ai.alignment_assist.encode',
+                       side_effect=lambda texts, prefix='query: ': np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (len(texts), 1))) as encode:
                 view = dispatch({'operation': 'translation_preview_group', 'project': str(project),
                                  'run_id': run['id'], 'group_id': group['id'], 'semantic_terms': True})
-            encode.assert_called_once_with(['灯台', '航路灯'])
+            self.assertEqual([(c.args, c.kwargs) for c in encode.call_args_list], [
+                ((['灯台'],), {'prefix': 'query: '}),
+                ((['航路灯'],), {'prefix': 'passage: '}),
+            ])
             self.assertEqual(view['semantic_terms']['candidates'][0]['subject'], '航路灯')
             self.assertEqual(view['payload'], preview['payload'])

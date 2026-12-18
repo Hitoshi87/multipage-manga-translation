@@ -19,7 +19,12 @@ FACT_TYPES = frozenset({
 APPROVAL_TRANSITIONS = {'approved': 'proposed', 'rejected': 'proposed', 'revoked': 'approved'}
 STORY_KINDS = frozenset({'scene', 'chapter_summary', 'event'})
 NAME_KINDS = frozenset({'character', 'alias'})
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
+
+
+def _norm_jp(text):
+    return ''.join(unicodedata.normalize('NFKC', str(text or '')).split()).translate(_KATA_TO_HIRA).casefold()
 
 
 def _text(value, *, limit=1024):
@@ -33,14 +38,16 @@ class Position:
     volume: int
     chapter: int
     page: int
+    order: int = 0
 
     def __post_init__(self):
         if any(type(part) is not int or not 0 <= part < 10**9 for part in
-               (self.volume, self.chapter, self.page)):
+               (self.volume, self.chapter, self.page, self.order)):
             raise ValueError('Invalid story position')
 
     def key(self):
-        return f'{self.volume:09d}:{self.chapter:09d}:{self.page:09d}'
+        base = f'{self.volume:09d}:{self.chapter:09d}:{self.page:09d}'
+        return base if not self.order else f'{base}:{self.order:06d}'
 
 
 @dataclass(frozen=True)
@@ -96,20 +103,48 @@ class MemoryConflict(ValueError):
 class SeriesMemory:
     def __init__(self, path, *, create=False):
         self.path = Path(path).resolve()
+        created = False
         if create:
             _create_private(self.path)
-        self.db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, timeout=2,
-                                 isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute('PRAGMA foreign_keys=ON')
+            created = True
         try:
+            self.db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, timeout=10,
+                                     isolation_level=None)
+        except BaseException:
+            if created:
+                self._unlink_quiet(self.path)
+            raise
+        self.db.row_factory = sqlite3.Row
+        self._fts_enabled = False
+        try:
+            self.db.execute('PRAGMA foreign_keys=ON')
+            self.db.execute('PRAGMA busy_timeout=10000')
+            try:
+                self.db.execute('PRAGMA journal_mode=WAL')
+                self.db.execute('PRAGMA synchronous=NORMAL')
+            except sqlite3.OperationalError:
+                pass
             if create:
                 self._initialize()
             self._migrate()
             self._check_schema(self.db)
+            self._fts_enabled = bool(self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='facts_fts'").fetchone())
         except BaseException:
             self.db.close()
+            if created:
+                self._unlink_quiet(self.path)
             raise
+
+    @staticmethod
+    def _unlink_quiet(path):
+        for suffix in ('', '-wal', '-shm'):
+            try:
+                p = Path(str(path) + suffix)
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
 
     def __enter__(self):
         return self
@@ -167,20 +202,62 @@ class SeriesMemory:
 
 
     def _migrate(self):
-        if self.db.execute('PRAGMA user_version').fetchone()[0] != 1:
+        version = self.db.execute('PRAGMA user_version').fetchone()[0]
+        if version == 1:
+            with self.transaction(write=True):
+                if self.db.execute('PRAGMA user_version').fetchone()[0] == 1:
+                    self.db.execute("""
+                        CREATE TABLE IF NOT EXISTS retrievals (
+                            id TEXT PRIMARY KEY, series TEXT NOT NULL, edition TEXT NOT NULL,
+                            order_revision TEXT NOT NULL, earliest TEXT NOT NULL, latest TEXT NOT NULL,
+                            revision TEXT NOT NULL, fact_ids TEXT NOT NULL,
+                            retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
+                    self.db.execute('PRAGMA user_version=2')
+            version = 2
+        if version == 2:
+            with self.transaction(write=True):
+                if self.db.execute('PRAGMA user_version').fetchone()[0] == 2:
+                    self.db.execute("""CREATE TABLE IF NOT EXISTS visual_sources (
+                        fact_id TEXT PRIMARY KEY REFERENCES facts(id), cache_key TEXT NOT NULL,
+                        image_sha256 TEXT NOT NULL, model TEXT NOT NULL)""")
+                    self.db.execute("""CREATE TABLE IF NOT EXISTS story_facts (
+                        id TEXT PRIMARY KEY REFERENCES facts(id), cue TEXT NOT NULL)""")
+                    self.db.execute("""CREATE TABLE IF NOT EXISTS story_sources (
+                        fact_id TEXT NOT NULL REFERENCES story_facts(id),
+                        evidence_id TEXT NOT NULL REFERENCES evidence(id),
+                        PRIMARY KEY (fact_id, evidence_id))""")
+                    self.db.execute("""CREATE TABLE IF NOT EXISTS embeddings (
+                        fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                        fact_revision TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        vector BLOB NOT NULL,
+                        PRIMARY KEY (fact_id, fact_revision, model_id))""")
+                    self.db.execute('CREATE INDEX IF NOT EXISTS facts_evidence ON facts (evidence_id)')
+                    self.db.execute('CREATE INDEX IF NOT EXISTS facts_status_known ON facts (status, known_from)')
+                    self.db.execute('CREATE INDEX IF NOT EXISTS facts_status_kind ON facts (status, kind)')
+                    self.db.execute('CREATE INDEX IF NOT EXISTS story_sources_evidence ON story_sources (evidence_id)')
+                    self.db.execute('CREATE INDEX IF NOT EXISTS story_sources_fact ON story_sources (fact_id)')
+                    try:
+                        self.db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                            fact_id UNINDEXED, subject, object, value, tokenize='unicode61')""")
+                        self.db.execute('DELETE FROM facts_fts')
+                        self.db.execute("""INSERT INTO facts_fts (fact_id, subject, object, value)
+                            SELECT f.id, f.subject, COALESCE(sf.cue, f.object), f.value
+                            FROM facts f LEFT JOIN story_facts sf ON sf.id=f.id""")
+                    except sqlite3.OperationalError:
+                        pass
+                    self.db.execute('PRAGMA user_version=3')
+
+    def _sync_fts(self, fact_id):
+        if not getattr(self, '_fts_enabled', False):
             return
-        with self.transaction(write=True):
-            if self.db.execute('PRAGMA user_version').fetchone()[0] != 1:
-                return
-            self.db.execute("""
-                CREATE TABLE retrievals (
-                    id TEXT PRIMARY KEY, series TEXT NOT NULL, edition TEXT NOT NULL,
-                    order_revision TEXT NOT NULL, earliest TEXT NOT NULL, latest TEXT NOT NULL,
-                    revision TEXT NOT NULL, fact_ids TEXT NOT NULL,
-                    retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            self.db.execute('PRAGMA user_version=2')
+        self.db.execute('DELETE FROM facts_fts WHERE fact_id=?', (fact_id,))
+        self.db.execute("""INSERT INTO facts_fts (fact_id, subject, object, value)
+            SELECT f.id, f.subject, COALESCE(sf.cue, f.object), f.value
+            FROM facts f LEFT JOIN story_facts sf ON sf.id=f.id WHERE f.id=?""", (fact_id,))
 
     @property
     def revision(self):
@@ -191,9 +268,14 @@ class SeriesMemory:
         self.db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         try:
             yield
-            self.db.execute('COMMIT')
+            if self.db.in_transaction:
+                self.db.execute('COMMIT')
         except BaseException:
-            self.db.execute('ROLLBACK')
+            if self.db.in_transaction:
+                try:
+                    self.db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
             raise
 
     @contextmanager
@@ -223,7 +305,7 @@ class SeriesMemory:
             return revision
 
     def add_evidence(self, evidence, **change):
-        if is_held_out(protected_pages(), evidence.position.volume, evidence.page_id):
+        if is_held_out(protected_pages(series=evidence.series), evidence.position.volume, evidence.page_id):
             raise ValueError('Held-out pages cannot enter Series Memory')
         fields = (evidence.id, evidence.series, evidence.edition, evidence.position.key(),
                   evidence.page_id, evidence.source_revision, evidence.order_revision,
@@ -283,6 +365,7 @@ class SeriesMemory:
                     if not item or tuple(item)[:3] != tuple(primary) or not item['active'] or item['position'] > fields[6]:
                         raise MemoryConflict('Story fact requires live evidence within its scope and known-from')
                     self.db.execute('INSERT INTO story_sources VALUES (?,?)', (fact.id, identifier))
+            self._sync_fts(fact.id)
 
         return self._change('propose', history, apply=apply, **change)
 
@@ -304,6 +387,7 @@ class SeriesMemory:
             )
             if result.rowcount != 1:
                 raise MemoryConflict('Proposal cannot be edited at this evidence revision')
+            self._sync_fts(fact_id)
 
         return self._change('revise_proposal', (fact_id, *fields), apply=apply, **change)
 
@@ -323,6 +407,31 @@ class SeriesMemory:
                 raise MemoryConflict('Fact decision no longer applies')
 
         return self._change('decision', (fact_id, status), apply=apply, **change)
+
+    def decide_batch(self, decisions, *, operation_id, actor, expected_revision):
+        """Atomically approve, reject, or revoke multiple facts in one revision."""
+        if not decisions or not isinstance(decisions, list):
+            raise ValueError('Need at least one decision')
+        pairs = []
+        for item in decisions:
+            if not isinstance(item, dict) or item.get('status') not in APPROVAL_TRANSITIONS or not item.get('fact_id'):
+                raise ValueError('Invalid batch decision item')
+            pairs.append((item['fact_id'], item['status']))
+
+        def apply(revision):
+            for fact_id, status in pairs:
+                if status == 'approved' and any(not row['active'] for row in self.story_sources(fact_id)):
+                    raise MemoryConflict('Story evidence is no longer active')
+                result = self.db.execute(
+                    """UPDATE facts SET status=?,revision=? WHERE id=? AND status=?
+                       AND evidence_id IN (SELECT id FROM evidence WHERE active=1)""",
+                    (status, revision, fact_id, APPROVAL_TRANSITIONS[status]),
+                )
+                if result.rowcount != 1:
+                    raise MemoryConflict('Fact decision no longer applies: ' + fact_id)
+
+        return self._change('decision_batch', pairs, operation_id=operation_id,
+                            actor=actor, expected_revision=expected_revision, apply=apply)
 
     def invalidate_evidence(self, evidence_id, source_revision, **change):
         """Invalidate derived knowledge after a source correction or withdrawal."""
@@ -364,7 +473,7 @@ class SeriesMemory:
             issues = cls.integrity_issues(previous, full=True)
             if issues:
                 raise ValueError('Series Memory backup failed integrity check: ' + issues[0])
-            if previous.execute('PRAGMA user_version').fetchone()[0] not in (1, SCHEMA_VERSION):
+            if previous.execute('PRAGMA user_version').fetchone()[0] not in (1, 2, SCHEMA_VERSION):
                 raise ValueError('Unsupported Series Memory backup schema')
             cls._copy(previous, destination)
         try:
@@ -382,20 +491,21 @@ class SeriesMemory:
             raise ValueError('Invalid Series Memory request')
         if len({target.id for target in targets}) != len(targets):
             raise ValueError('Duplicate target ID')
-        protected = protected_pages()
+        protected = protected_pages(series=scope.series)
         earliest = min(target.position for target in targets).key()
         latest = max(target.position for target in targets).key()
-        with self.transaction(write=audit_id is not None):
+        with self.transaction(write=False):
             revision = self.revision
             matches = {}
             omitted = []
             local_names = []
             narratives = []
             if not any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
-                rows = self._eligible(scope, earliest, latest, evidence_revisions, protected)
-                has_story_sources = self._has_story_sources()
+                rows = list(self._eligible(scope, earliest, latest, evidence_revisions, protected))
+                story_ids = [row['id'] for row in rows if row['kind'] in STORY_KINDS]
+                sources_by_fact = self.story_sources_batch(story_ids) if story_ids else {}
                 for row in rows:
-                    sources = self.story_sources(row['id'], exists=has_story_sources) if row['kind'] in STORY_KINDS else []
+                    sources = sources_by_fact.get(row['id'], []) if row['kind'] in STORY_KINDS else []
                     if sources or (story and row['kind'] in STORY_KINDS):
                         if story and sources and all((verified_story_refs is None or source['source_ref'] in verified_story_refs)
                                                      and self._evidence_current(source, evidence_revisions, protected)
@@ -473,8 +583,11 @@ class SeriesMemory:
                 snapshot['inspection'] = {'provenance': {row['id']: provenance[row['id']] for row in snapshot['facts']},
                                           'conflicting_matches': conflicts, 'over_fact_limit': max(0, len(selected) - limit)}
             if audit_id is not None:
+                pass
+        if audit_id is not None:
+            with self.transaction(write=True):
                 self._record_retrieval(audit_id, scope, earliest, latest, snapshot)
-            return snapshot
+        return snapshot
 
     def _own_names(self, scope, target, reference, matches):
         when = target.position.key()
@@ -498,16 +611,103 @@ class SeriesMemory:
                        'kind': row['kind'], 'id': row['id']}
 
     def _has_story_sources(self):
-        return bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_sources'").fetchone())
+        return True
 
     def story_sources(self, fact_id, *, exists=None):
-        if not (self._has_story_sources() if exists is None else exists):
+        if exists is False:
             return []
         return self.db.execute('''SELECT e.source_ref,e.source_revision,e.page_id,e.position,e.active,f.cue,
                                          e.position AS evidence_position
                                   FROM story_sources s JOIN evidence e ON e.id=s.evidence_id
                                   JOIN story_facts f ON f.id=s.fact_id
                                   WHERE s.fact_id=? ORDER BY e.position,e.source_ref''', (fact_id,)).fetchall()
+
+    def story_sources_batch(self, fact_ids):
+        if not fact_ids:
+            return {}
+        unique = list(dict.fromkeys(fact_ids))
+        grouped = {}
+        for offset in range(0, len(unique), 400):
+            chunk = unique[offset:offset + 400]
+            placeholders = ','.join('?' * len(chunk))
+            rows = self.db.execute(
+                f'''SELECT s.fact_id,e.source_ref,e.source_revision,e.page_id,e.position,e.active,f.cue,
+                           e.position AS evidence_position
+                    FROM story_sources s JOIN evidence e ON e.id=s.evidence_id
+                    JOIN story_facts f ON f.id=s.fact_id
+                    WHERE s.fact_id IN ({placeholders}) ORDER BY s.fact_id,e.position,e.source_ref''',
+                chunk,
+            ).fetchall()
+            for row in rows:
+                grouped.setdefault(row['fact_id'], []).append(row)
+        return grouped
+
+    def get_embeddings(self, fact_pairs, model_id):
+        """Return {(fact_id, fact_revision): np.ndarray(float32)} for cached passage vectors."""
+        import numpy as np
+        if not fact_pairs:
+            return {}
+        unique = list(dict.fromkeys(fact_pairs))
+        wanted = set(unique)
+        ids = list(dict.fromkeys(fid for fid, _ in unique))
+        found = {}
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            placeholders = ','.join('?' * len(chunk))
+            rows = self.db.execute(
+                f'SELECT fact_id,fact_revision,dim,vector FROM embeddings WHERE model_id=? AND fact_id IN ({placeholders})',
+                [model_id, *chunk],
+            ).fetchall()
+            for row in rows:
+                key = (row['fact_id'], row['fact_revision'])
+                if key in wanted:
+                    vec = np.frombuffer(row['vector'], dtype=np.float32)
+                    if vec.size == row['dim']:
+                        found[key] = vec.copy()
+        return found
+
+    def put_embeddings(self, items, model_id):
+        """Persist [(fact_id, fact_revision, np.ndarray)] normalized passage vectors."""
+        import numpy as np
+        if not items:
+            return
+        rows = []
+        for fact_id, fact_revision, vec in items:
+            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+            rows.append((fact_id, fact_revision, model_id, int(arr.size), arr.tobytes()))
+        try:
+            with self.transaction(write=True):
+                self.db.executemany(
+                    'INSERT OR REPLACE INTO embeddings (fact_id,fact_revision,model_id,dim,vector) VALUES (?,?,?,?,?)',
+                    rows,
+                )
+        except sqlite3.Error:
+            pass
+
+    def search_fts(self, scope, query_text, latest, *, limit=16):
+        """Return matching fact_ids ordered by BM25 score (best first), or [] if unavailable."""
+        if not getattr(self, '_fts_enabled', False) or not query_text:
+            return []
+        import re
+        tokens = [t for t in re.findall(r'[\w\u3040-\u30ff\u3400-\u9fff]{2,}', unicodedata.normalize('NFKC', query_text)) if t][:12]
+        if not tokens:
+            return []
+        expr = ' OR '.join('"' + t.replace('"', '') + '"' for t in dict.fromkeys(tokens))
+        try:
+            rows = self.db.execute(
+                """SELECT f.id, bm25(facts_fts) AS rank
+                   FROM facts_fts
+                   JOIN facts f ON f.id = facts_fts.fact_id
+                   JOIN evidence e ON e.id = f.evidence_id
+                   WHERE facts_fts MATCH ?
+                     AND e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
+                     AND f.status='approved' AND f.known_from<?
+                   ORDER BY rank LIMIT ?""",
+                (expr, scope.series, scope.edition, scope.order_revision, latest, int(limit)),
+            ).fetchall()
+            return [row['id'] for row in rows]
+        except sqlite3.OperationalError:
+            return []
 
     @staticmethod
     def _evidence_current(row, revisions, protected):
@@ -537,7 +737,7 @@ class SeriesMemory:
         """Give an offline ranker only causally eligible, nonconflicting terms."""
         if not 1 <= limit <= 128:
             raise ValueError('Invalid memory candidate limit')
-        protected = protected_pages()
+        protected = protected_pages(series=scope.series)
         if is_held_out(protected, target.position.volume, target.page_id):
             return []
         when = target.position.key()
@@ -601,6 +801,9 @@ class Target:
             cue = unicodedata.normalize('NFKC', row['object'])
             if cue in unicodedata.normalize('NFKC', self.source):
                 return cue
+            norm_cue = _norm_jp(cue)
+            if norm_cue and norm_cue in _norm_jp(self.source):
+                return cue
         return ''
 
     def matches(self, row):
@@ -611,12 +814,20 @@ class Target:
                         (subject, object_id) == (self.speaker, self.addressee))
         if row['kind'] in NAME_KINDS:
             return subject in (self.speaker, self.addressee) or bool(self.name_cue(row))
+        norm_source = _norm_jp(self.source)
+        def has(cue):
+            if not cue:
+                return False
+            if cue in self.source:
+                return True
+            nc = _norm_jp(cue)
+            return bool(nc) and nc in norm_source
         if row['kind'] in {'title', 'role'}:
-            return subject in (self.speaker, self.addressee) or bool(object_id and object_id in self.source)
+            return subject in (self.speaker, self.addressee) or has(object_id)
         if row['kind'] in {'term', 'glossary'}:
-            return subject in self.source
+            return has(subject)
         # Narrative facts need an explicit reference. No broad chapter summaries.
-        return bool(object_id and object_id in self.source)
+        return has(object_id)
 
 
 def _create_private(path):

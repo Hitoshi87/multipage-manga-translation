@@ -15,7 +15,7 @@ def _registered(root, binding, reference):
             root, {'sources': {reference: entry}}, service.load, verified_only=True):
         raise ValueError('Phản hồi hoặc nguồn đã đổi. Cần tạo lại đề xuất.')
     path, _, expected = context._source_entry(root, entry)
-    if expected != reference or is_held_out(protected_pages(), entry['position'][0], entry['source_page']):
+    if expected != reference or is_held_out(protected_pages(series=binding.get('series')), entry['position'][0], entry['source_page']):
         raise ValueError('Định danh nguồn không khớp')
     page = next((p for p in service.load(path)['pages'] if p['page_id'] == entry['page_id']), None)
     if page is None or page['ordinal'] != entry['ordinal']:
@@ -58,7 +58,7 @@ def _register(project, binding, request, root):
     pages = state['pages']
     if not pages:
         raise ValueError('Index các trang trước khi đăng ký timeline')
-    policy = protected_pages()
+    policy = protected_pages(series=scope.series)
     targets = {}
     references = dict(binding['sources'])
     for page in pages:
@@ -104,7 +104,7 @@ def _auto_link_sources(store, project, binding_path, root, binding):
     if not registered:
         return {}
     candidates = {}
-    paths = set(root.glob('*.json')) | set(binding_path.parent.glob('*.json'))
+    paths = set(root.glob('*.json')) | set(root.glob('*/*.json')) | set(binding_path.parent.glob('*.json')) | set(binding_path.parent.glob('*/*.json'))
     for path in sorted(paths - {binding_path, project}):
         try:
             if (path.name.casefold() == 'key.json' or path.is_symlink()
@@ -144,18 +144,25 @@ def _list(store, binding, root, query):
             WHERE e.series=? AND e.edition=? AND e.order_revision=? AND (f.subject LIKE ? OR f.value LIKE ?)
             ORDER BY (f.status='proposed') DESC, f.known_from DESC, f.id LIMIT 150
             """, (*params, pattern, pattern))]
-        if store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='visual_sources'").fetchone():
+        fact_ids = [fact['id'] for fact in facts]
+        if fact_ids:
+            visual_map = {}
+            for offset in range(0, len(fact_ids), 400):
+                chunk = fact_ids[offset:offset + 400]
+                ph = ','.join('?' * len(chunk))
+                for src in store.db.execute(
+                        f'SELECT fact_id,cache_key,image_sha256,model FROM visual_sources WHERE fact_id IN ({ph})', chunk):
+                    visual_map[src['fact_id']] = {k: src[k] for k in ('cache_key', 'image_sha256', 'model')}
+            story_ids = [fact['id'] for fact in facts if fact['kind'] in STORY_KINDS]
+            sources_by_fact = store.story_sources_batch(story_ids) if story_ids else {}
             for fact in facts:
-                source = store.db.execute('SELECT cache_key,image_sha256,model FROM visual_sources WHERE fact_id=?',
-                                          (fact['id'],)).fetchone()
-                if source:
-                    fact['visual_source'] = dict(source)
-        has_story = store._has_story_sources()
-        for fact in facts:
-            sources = store.story_sources(fact['id'], exists=has_story) if fact['kind'] in STORY_KINDS else []
-            if sources:
-                fact['object'] = sources[0]['cue']
-                fact['story_source_count'] = len(sources)
+                vis = visual_map.get(fact['id'])
+                if vis:
+                    fact['visual_source'] = vis
+                sources = sources_by_fact.get(fact['id'], [])
+                if sources:
+                    fact['object'] = sources[0]['cue']
+                    fact['story_source_count'] = len(sources)
     # Load the few source projects once, then expose only their verified OCR metadata.
     active = context._evidence_revisions(root, binding, service.load)
     timeline = {tuple(page['position'][:2]) for page in binding['pages'].values()}
@@ -274,7 +281,7 @@ def _assign_roles(project, binding, request):
     location = binding['pages'][page['page_id']]
     if location['revisions'].get(row['id']) != row['source_revision'] or location['ordinal'] != page['ordinal']:
         raise ValueError('Nguồn đã đổi; cần đăng ký lại trang')
-    if is_held_out(protected_pages(), location['position'][0], location['source_page']):
+    if is_held_out(protected_pages(series=binding.get('series')), location['position'][0], location['source_page']):
         raise ValueError('Không chỉnh vai từ màn hình Memory cho trang held-out')
     if request.get('visual_revision') is not None:
         from .visual_roles import revision_for
@@ -316,7 +323,7 @@ def _prescan(store, project, root, binding, request):
     from .scene_context import character_candidates
     state = service.load(project)
     scope = _scope(binding)
-    protected = protected_pages()
+    protected = protected_pages(series=scope.series)
     revisions = context._evidence_revisions(root, binding, service.load, verified_only=True)
     pages = sorted((page for page in state['pages'] if page['page_id'] in binding['pages']), key=lambda page: page['ordinal'])
     start = request.get('start', 0)
@@ -349,11 +356,12 @@ def _prescan(store, project, root, binding, request):
 
 def dispatch(request):
     project = Path(request['project']).resolve()
-    root = project.parent
+    project_root = project.parent
     settings = request['settings']
     context.validate_setting(settings)
-    binding_path = context._resolve(root, settings['binding'])
-    database_path = context._resolve(root, settings['database'])
+    root = context._storage_root(project_root, settings)
+    binding_path = context._resolve_binding(project_root, settings)
+    database_path = context._resolve_database(project_root, settings)
     action = request['action']
     if action == 'register':
         if database_path == binding_path or project in (binding_path, database_path):
@@ -402,4 +410,26 @@ def dispatch(request):
             return _propose(store, root, binding, request)
         if action in {'edit', 'approved', 'rejected', 'revoked'}:
             return _alter(store, root, binding, request)
+        if action == 'decide_batch':
+            scope = _scope(binding)
+            items = request.get('decisions') or []
+            for item in items:
+                if item.get('status') == 'approved':
+                    fact = store.db.execute("""
+                        SELECT e.source_ref,e.source_revision FROM facts f JOIN evidence e ON e.id=f.evidence_id
+                        WHERE f.id=? AND e.series=? AND e.edition=? AND e.order_revision=?
+                        """, (item['fact_id'], scope.series, scope.edition, scope.order_revision)).fetchone()
+                    if not fact:
+                        raise ValueError('Fact không thuộc series/edition đang mở')
+                    for source in store.story_sources(item['fact_id']) or [fact]:
+                        _, row = _registered(root, binding, source['source_ref'])
+                        if (row['source_revision'] != source['source_revision'] or row['source_status'] != 'verified'
+                                or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
+                            raise ValueError('Evidence không còn đủ điều kiện')
+            return {'revision': store.decide_batch(items, **_changes(request))}
+        if action == 'extract_chapter':
+            from .chapter_learning import extract_chapter_memory
+            return extract_chapter_memory(project, binding_path, request['page_id'],
+                                          include_accepted=request.get('include_accepted', True),
+                                          cancel=request.get('cancel'))
     raise ValueError('Thao tác Series Memory không hợp lệ')
