@@ -73,6 +73,7 @@ class QaWarningTests(unittest.TestCase):
         self.assertIn('restore their authentic source-language spelling', prompt)
         self.assertIn('never transliterate katakana loanwords into Japanese romaji', prompt)
         self.assertIn('do not flag ocr_suspect merely because noisy text OCR disagrees', prompt)
+        self.assertLess(len(prompt), 9000)
 
 
 if __name__ == '__main__':
