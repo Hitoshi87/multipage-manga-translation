@@ -250,7 +250,9 @@ def _export_review(payload):
     fields = {'reading_order_review': (str, type(None)), 'clean_skipped': list, 'clean_applied': int,
               'clean_layers': int, 'geometry_clipped': dict, 'art_inpaint_review': list,
               'contrast_review': list, 'layout_review': list, 'manual_text': list, 'layout_fallback': list}
-    if not isinstance(saved, dict) or any(not isinstance(saved[key], fields[key]) for key in fields if key in saved):
+    if not isinstance(saved, dict) or any(
+            (type(saved[key]) is not int if fields[key] is int else not isinstance(saved[key], fields[key]))
+            for key in fields if key in saved):
         raise ValueError('Cảnh báo biên tập không hợp lệ')
     for key in ('clean_skipped', 'art_inpaint_review', 'contrast_review', 'manual_text'):
         if not all(isinstance(region, str) for region in saved.get(key, [])):
@@ -405,7 +407,9 @@ def publish(request):
     staged = {fmt: stage / path.name for fmt, path in paths.items()}
     hashes = {}
     for fmt, path in staged.items():
-        if path.is_symlink() or not path.stat().st_size or not path.is_file():
+        if not path.is_symlink() and not path.exists():
+            raise FileNotFoundError(str(path))
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError('File stage không hợp lệ: ' + fmt)
         hashes[fmt] = sha256_file(path)
     sidecars = {}

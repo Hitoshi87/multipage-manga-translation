@@ -56,7 +56,7 @@ def select_providers(system, machine, available, model, policy='auto'):
     return ['CPUExecutionProvider']
 
 
-def get_torch_device(policy=None):
+def get_torch_device(policy=None, *, allow_mps=False):
     if policy is None:
         policy=os.environ.get('MANGA_ACCEL','auto')
     policy=str(policy).lower()
@@ -65,6 +65,8 @@ def get_torch_device(policy=None):
         import torch
         if policy in ('cuda','auto') and torch.cuda.is_available():
             return 'cuda'
+        if allow_mps and policy in ('mps','auto','coreml') and getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+            return 'mps'
     except Exception:pass
     return 'cpu'
 
@@ -171,6 +173,24 @@ def configure_low_memory_session_options(options, max_threads=2):
     return options
 
 
+_PERF_CORES = None
+
+
+def torch_thread_count():
+    """Return optimal CPU thread count for PyTorch (matches P-cores on Apple Silicon, capped at 4)."""
+    global _PERF_CORES
+    if _PERF_CORES is None:
+        detected = 0
+        if platform.system() == 'Darwin':
+            try:
+                import subprocess
+                detected = int(subprocess.check_output(['/usr/sbin/sysctl', '-n', 'hw.perflevel0.physicalcpu'], text=True, timeout=2).strip())
+            except Exception:
+                detected = 0
+        _PERF_CORES = detected or max(1, (os.cpu_count() or 4) // 2)
+    return max(2, min(4, _PERF_CORES))
+
+
 def performance_thread_count():
     cores = os.cpu_count() or 4
     if cores >= 8 and (total_physical_memory_bytes() or 0) >= 16 * 1024**3:
@@ -206,6 +226,10 @@ def create_session(ort, model_path, options, model):
     if isinstance(selected[0],tuple) and selected[0][0]=='CoreMLExecutionProvider':
         digest=sha256_file(model_path)
         cache=Path.home()/'Library/Caches/MangaTypesetterLite/CoreML'/str(ort.__version__)/(platform.release()+'-'+platform.machine())/digest
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         selected[0][1]['ModelCacheDirectory']=str(cache)
     try:
         result=ort.InferenceSession(str(model_path),sess_options=options,providers=selected)

@@ -266,8 +266,8 @@ def _features(root, page, models):
             return data
     if not models:
         try:
-            from ..magi_layout import _verified_model
-            models.append(_verified_model(roles=True))
+            from ..magi_layout import _load_roles_model
+            models.append(_load_roles_model())
         except (ImportError, OSError, RuntimeError) as exc:
             raise ValueError('Cần MAGI đầy đủ tại máy. Có thể dùng pre-scan OCR riêng.') from exc
     data = dict(detect(page, models[0]), image_digest=page['image_digest'])

@@ -28,10 +28,8 @@ CHECKS={
 
 
 def digest_file(path):
-    digest=hashlib.sha256()
-    with path.open('rb') as f:
-        for block in iter(lambda:f.read(4*1024*1024),b''):digest.update(block)
-    return digest.hexdigest()
+    from .runtime.resources import sha256_file
+    return sha256_file(path)
 
 
 def panel_weights():
@@ -87,6 +85,11 @@ def _load_model():
     return _verified_model(roles=False)
 
 
+@lru_cache(maxsize=1)
+def _load_roles_model():
+    return _verified_model(roles=True)
+
+
 def _verified_model(*, roles):
     for filename,expected in CHECKS.items():
         if filename=='model.safetensors' and not roles:continue
@@ -102,7 +105,8 @@ def _verified_model(*, roles):
     old={name:sys.modules.get(name) for name in ('matplotlib.pyplot','matplotlib.patches')}
     for name in old:sys.modules[name]=types.ModuleType(name)
     try:
-        logging.set_verbosity_error();torch.set_num_threads(2)
+        from .hardware import torch_thread_count
+        logging.set_verbosity_error();torch.set_num_threads(torch_thread_count())
         config=AutoConfig.from_pretrained(str(ROOT),trust_remote_code=True,local_files_only=True)
         config.disable_ocr=True;config.disable_crop_embeddings=not roles
         config.detection_model_config.use_pretrained_backbone=False
@@ -115,8 +119,8 @@ def _verified_model(*, roles):
         if roles:
             required += ('crop_embedding_model.', 'is_this_text_a_dialogue.',
                          'character_character_matching_head.', 'text_character_matching_head.')
-        with safe_open(ROOT/'model.safetensors' if roles else panel_weights(),framework='np') as source:
-            state={name:torch.from_numpy(np.array(source.get_tensor(name),copy=True))
+        with safe_open(ROOT/'model.safetensors' if roles else panel_weights(),framework='pt',device='cpu') as source:
+            state={name:source.get_tensor(name)
                    for name in source.keys() if name.startswith(required)}
         info=net.load_state_dict(state,strict=False)
         missing=[name for name in info.missing_keys if name.startswith(required)]
@@ -139,6 +143,7 @@ def _clear_model_cache():
                 **perf_trace.sample_memory(include_system=False),
             )
     _load_model.cache_clear()
+    _load_roles_model.cache_clear()
 
 
 def model():

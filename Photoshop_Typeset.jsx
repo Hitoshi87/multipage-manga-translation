@@ -435,6 +435,7 @@
             tick((aiDetector.value ? 'AI bo bong bóng + OCR: ' : 'OpenCV + OCR: ') + doc.name, 25);
             var result = rpc({operation: 'scan', input: input.fsName, out: folder.fsName,
                               lang: lang.selection.text, psm: lang.selection.text === 'jpn_vert' ? 5 : 11, rtl: rtl.value, detector: aiDetector.value ? 'ai' : 'opencv',layout:magiOrder.value?'magi':(koharuOrder.value?'koharu':'opencv'), detail:['standard','multiscale','koharu','koharu_highres'][aiDetector.value ? detailChoice.selection.index : 0], skip_tesseract:reuseOcrEvidence===true});
+            try { if (input.exists && input.remove && (new File(folder.fsName + '/original.png')).exists) input.remove(); } catch (_) {}
             var stored=new File(result.manifest),savedData=MJSON.parse(MTA.read(stored));
             savedData.engine_selection=chosen;savedData.ui_version=MTA.uiVersion;MTA.write(stored,MJSON.stringify(savedData));result.engine_selection=chosen;
             return {doc: doc, folder: folder, manifestPath: result.manifest, data: result, mapping: null, engine:chosen,
@@ -2448,7 +2449,11 @@
                 if(found.mapping.length!==found.required_count)throw Error('Trang còn vùng chưa được chấp nhận hoặc nguồn đã thay đổi.');
                 var verifyFolder=MTA.mkdir(root.fsName+'/work/pages/'+MTA.unique());
                 var verifySnapshot=MTA.snapshot(doc,verifyFolder);
-                rpc({operation:'translation_verify_page',manifest:manifest.fsName,snapshot:verifySnapshot.fsName});
+                try { rpc({operation:'translation_verify_page',manifest:manifest.fsName,snapshot:verifySnapshot.fsName}); }
+                finally {
+                    try { if (verifySnapshot.exists && verifySnapshot.remove) verifySnapshot.remove(); } catch (_) {}
+                    try { if (verifyFolder.exists && verifyFolder.remove) verifyFolder.remove(); } catch (_) {}
+                }
                 var chosen=MTA.savedEngine(null,null,saved);selectSavedEngine(chosen);
                 state={doc:doc,folder:manifest.parent,manifestPath:manifest.fsName,data:saved,mapping:found.mapping,translationText:translation.text,offline:false,engine:chosen};
                 note.text='Đã đưa mapping đã duyệt vào trang hiện tại. Bấm Typeset và kiểm tra mapping.';

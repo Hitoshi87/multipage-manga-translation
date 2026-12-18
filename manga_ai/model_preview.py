@@ -135,10 +135,10 @@ def crop_mask(rgb):
     except ImportError as exc:
         raise RuntimeError('Thiếu PyTorch cho Comic Text Mask. Chạy .venv/bin/python scripts/setup_preview_models.py') from exc
     from .comic_text_ai import detect
-    from .hardware import get_torch_device
+    from .hardware import get_torch_device, torch_thread_count
     device = get_torch_device()
     if device == 'cpu':
-        torch.set_num_threads(2)
+        torch.set_num_threads(torch_thread_count())
     model = _mask_model(device)
     h, w = rgb.shape[:2]
     result = np.zeros((h,w), np.uint8)

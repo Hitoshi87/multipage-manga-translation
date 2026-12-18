@@ -95,11 +95,16 @@ def read_image(path):
             rgba = image.convert("RGBA")
             base = Image.new("RGBA", rgba.size, "white")
             image = Image.alpha_composite(base, rgba)
-        return np.asarray(image.convert("RGB")).copy()
+        return np.array(image.convert("RGB"))
 
 
 def save_image(path, array):
-    Image.fromarray(array).save(path)
+    p = Path(path)
+    img = Image.fromarray(array)
+    if p.suffix.lower() == ".png":
+        img.save(p, compress_level=3)
+    else:
+        img.save(p)
 
 
 def safe_rectangle(interior, margin=5):
@@ -763,7 +768,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                     (not r.get('auto_clean') or clean_block_reason(proof_manifest,r))]
         if unresolved:
             from .balloon_clean import page_evidence, supported_mask
-            evidence = page_evidence(rgb, remember=skip_tesseract)
+            evidence = page_evidence(rgb, remember=True)
             for region in unresolved:
                 proof=supported_mask(rgb,region,*evidence)
                 if proof is not None:
@@ -806,28 +811,29 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         region['id'] = f'B{index:03d}'
     if highres is not None:
         koharu_highres.annotate(highres, regions, original_rgb)
-    preview = original_rgb.copy()
-    preview_scale=max(1,max(original_size)/1440)
     masks = out / "masks"
     masks.mkdir(exist_ok=True)
     for region in regions:
         region['bubble_font_style'] = bubble_font_style(region)
         save_image(masks / (region["id"] + ".png"), region.pop("_mask"))
-        x, y, w, h = region["box"]
-        sx, sy, sw, sh = region["safe"]
-        color = (0, 160, 70) if region["auto_clean"] else (230, 120, 0)
-        cv2.polylines(preview, [np.array(region["outline"],np.int32)], True, color, round(2*preview_scale))
-        cv2.putText(preview, region["id"], (x, max(18, y-5)), cv2.FONT_HERSHEY_SIMPLEX, .6*preview_scale, color, round(2*preview_scale))
     save_image(out / "original.png", original_rgb)
-    save_image(out / "preview.png", preview)
     # ScriptUI draws its live region overlays on the unmarked thumbnail.
+    # Avoid writing unused full-res preview.png (~7 MiB/page) or copying full RGB.
     thumb = Image.fromarray(original_rgb)
     thumb.thumbnail((440, 520))
-    thumb.save(out / "original_small.png")
-    _numbered_review(np.asarray(thumb).copy(), regions, original_size).save(out / "review_small.png")
-    thumb = Image.fromarray(preview)
-    thumb.thumbnail((440, 520))
-    thumb.save(out / "preview_small.png")
+    thumb.save(out / "original_small.png", compress_level=3)
+    thumb_arr = np.array(thumb)
+    _numbered_review(thumb_arr.copy(), regions, original_size).save(out / "review_small.png", compress_level=3)
+    sx_t = thumb_arr.shape[1] / max(1, original_size[0])
+    sy_t = thumb_arr.shape[0] / max(1, original_size[1])
+    for region in regions:
+        color = (0, 160, 70) if region["auto_clean"] else (230, 120, 0)
+        pts = np.array([[round(px * sx_t), round(py * sy_t)] for px, py in region["outline"]], np.int32)
+        if len(pts):
+            cv2.polylines(thumb_arr, [pts], True, color, 1)
+        x, y, _, _ = region["box"]
+        cv2.putText(thumb_arr, region["id"], (round(x * sx_t), max(10, round(y * sy_t) - 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1)
+    Image.fromarray(thumb_arr).save(out / "preview_small.png", compress_level=3)
     manifest = {"schema": 1, "input": str(Path(input_path).resolve()), "width": original_size[0],
                 "height": original_size[1], 'analysis_size':analysis_size, 'detection_detail':detail, "lang": lang, "rtl": bool(rtl), "regions": regions,
                 "ignored_words": max(0, ignored), "seconds": round(time.monotonic()-started, 3),

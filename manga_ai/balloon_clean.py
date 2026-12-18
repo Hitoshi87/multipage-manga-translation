@@ -13,24 +13,29 @@ from .text_recovery import outline_interior
 
 
 _PAGE_EVIDENCE = OrderedDict()
+_REFINED_CACHE = OrderedDict()
+
+
+def clear_caches():
+    _PAGE_EVIDENCE.clear()
+    _REFINED_CACHE.clear()
 
 
 def page_evidence(rgb, *, remember=False):
-    """Reuse CPU model evidence from the same scan pixels, then recheck the mask."""
+    """Reuse model evidence from the same scan pixels (keyed by accelerator policy + pixel hash)."""
     from .comic_text_ai import detect as detect_text
     from .head_protection import detect as detect_heads
     from .model_preview import ctd_mask
 
-    key = None
-    if os.environ.get('MANGA_ACCEL', 'auto') == 'cpu':
-        key = (rgb.shape, hashlib.sha256(np.ascontiguousarray(rgb)).digest())
-        if key in _PAGE_EVIDENCE:
-            _PAGE_EVIDENCE.move_to_end(key)
-            return _PAGE_EVIDENCE[key]
+    accel = os.environ.get('MANGA_ACCEL', 'auto').lower()
+    key = (accel, rgb.shape, hashlib.blake2b(np.ascontiguousarray(rgb), digest_size=16).digest())
+    if key in _PAGE_EVIDENCE:
+        _PAGE_EVIDENCE.move_to_end(key)
+        return _PAGE_EVIDENCE[key]
     evidence = (ctd_mask(rgb), detect_text(rgb), detect_heads(rgb))
-    if key is not None and remember:
+    if remember:
         _PAGE_EVIDENCE[key] = evidence
-        if len(_PAGE_EVIDENCE) > 4:
+        if len(_PAGE_EVIDENCE) > 6:
             _PAGE_EVIDENCE.popitem(last=False)
     return evidence
 
@@ -53,11 +58,21 @@ def supported_mask(rgb, region, text_mask, detections, heads):
         if overlap/(tw*th)<.85:continue
         support[max(0,ty-y-3):min(h,ty+th-y+3),max(0,tx-x-3):min(w,tx+tw-x+3)]=1
     from .clean_refinement import complete_glyphs, enclosed_text_support
-    refined=complete_glyphs(rgb,text_mask,detections)
+    rc_key = (id(rgb), id(text_mask), len(detections), bool(heads), rgb.shape, text_mask.shape)
+    cached_rc = _REFINED_CACHE.get(rc_key)
+    if cached_rc is not None and cached_rc[0] is rgb and cached_rc[1] is text_mask and cached_rc[2] is detections:
+        _REFINED_CACHE.move_to_end(rc_key)
+        refined, enclosed_full = cached_rc[3], cached_rc[4]
+    else:
+        refined = complete_glyphs(rgb, text_mask, detections)
+        enclosed_full = enclosed_text_support(rgb, detections) if heads else None
+        _REFINED_CACHE[rc_key] = (rgb, text_mask, detections, refined, enclosed_full)
+        if len(_REFINED_CACHE) > 4:
+            _REFINED_CACHE.popitem(last=False)
     target=(refined[y:y+h,x:x+w]>0)&(support>0)
     if target.sum()<8:return None
     allowed=cv2.erode(polygon,np.ones((3,3),np.uint8))>0
-    enclosed=enclosed_text_support(rgb,detections)[y:y+h,x:x+w] if heads else np.zeros((h,w),np.uint8)
+    enclosed=enclosed_full[y:y+h,x:x+w] if enclosed_full is not None else np.zeros((h,w),np.uint8)
     for hx,hy,hw,hh in heads:
         left=max(0,hx-x);right=min(w,hx+hw-x);top=max(0,hy-y);bottom=min(h,hy+hh-y)
         if right>left and bottom>top:allowed[top:bottom,left:right]&=enclosed[top:bottom,left:right]>0

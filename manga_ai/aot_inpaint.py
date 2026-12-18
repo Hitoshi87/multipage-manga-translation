@@ -23,7 +23,8 @@ def session():
     from torch import nn
     from torch.nn import functional as F
     from safetensors.torch import load_file
-    torch.set_num_threads(2)
+    from .hardware import torch_thread_count
+    torch.set_num_threads(torch_thread_count())
 
     class StandardConv(nn.Conv2d):
         def __init__(self, ci, co, ks, stride):

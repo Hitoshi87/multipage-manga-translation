@@ -30,6 +30,7 @@ SCAN_CACHES = (
 )
 TRANSLATION_CACHES = (
     ('manga_ai.alignment_assist', 'runtime'),
+    ('manga_ai.magi_layout', '_load_roles_model'),
 )
 CLEAN_CACHES = (
     ('manga_ai.model_preview', '_mask_model'),

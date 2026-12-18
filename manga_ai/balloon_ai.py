@@ -63,10 +63,18 @@ def detect(rgb, threshold=.65):
         if right-x < 20 or bottom-y < 20:
             continue
         logits = (detections[idx, 5:] @ basis).reshape(proto.shape[2:])
-        # Interpolate logits (threshold zero == probability .5), then unletterbox.
-        logits = cv2.resize(logits, (SIZE, SIZE))
-        logits = cv2.resize(logits[top:top+nh, left:left+nw], (width, height))
-        mask = (logits[y:bottom, x:right] > 0).astype(np.uint8)*255
+        # Warp only the detection ROI directly from prototype logits (avoids
+        # allocating two full-page float32 arrays per detected balloon).
+        ph, pw = logits.shape
+        ax = (nw / width) * (pw / SIZE)
+        ay = (nh / height) * (ph / SIZE)
+        bx = (left + (x + 0.5) * (nw / width)) * (pw / SIZE) - 0.5
+        by = (top + (y + 0.5) * (nh / height)) * (ph / SIZE) - 0.5
+        roi_logits = cv2.warpAffine(
+            logits, np.array([[ax, 0.0, bx], [0.0, ay, by]], dtype=np.float32),
+            (right - x, bottom - y), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REPLICATE)
+        mask = (roi_logits > 0).astype(np.uint8)*255
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             continue
