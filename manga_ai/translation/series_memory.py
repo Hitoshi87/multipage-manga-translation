@@ -19,8 +19,15 @@ FACT_TYPES = frozenset({
 APPROVAL_TRANSITIONS = {'approved': 'proposed', 'rejected': 'proposed', 'revoked': 'approved'}
 STORY_KINDS = frozenset({'scene', 'chapter_summary', 'event'})
 NAME_KINDS = frozenset({'character', 'alias'})
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
+_FTS_STOPWORDS = frozenset({
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'have', 'been', 'were', 'will',
+    'into', 'over', 'about', 'after', 'before', 'other', 'their', 'there', 'which',
+    'restaurant', 'chef', 'kitchen', 'dish', 'master', 'bank', 'guest', 'staff',
+    'char', 'character', 'scene', 'event', 'page', 'chapter', 'volume', 'story', 'fact',
+    'note', 'text', 'line', 'alias', 'term', 'role', 'title',
+})
 
 
 def _norm_jp(text):
@@ -116,6 +123,7 @@ class SeriesMemory:
             raise
         self.db.row_factory = sqlite3.Row
         self._fts_enabled = False
+        self._fts_tokenizer = None
         try:
             self.db.execute('PRAGMA foreign_keys=ON')
             self.db.execute('PRAGMA busy_timeout=10000')
@@ -128,8 +136,11 @@ class SeriesMemory:
                 self._initialize()
             self._migrate()
             self._check_schema(self.db)
-            self._fts_enabled = bool(self.db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='facts_fts'").fetchone())
+            fts_row = self.db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='facts_fts'").fetchone()
+            self._fts_enabled = bool(fts_row)
+            if fts_row and isinstance(fts_row[0], str):
+                self._fts_tokenizer = 'trigram' if 'trigram' in fts_row[0].lower() else 'unicode61'
         except BaseException:
             self.db.close()
             if created:
@@ -250,14 +261,51 @@ class SeriesMemory:
                     except sqlite3.OperationalError:
                         pass
                     self.db.execute('PRAGMA user_version=3')
+            version = 3
+        if version == 3:
+            with self.transaction(write=True):
+                if self.db.execute('PRAGMA user_version').fetchone()[0] == 3:
+                    self._rebuild_fts()
+                    self.db.execute('PRAGMA user_version=4')
+
+    def _rebuild_fts(self):
+        try:
+            self.db.execute('DROP TABLE IF EXISTS facts_fts')
+            try:
+                self.db.execute("""CREATE VIRTUAL TABLE facts_fts USING fts5(
+                    fact_id UNINDEXED, subject, object, value, tokenize='trigram case_sensitive 0')""")
+                self._fts_tokenizer = 'trigram'
+            except sqlite3.OperationalError:
+                self.db.execute("""CREATE VIRTUAL TABLE facts_fts USING fts5(
+                    fact_id UNINDEXED, subject, object, value, tokenize='unicode61')""")
+                self._fts_tokenizer = 'unicode61'
+            rows = self.db.execute("""SELECT f.id, f.subject, COALESCE(sf.cue, f.object) AS obj, f.value
+                FROM facts f LEFT JOIN story_facts sf ON sf.id=f.id""").fetchall()
+            if rows:
+                self.db.executemany(
+                    'INSERT INTO facts_fts (fact_id, subject, object, value) VALUES (?,?,?,?)',
+                    [(r['id'], unicodedata.normalize('NFKC', r['subject'] or ''),
+                      unicodedata.normalize('NFKC', r['obj'] or ''),
+                      unicodedata.normalize('NFKC', r['value'] or '')) for r in rows],
+                )
+            self._fts_enabled = True
+        except sqlite3.OperationalError:
+            self._fts_enabled = False
+            self._fts_tokenizer = None
 
     def _sync_fts(self, fact_id):
         if not getattr(self, '_fts_enabled', False):
             return
         self.db.execute('DELETE FROM facts_fts WHERE fact_id=?', (fact_id,))
-        self.db.execute("""INSERT INTO facts_fts (fact_id, subject, object, value)
-            SELECT f.id, f.subject, COALESCE(sf.cue, f.object), f.value
-            FROM facts f LEFT JOIN story_facts sf ON sf.id=f.id WHERE f.id=?""", (fact_id,))
+        row = self.db.execute("""SELECT f.id, f.subject, COALESCE(sf.cue, f.object) AS obj, f.value
+            FROM facts f LEFT JOIN story_facts sf ON sf.id=f.id WHERE f.id=?""", (fact_id,)).fetchone()
+        if row:
+            self.db.execute(
+                'INSERT INTO facts_fts (fact_id, subject, object, value) VALUES (?,?,?,?)',
+                (row['id'], unicodedata.normalize('NFKC', row['subject'] or ''),
+                 unicodedata.normalize('NFKC', row['obj'] or ''),
+                 unicodedata.normalize('NFKC', row['value'] or '')),
+            )
 
     @property
     def revision(self):
@@ -473,7 +521,7 @@ class SeriesMemory:
             issues = cls.integrity_issues(previous, full=True)
             if issues:
                 raise ValueError('Series Memory backup failed integrity check: ' + issues[0])
-            if previous.execute('PRAGMA user_version').fetchone()[0] not in (1, 2, SCHEMA_VERSION):
+            if previous.execute('PRAGMA user_version').fetchone()[0] not in (1, 2, 3, SCHEMA_VERSION):
                 raise ValueError('Unsupported Series Memory backup schema')
             cls._copy(previous, destination)
         try:
@@ -684,26 +732,63 @@ class SeriesMemory:
         except sqlite3.Error:
             pass
 
-    def search_fts(self, scope, query_text, latest, *, limit=16):
+    def _fts_tokens(self, query_text, *, strict=True):
+        import re
+        norm = unicodedata.normalize('NFKC', str(query_text or ''))
+        if getattr(self, '_fts_tokenizer', None) == 'trigram':
+            if strict:
+                raw = re.findall(
+                    r'[\u4e00-\u9fff\u3400-\u4dbf々0-9]{3,}|[\u30a1-\u30f6ー]{3,}|[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]{4,}',
+                    norm,
+                )
+            else:
+                raw = re.findall(
+                    r'[\u4e00-\u9fff\u3400-\u4dbf々0-9]{3,}|[\u30a1-\u30f6ー]{3,}|[\u3040-\u309f]{3,}|[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]{3,}',
+                    norm,
+                )
+        else:
+            raw = re.findall(r'[\w\u3040-\u30ff\u3400-\u9fff]{2,}', norm)
+        tokens = []
+        seen = set()
+        for tok in raw:
+            key = tok.casefold()
+            if key in seen:
+                continue
+            if strict and (tok.isdigit() or key in _FTS_STOPWORDS):
+                continue
+            seen.add(key)
+            tokens.append(tok)
+            if len(tokens) >= 12:
+                break
+        return tokens
+
+    def search_fts(self, scope, query_text, latest=None, *, limit=16, statuses=('approved',), strict=True):
         """Return matching fact_ids ordered by BM25 score (best first), or [] if unavailable."""
         if not getattr(self, '_fts_enabled', False) or not query_text:
             return []
-        import re
-        tokens = [t for t in re.findall(r'[\w\u3040-\u30ff\u3400-\u9fff]{2,}', unicodedata.normalize('NFKC', query_text)) if t][:12]
+        tokens = self._fts_tokens(query_text, strict=strict)
         if not tokens:
             return []
-        expr = ' OR '.join('"' + t.replace('"', '') + '"' for t in dict.fromkeys(tokens))
+        expr = ' OR '.join('"' + t.replace('"', '""') + '"' for t in tokens)
+        clauses = ['facts_fts MATCH ?', 'e.series=?', 'e.edition=?', 'e.order_revision=?', 'e.active=1']
+        params = [expr, scope.series, scope.edition, scope.order_revision]
+        if statuses:
+            ph = ','.join('?' * len(statuses))
+            clauses.append(f'f.status IN ({ph})')
+            params.extend(statuses)
+        if latest is not None:
+            clauses.append('f.known_from<?')
+            params.append(latest)
+        params.append(int(limit))
         try:
             rows = self.db.execute(
-                """SELECT f.id, bm25(facts_fts) AS rank
-                   FROM facts_fts
-                   JOIN facts f ON f.id = facts_fts.fact_id
-                   JOIN evidence e ON e.id = f.evidence_id
-                   WHERE facts_fts MATCH ?
-                     AND e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
-                     AND f.status='approved' AND f.known_from<?
-                   ORDER BY rank LIMIT ?""",
-                (expr, scope.series, scope.edition, scope.order_revision, latest, int(limit)),
+                f"""SELECT f.id, bm25(facts_fts) AS rank
+                    FROM facts_fts
+                    JOIN facts f ON f.id = facts_fts.fact_id
+                    JOIN evidence e ON e.id = f.evidence_id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY rank LIMIT ?""",
+                params,
             ).fetchall()
             return [row['id'] for row in rows]
         except sqlite3.OperationalError:

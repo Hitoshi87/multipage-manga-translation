@@ -129,6 +129,7 @@ def _auto_link_sources(store, project, binding_path, root, binding):
 
 def _list(store, binding, root, query):
     scope = _scope(binding)
+    clean_query = str(query or '').strip()[:120]
     pattern = '%' + str(query or '')[:120] + '%'
     params = (scope.series, scope.edition, scope.order_revision)
     with store.transaction():
@@ -138,12 +139,21 @@ def _list(store, binding, root, query):
             WHERE e.series=? AND e.edition=? AND e.order_revision=? AND e.active=1
             AND f.status IN ('approved', 'proposed') GROUP BY f.kind
             """, params))
-        facts = [dict(row) for row in store.db.execute("""
+        fts_ids = (store.search_fts(scope, clean_query, latest=None, limit=150, statuses=None, strict=False)
+                   if len(clean_query) >= 3 and getattr(store, '_fts_enabled', False) else [])
+        if fts_ids:
+            ph = ','.join('?' * len(fts_ids))
+            match_sql = f'(f.id IN ({ph}) OR f.subject LIKE ? OR f.value LIKE ? OR f.object LIKE ?)'
+            match_params = (*fts_ids, pattern, pattern, pattern)
+        else:
+            match_sql = '(f.subject LIKE ? OR f.value LIKE ?)'
+            match_params = (pattern, pattern)
+        facts = [dict(row) for row in store.db.execute(f"""
             SELECT f.id,f.kind,f.subject,f.object,f.value,f.known_from,f.valid_from,f.valid_until,f.status,
                    e.source_ref,e.source_revision FROM facts f JOIN evidence e ON e.id=f.evidence_id
-            WHERE e.series=? AND e.edition=? AND e.order_revision=? AND (f.subject LIKE ? OR f.value LIKE ?)
+            WHERE e.series=? AND e.edition=? AND e.order_revision=? AND {match_sql}
             ORDER BY (f.status='proposed') DESC, f.known_from DESC, f.id LIMIT 150
-            """, (*params, pattern, pattern))]
+            """, (*params, *match_params))]
         fact_ids = [fact['id'] for fact in facts]
         if fact_ids:
             visual_map = {}

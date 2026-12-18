@@ -189,7 +189,7 @@ def _context(project, state, profile, page, segments):
     memory = snapshot[0]
     roles = memory['roles']
     # Only editor-confirmed Smart Vision decisions for the live source and scope.
-    binding, _ = series_context._binding(_resolve(project.resolve().parent, settings['binding']))
+    binding, _ = series_context._binding(series_context._resolve_binding(project.resolve().parent, settings))
     scope = [binding[k] for k in ('series', 'edition', 'order_revision')]
     smart = {}
     eligible = page['page_id'] in {p['page_id'] for p in visual_roles._eligible(state, binding)}
@@ -204,8 +204,19 @@ def _context(project, state, profile, page, segments):
     fits = lambda trial: len(json.dumps(trial, ensure_ascii=False)) <= 4800
     series_context.add_context(payload, memory['facts'], fits)
     if 'story' in memory:
-        story_retrieval.add(payload, memory['story'], memory['story_targets'], fits,
-                            semantic=settings.get('story_mode') == 'semantic', cuts=memory.get('cuts'))
+        use_semantic = settings.get('story_mode') == 'semantic'
+        if use_semantic:
+            from .series_memory import Scope, SeriesMemory
+            try:
+                with SeriesMemory(series_context._resolve_database(project.resolve().parent, settings)) as store:
+                    story_retrieval.add(payload, memory['story'], memory['story_targets'], fits,
+                                        semantic=True, cuts=memory.get('cuts'), store=store, scope=Scope(*scope))
+            except OSError:
+                story_retrieval.add(payload, memory['story'], memory['story_targets'], fits,
+                                    semantic=True, cuts=memory.get('cuts'))
+        else:
+            story_retrieval.add(payload, memory['story'], memory['story_targets'], fits,
+                                semantic=False, cuts=memory.get('cuts'))
     facts = {key: value['facts'] for key, value in payload.items()}
     return roles, smart, facts
 

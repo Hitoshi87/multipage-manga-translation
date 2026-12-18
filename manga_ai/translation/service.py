@@ -1423,14 +1423,17 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
             from .story_retrieval import add
             use_semantic = memory_settings.get('story_mode') == 'semantic'
             if use_semantic:
-                from .series_context import _resolve_database
-                from .series_memory import SeriesMemory
+                from .series_context import _binding, _resolve_binding, _resolve_database
+                from .series_memory import Scope, SeriesMemory
                 try:
-                    with SeriesMemory(_resolve_database(Path(path).resolve().parent, memory_settings)) as store:
+                    proj_root = Path(path).resolve().parent
+                    binding_obj, _ = _binding(_resolve_binding(proj_root, memory_settings))
+                    scope_obj = Scope(binding_obj['series'], binding_obj['edition'], binding_obj['order_revision'])
+                    with SeriesMemory(_resolve_database(proj_root, memory_settings)) as store:
                         return add(payload, memory['story'], memory['story_targets'], fits,
                                    semantic=True,
                                    cuts=memory.get('cuts') if scoped_turns else None,
-                                   compact_ids=compact_ids, store=store)
+                                   compact_ids=compact_ids, store=store, scope=scope_obj)
                 except OSError:
                     pass
             return add(payload, memory['story'], memory['story_targets'], fits,

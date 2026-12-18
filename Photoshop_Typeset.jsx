@@ -93,6 +93,9 @@
         var hwRow = sourceTab.add('group'); hwRow.add('statictext', undefined, 'Tăng tốc:');
         var hwChoice = hwRow.add('dropdownlist', undefined, ['Tự động (Auto)', 'CPU (Mát máy / Ổn định)', 'CoreML (Apple Silicon)', 'CUDA (NVIDIA GPU)']); hwChoice.selection = 0;
         hwChoice.helpTip = 'Chọn phần cứng chạy AI: Auto tự nhận diện; CPU chạy mát máy và tránh tràn RAM/leak bộ nhớ; CoreML cho Mac M-series; CUDA cho card NVIDIA.';
+        hwRow.add('statictext', undefined, 'Preset:');
+        var workflowPresetChoice = hwRow.add('dropdownlist', undefined, ['Tùy chỉnh', 'Nhanh', 'Cân bằng', 'Chất lượng tối đa']); workflowPresetChoice.selection = 0;
+        workflowPresetChoice.helpTip = 'Áp nhanh cấu hình quét, phần cứng và engine clean (fast / balanced / quality).';
         var hwSettingsFile = new File(Folder.userData.fsName + '/MangaTypesetterLite/hardware_profile.json');
         if (hwSettingsFile.exists) {
             try {
@@ -246,7 +249,7 @@
         var alreadyClean = engineTab.add('checkbox', undefined, 'Trang đã clean thủ công — chỉ tạo chữ, không thêm lớp clean tự động');
         var engineRow=engineTab.add('group');engineRow.add('statictext',undefined,'Engine clean:');
         var engineChoice=engineRow.add('dropdownlist',undefined,['Baseline']);engineChoice.selection=0;
-        var engines=[{id:'baseline',version:'baseline-1',label:'Baseline',ready:true}],uiFeatures={};
+        var engines=[{id:'baseline',version:'baseline-1',label:'Baseline',ready:true}],uiFeatures={},workflowPresets={},workflowPresetKeys=['','fast','balanced','quality'];
         var defaultVolumeBatchSize=4;
         var reviewAll = engineTab.add('checkbox', undefined, 'Duyệt từng trang trước khi áp dụng (clean hoặc typeset)'); reviewAll.value = false;
         var batchCleanOnly=engineTab.add('checkbox',undefined,'Chỉ clean cả chương — không cần bản dịch, không typeset');
@@ -276,7 +279,7 @@
         var bottom = win.add('group'); bottom.alignment = 'right';
         var cancelButton = bottom.add('button', undefined, 'Hủy tác vụ');
         var close = bottom.add('button', undefined, 'Đóng');
-        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, multiLobe, sizePolicy, standardSize, leadingAuto,
+        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, workflowPresetChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, multiLobe, sizePolicy, standardSize, leadingAuto,
                         minSize, maxSize, leading, translation, setOutput, png, jpg, savePsd, savePdf, pdfLayers, repairExisting, colorMode, alreadyClean, engineChoice, reviewAll, batchCleanOnly, skipMismatch, scan, clean, typeset, chapter, pendingButton];
         repairExisting.onClick=function(){var selection=MTABatchEditor.choose({fontNames:fontNames,fontIds:fontIds});if(!selection)return;
             var folder,files=null;
@@ -380,6 +383,13 @@
             try {
                 var data=rpc({operation:'list_engines'});if(!data.engines || !data.engines.length)throw Error('Danh sách engine rỗng');
                 engines=data.engines;uiFeatures=data.ui_features || {};defaultVolumeBatchSize=data.default_batch_size===2?2:4;if(!featureReady('scan_ai'))aiDetector.value=false;
+                if(typeof workflowPresetChoice!=='undefined' && workflowPresetChoice){
+                    workflowPresets=data.workflow_presets || {};
+                    workflowPresetChoice.removeAll();workflowPresetChoice.add('item','Tùy chỉnh');workflowPresetKeys=[''];
+                    var presetOrder=['fast','balanced','quality'];
+                    for(var pi=0;pi<presetOrder.length;pi++){var pk=presetOrder[pi];if(workflowPresets[pk]){workflowPresetKeys.push(pk);workflowPresetChoice.add('item',workflowPresets[pk].label || pk);}}
+                    workflowPresetChoice.selection=0;
+                }
                 // MAGI is optional, but when installed its panel reading order
                 // is more reliable on multi-column manga than spatial sorting.
                 magiOrder.value=featureReady('magi');engineChoice.removeAll();var defaultIndex=0;
@@ -2021,6 +2031,36 @@
         page.onChange = function () { state = null; };
         rtl.onClick = function () { state = null; };
         aiDetector.onClick = function () { state = null; syncInputs(); };
+        workflowPresetChoice.onChange = function () {
+            if (!workflowPresetChoice.selection) return;
+            var key = workflowPresetKeys[workflowPresetChoice.selection.index];
+            var p = key ? workflowPresets[key] : null;
+            if (!p) return;
+            var notes = [];
+            if (p.detector === 'ai') { if (featureReady('scan_ai')) aiDetector.value = true; else { aiDetector.value = false; notes.push('thiếu scan_ai'); } }
+            else if (p.detector === 'opencv') { aiDetector.value = false; }
+            var detailMap = {standard: 0, multiscale: 1, koharu: 2, koharu_highres: 3};
+            if (detailMap[p.detail] !== undefined) {
+                if (p.detail === 'koharu_highres' && !featureReady('koharu_highres')) { detailChoice.selection = 1; notes.push('thiếu HighRes'); }
+                else detailChoice.selection = detailMap[p.detail];
+            }
+            if (p.layout === 'koharu') { koharuOrder.value = featureReady('koharu') || detailChoice.selection.index === 3; magiOrder.value = false; }
+            else if (p.layout === 'magi') { magiOrder.value = featureReady('magi'); koharuOrder.value = false; }
+            else if (p.layout === 'opencv') { koharuOrder.value = false; magiOrder.value = false; }
+            var accelMap = {auto: 0, cpu: 1, coreml: 2, cuda: 3};
+            if (accelMap[p.accel] !== undefined) hwChoice.selection = accelMap[p.accel];
+            if (p.engine) {
+                for (var ei = 0; ei < engines.length; ei++) {
+                    if (engines[ei].id === p.engine) {
+                        if (engines[ei].ready) engineChoice.selection = ei;
+                        else notes.push('engine ' + p.engine + ' thiếu model');
+                        break;
+                    }
+                }
+            }
+            state = null; syncInputs();
+            status.text = 'Đã áp preset ' + key + (notes.length ? ' (' + notes.join(', ') + ')' : '') + '.';
+        };
         detailChoice.onChange = function () {
             state = null;
             if(detailChoice.selection.index===3 && !featureReady('koharu_highres')){

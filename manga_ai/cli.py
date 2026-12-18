@@ -236,7 +236,13 @@ def _dispatch_inner(request):
             if action == 'address_pdf_job':
                 return address_review.pdf_job(request['project'], request['source_folder'])
         if action == 'profile':
-            return service.save_profile(request['project'], request['profile'])
+            prof = request.get('profile') or {}
+            if request.get('preset'):
+                from .ui_capabilities import apply_preset_to_profile
+                state = service.load(request['project'])
+                base = state['profiles'][-1]['values'] if state.get('profiles') else None
+                prof = apply_preset_to_profile(request['preset'], prof, base_profile=base)
+            return service.save_profile(request['project'], prof)
         if action == 'preview_prompt':
             from .translation.prompts import compose, CORE
             return {'prompt': compose(request['profile']), 'core': CORE}
@@ -417,19 +423,38 @@ def _dispatch_inner(request):
         return suggest_font(request['manifest'],request['region_id'],request.get('text',''),request.get('cancel'))
     if operation == "scan":
         from .engine import analyse
+        preset_cfg = {}
+        if request.get('preset'):
+            from .ui_capabilities import workflow_preset
+            preset_cfg = workflow_preset(request['preset'])
+        if 'accel' not in request and preset_cfg.get('accel'):
+            os.environ['MANGA_ACCEL'] = preset_cfg['accel']
         return analyse(request["input"], request["out"], request.get("lang", "eng"),
-                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"), request.get('detector', 'opencv'), request.get('layout','opencv'), request.get('detail','standard'),
+                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"),
+                       request.get('detector', preset_cfg.get('detector', 'opencv')),
+                       request.get('layout', preset_cfg.get('layout', 'opencv')),
+                       request.get('detail', preset_cfg.get('detail', 'standard')),
                        skip_tesseract=request.get('skip_tesseract') is True)
     if operation == 'inspect_input_memory':
         from .input_memory import inspect_inputs
         return {'items': inspect_inputs(request['paths'], int(request.get('requested_channels', 0)))}
+    if operation == 'list_presets':
+        from .ui_capabilities import WORKFLOW_PRESETS
+        return {'presets': {k: dict(v) for k, v in WORKFLOW_PRESETS.items()}, 'default': 'balanced'}
+    if operation == 'get_preset':
+        from .ui_capabilities import workflow_preset
+        return {'name': request['name'], 'preset': workflow_preset(request['name'])}
     if operation == 'list_engines':
         from .engines import list_engines
         return list_engines()
     if operation == 'run_engine':
         from .engines import run_engine
+        engine_id = request.get('engine_id')
+        if engine_id is None and request.get('preset'):
+            from .ui_capabilities import workflow_preset
+            engine_id = workflow_preset(request['preset'])['engine']
         return run_engine(
-            request['engine_id'], request['manifest'], request['mapping'], request.get('cancel'),
+            engine_id, request['manifest'], request['mapping'], request.get('cancel'),
             request.get('preview', False), request.get('engine_version'),
             experimental_p5=request.get('experimental_p5', False),
             preserve_manifest=request.get('preserve_manifest', False))
@@ -454,6 +479,8 @@ def main(argv=None):
                         help="Chế độ tăng tốc phần cứng: auto, cpu, coreml hoặc cuda")
     sub = parser.add_subparsers(dest="command")
     from .model_registry import PROFILES
+    from .ui_capabilities import WORKFLOW_PRESETS
+    sub.add_parser("presets", help="Hiển thị các workflow preset (fast/balanced/quality)")
     health = sub.add_parser("doctor")
     health.add_argument('--profile', choices=PROFILES)
     health.add_argument('--verify-models', action='store_true')
@@ -464,6 +491,8 @@ def main(argv=None):
     clean.add_argument("manifest", type=Path)
     translate = sub.add_parser("translate", help="Dịch cả tập: tự thử lại, tiếp tục từ chỗ dừng, không giới hạn thời gian")
     translate.add_argument("--project", type=Path, required=True)
+    translate.add_argument("--preset", choices=tuple(WORKFLOW_PRESETS), default=None,
+                           help="Áp dụng preset dịch (fast/balanced/quality) vào profile trước khi chạy")
     translate.add_argument("--max-attempts", type=int, default=3)
     translate.add_argument("--no-exclude", action="store_true", help="Không tự loại banner, tựa, bản quyền, chữ ngoài bubble")
     translate.add_argument("--estimate-only", action="store_true")
@@ -475,7 +504,11 @@ def main(argv=None):
     scan.add_argument("--lang", default="eng")
     scan.add_argument("--order", choices=("rtl", "ltr"), default="rtl")
     scan.add_argument("--psm", type=int, default=11)
-    scan.add_argument('--detector', choices=('opencv', 'ai'), default='opencv')
+    scan.add_argument('--preset', choices=tuple(WORKFLOW_PRESETS), default=None,
+                      help="Áp dụng preset quét (fast/balanced/quality)")
+    scan.add_argument('--detector', choices=('opencv', 'ai'), default=None)
+    scan.add_argument('--layout', choices=('opencv', 'koharu', 'magi'), default=None)
+    scan.add_argument('--detail', choices=('standard', 'multiscale', 'koharu', 'koharu_highres'), default=None)
     scan.add_argument("--translations", type=Path)
     scan.add_argument("--min-conf", type=float, help=argparse.SUPPRESS)  # legacy CLI compatibility
     daemon_cmd = sub.add_parser("daemon", help="Worker nền tiết kiệm RAM trên 127.0.0.1")
@@ -484,6 +517,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.accel:
         os.environ["MANGA_ACCEL"] = args.accel
+    if args.command == "presets":
+        import json
+        print(json.dumps({'presets': WORKFLOW_PRESETS, 'default': 'balanced'}, ensure_ascii=False, indent=2))
+        return 0
     if args.command == "daemon":
         from .project_lock import project_lock
         from .worker_daemon import serve_daemon
@@ -543,6 +580,12 @@ def main(argv=None):
         # Automatic cast lookahead is disabled until facts can be retrieved
         # with a verified temporal boundary; --no-cast remains accepted.
         with project_lock(args.project):
+            if args.preset:
+                from .translation import service
+                from .ui_capabilities import apply_preset_to_profile
+                state = service.load(args.project)
+                base = state['profiles'][-1]['values'] if state.get('profiles') else None
+                service.save_profile(args.project, apply_preset_to_profile(args.preset, None, base_profile=base))
             if args.estimate_only:
                 print(json.dumps(autopilot.estimate(args.project), ensure_ascii=False, indent=2))
                 return 0
@@ -597,6 +640,13 @@ def main(argv=None):
         return 0
     if args.command == "scan":
         from .engine import analyse, render_clean
+        from .ui_capabilities import workflow_preset
+        preset_cfg = workflow_preset(args.preset) if args.preset else {}
+        if not args.accel and preset_cfg.get('accel'):
+            os.environ["MANGA_ACCEL"] = preset_cfg['accel']
+        detector = args.detector or preset_cfg.get('detector', 'opencv')
+        layout = args.layout or preset_cfg.get('layout', 'opencv')
+        detail = args.detail or preset_cfg.get('detail', 'standard')
         if not args.input.exists():
             parser.error("Đầu vào không tồn tại")
         supported = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"}
@@ -613,7 +663,8 @@ def main(argv=None):
         for index, source in enumerate(sources, 1):
             try:
                 target = run / f"{index:03d}_{source.stem}"
-                result = analyse(source, target, args.lang, args.order == "rtl", args.psm, detector=args.detector)
+                result = analyse(source, target, args.lang, args.order == "rtl", args.psm,
+                                 detector=detector, layout=layout, detail=detail)
                 if translations:
                     number = re.search(r'(\d+)$', source.stem)
                     key = str(int(number[1])) if number and (translations.get('filename_pages') or str(int(number[1])) in translations['pages']) else str(index)

@@ -69,7 +69,40 @@ WORKFLOW_PRESETS = {
 }
 
 
+PROFILE_PRESET_KEYS = frozenset({
+    'vision_mode', 'dialogue_review', 'group_size', 'context_segments',
+    'max_input_chars', 'json_mode', 'temperature',
+})
+MEMORY_PRESET_KEYS = frozenset({'story_mode', 'context_qa'})
+SCAN_PRESET_KEYS = frozenset({'detector', 'layout', 'detail', 'accel'})
+
+
 def workflow_preset(name):
     if name not in WORKFLOW_PRESETS:
         raise ValueError('Preset không hỗ trợ: ' + str(name))
     return dict(WORKFLOW_PRESETS[name])
+
+
+def apply_preset_to_profile(name, profile=None, *, base_profile=None):
+    """Merge workflow preset translation keys beneath explicit user overrides."""
+    preset = workflow_preset(name)
+    merged = dict(base_profile) if isinstance(base_profile, dict) else {}
+    for key in PROFILE_PRESET_KEYS:
+        if key in preset:
+            merged[key] = preset[key]
+    overrides = dict(profile) if isinstance(profile, dict) else {}
+    mem_override = overrides.pop('series_memory', None)
+    merged.update(overrides)
+    if mem_override is False:
+        merged['series_memory'] = False
+    else:
+        existing_mem = merged.get('series_memory') if isinstance(merged.get('series_memory'), dict) else None
+        if isinstance(mem_override, dict) or existing_mem is not None:
+            mem = dict(existing_mem or {})
+            for key in MEMORY_PRESET_KEYS:
+                if key in preset:
+                    mem[key] = preset[key]
+            if isinstance(mem_override, dict):
+                mem.update(mem_override)
+            merged['series_memory'] = mem
+    return merged

@@ -82,7 +82,7 @@ def _semantic(rows, targets, *, store=None, model_id='e5-small'):
 _DEFAULT_SEMANTIC = _semantic
 
 
-def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=None, store=None):
+def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=None, store=None, scope=None, fts=None):
     """Add only target-specific matches. Return explain data outside the prompt."""
     from .transport_ids import fact_chars
     per_target = {}
@@ -135,6 +135,25 @@ def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=
     stats = {'targets': len(targets), 'candidates': len(rows), 'semantic_batches': 0, 'semantic_pairs': 0}
     if cuts is not None:
         stats['filtered_by_scene'] = filtered
+    use_fts = bool(semantic) if fts is None else bool(fts)
+    if use_fts and store is not None and scope is not None and rows and targets:
+        fts_hits = 0
+        for target in targets:
+            eligible = per_target[target.id]
+            if not eligible or not target.source:
+                continue
+            added_for_target = 0
+            for fid in store.search_fts(scope, target.source, latest=None, limit=8, strict=True):
+                if fid not in eligible or target.id in scores.get(fid, {}):
+                    continue
+                scores.setdefault(fid, {})[target.id] = (1.0, 'fts')
+                fts_hits += 1
+                added_for_target += 1
+                if added_for_target >= 2:
+                    break
+        if fts_hits:
+            stats['fts_hits'] = fts_hits
+            status = 'exact_and_fts'
     if semantic:
         try:
             extra = _semantic_matches(rows, targets, per_target, scores, stats, store=store)
@@ -142,7 +161,7 @@ def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=
             # A failed late batch must also discard earlier semantic-only matches.
             status = 'exact_fallback'
         else:
-            if stats['semantic_batches']:
+            if stats['semantic_batches'] or stats.get('fts_hits'):
                 status = 'exact_and_semantic'
             for fact_id, matches in extra.items():
                 scores.setdefault(fact_id, {}).update(matches)
@@ -156,9 +175,9 @@ def add(payload, rows, targets, fits, *, semantic=False, cuts=None, compact_ids=
         trial = {**context, 'facts': facts}
         return fact_chars(trial, compact_ids) <= MAX_CHARS and fits({**payload, 'story_rag': trial})
 
-    # Reserve the full Exact result first. Extra E5 target IDs must never evict it.
+    # Reserve the full Exact result first. Extra FTS/E5 target IDs must never evict it.
     for semantic_only in (False, True):
-        matches = {key: {tid: pair for tid, pair in group.items() if (pair[1] == 'semantic') == semantic_only}
+        matches = {key: {tid: pair for tid, pair in group.items() if (pair[1] in ('fts', 'semantic')) == semantic_only}
                    for key, group in scores.items()}
         remaining = [row for row in ranked if matches[row['id']]]
 

@@ -277,6 +277,7 @@ tests/test_flat_finish.py
 tests/test_flat_ink.py
 tests/test_font_samples.py
 tests/test_force_clean.py
+tests/test_fts_and_presets.py
 tests/test_h0_approval_contract.py
 tests/test_h0_review_intent.js
 tests/test_hardware_dispatch.py
