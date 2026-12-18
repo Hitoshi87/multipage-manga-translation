@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -733,6 +734,214 @@ class CoverTitleBackwardCompatTests(unittest.TestCase):
         redrawn = redraw_title_region(src, [35, 55, 255, 155], self.root / "title_out", allow_ai_lama=False)
         self.assertEqual(redrawn["bg_type"], "screentone")
         self.assertGreater(redrawn["changed_pixels"], 300)
+
+
+class HighRes3000x4320PrecisionAndLatencyTests(unittest.TestCase):
+    """Wave-C 3000x4320 (13 MP) real-scan calibration, false-positive rejection, and latency tests."""
+
+    def test_3000x4320_dense_illustration_spine_gutter_banner_and_two_sfx_precision_and_latency(self):
+        h, w = 4320, 3000
+        page = np.full((h, w, 3), 251, np.uint8)
+
+        # 1) Dense cross-hatched illustration panel in top 22% (x=1508..2960, y=20..950)
+        cv2.rectangle(page, (1508, 20), (2960, 950), (15, 15, 15), 8)
+        for offset in range(-1000, 1600, 22):
+            cv2.line(
+                page,
+                (1516 + max(0, offset), 28 + max(0, -offset)),
+                (min(2952, 1516 + offset + 920), min(942, 28 - offset + 920)),
+                (30, 30, 30),
+                3,
+            )
+            cv2.line(
+                page,
+                (1516 + max(0, offset), 942 - max(0, -offset)),
+                (min(2952, 1516 + offset + 920), max(28, 942 + offset - 920)),
+                (35, 35, 35),
+                3,
+            )
+        cv2.ellipse(page, (2200, 420), (260, 180), 15, 0, 360, (18, 18, 18), -1)
+        cv2.circle(page, (1820, 300), 130, (25, 25, 25), 5)
+        for x in range(1560, 1920, 16):
+            cv2.line(page, (x, 60), (x + 25, 320), (20, 20, 20), 3)
+
+        # 2) Spine gutter shadow touching y=0 (11x268 at x=1317) + left/right outer-edge slivers
+        page[0:268, 1317:1328] = (28, 28, 28)
+        page[1500:2400, 0:16] = (24, 24, 24)
+        page[2600:3400, w - 14:w] = (22, 22, 22)
+
+        # 3) Giant 2400x2100 half-page character drawing (x=300..2700, y=1100..3200)
+        cv2.ellipse(page, (1500, 1700), (550, 500), 0, 0, 360, (16, 16, 16), 8)
+        cv2.ellipse(page, (1500, 1450), (520, 240), 0, 180, 360, (16, 16, 16), -1)
+        cv2.circle(page, (1300, 1680), 55, (18, 18, 18), 6)
+        cv2.circle(page, (1700, 1680), 55, (18, 18, 18), 6)
+        cv2.line(page, (1500, 1740), (1490, 1860), (18, 18, 18), 5)
+        cv2.ellipse(page, (1500, 1960), (110, 40), 0, 0, 180, (18, 18, 18), 6)
+        pts = np.array(
+            [[300, 3200], [520, 2250], [1100, 2100], [1900, 2100], [2480, 2250], [2700, 3200]],
+            np.int32,
+        )
+        cv2.polylines(page, [pts], True, (15, 15, 15), 10)
+        cv2.fillPoly(page, [np.array([[320, 3180], [540, 2320], [1080, 2200], [1020, 3180]], np.int32)], (22, 22, 22))
+        for y in range(2250, 3150, 28):
+            cv2.line(page, (1150, y), (2400, y + 35), (28, 28, 28), 3)
+
+        # 4) ONE real MENU.115 banner in quiet top-left margin
+        cv2.rectangle(page, (140, 110), (740, 260), (18, 18, 18), -1)
+        cv2.putText(page, "MENU.115", (178, 215), cv2.FONT_HERSHEY_SIMPLEX, 2.8, (250, 250, 250), 7, cv2.LINE_AA)
+        cv2.putText(page, "GOLDEN CURRY", (145, 480), cv2.FONT_HERSHEY_SIMPLEX, 4.4, (16, 16, 16), 16, cv2.LINE_AA)
+
+        # 5) TWO real SFX clusters (horizontal BOOM! + slanted SIZZLE)
+        cv2.putText(page, "BOOM!", (240, 3850), cv2.FONT_HERSHEY_SIMPLEX, 6.2, (12, 12, 12), 26, cv2.LINE_AA)
+        _draw_rotated_text(page, "SIZZLE", (2150, 3800), angle_deg=26.0, font_scale=5.2, thickness=20)
+
+        # Verify header/banner detection precision and < 500ms latency (target < 250ms)
+        t0 = time.perf_counter()
+        hdr = detect_header_menu_regions(
+            page,
+            ocr_fn=lambda crop, b: "MENU.115" if b[1] < 300 else "黄金のカレー",
+        )
+        hdr_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(hdr_ms, 500.0, f"detect_header_menu_regions too slow on 3000x4320: {hdr_ms:.1f} ms")
+        self.assertEqual(hdr["width"], w)
+        self.assertEqual(hdr["height"], h)
+        self.assertEqual(len(hdr["header_regions"]), 1, f"Expected exactly 1 MENU.115 banner, got {hdr['header_regions']}")
+        banner = hdr["header_regions"][0]
+        self.assertEqual(banner["kind"], "chapter_banner")
+        self.assertIsNotNone(banner["keep_badge_bounds"])
+        kb, cb = banner["keep_badge_bounds"], banner["clean_bounds"]
+        self.assertLessEqual(kb[3], cb[1], "Native-scaled keep_badge_bounds and clean_bounds must not overlap")
+        self.assertLess(kb[0], 170)
+        self.assertGreater(cb[3], 470)
+
+        # Verify SFX detection precision (2 real SFX, 0 false illustration/gutter) and < 500ms latency
+        t0 = time.perf_counter()
+        sfx = scan_page_sfx(page, bubble_boxes=[banner["box"]])
+        sfx_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(sfx_ms, 500.0, f"scan_page_sfx too slow on 3000x4320: {sfx_ms:.1f} ms")
+        self.assertEqual(len(sfx), 2, f"Expected exactly 2 real SFX clusters, got {sfx}")
+        orientations = {r["orientation"] for r in sfx}
+        self.assertEqual(orientations, {"horizontal", "slanted"})
+        for r in sfx:
+            bx, by, bw, bh = r["box"]
+            self.assertGreater(by, 3300, f"Unexpected false detection in illustration/gutter zone: {r}")
+            self.assertLessEqual(bw * bh, int(0.12 * w * h))
+
+    def test_3000x4320_pure_interior_story_page_rejects_top_22_panels_hair_blocks_and_gutter(self):
+        h, w = 4320, 3000
+        page = np.full((h, w, 3), 250, np.uint8)
+
+        # Full-bleed cross-hatched panel touching y=0 (x=0..1440, y=0..980)
+        for offset in range(-1000, 1600, 18):
+            cv2.line(page, (max(0, offset), max(0, -offset)), (min(1440, offset + 980), min(980, -offset + 980)), (28, 28, 28), 3)
+            cv2.line(page, (max(0, offset), 980 - max(0, -offset)), (min(1440, offset + 980), max(0, 980 + offset - 980)), (32, 32, 32), 3)
+
+        # Framed top-right interior panel filled with chaotic pen art
+        cv2.rectangle(page, (1500, 20), (2960, 1020), (16, 16, 16), 8)
+        rng = np.random.default_rng(42)
+        for _ in range(180):
+            x1 = int(rng.integers(1520, 2900))
+            y1 = int(rng.integers(40, 980))
+            dx = int(rng.integers(-180, 180))
+            dy = int(rng.integers(-120, 120))
+            cv2.line(page, (x1, y1), (max(1510, min(2950, x1 + dx)), max(30, min(1010, y1 + dy))), (22, 22, 22), int(rng.integers(2, 6)))
+
+        # Spine gutter shadow touching y=0
+        page[0:268, 1317:1328] = (20, 20, 20)
+
+        # Giant 2490x2155 character art panel + solid black hair/coat polygon + 180 cross-hatch specks
+        cv2.rectangle(page, (268, 1100), (2758, 3255), (15, 15, 15), 8)
+        for _ in range(250):
+            x1 = int(rng.integers(290, 2730))
+            y1 = int(rng.integers(1120, 3230))
+            cv2.ellipse(
+                page,
+                (x1, y1),
+                (int(rng.integers(30, 220)), int(rng.integers(20, 140))),
+                int(rng.integers(0, 180)),
+                0,
+                220,
+                (22, 22, 22),
+                int(rng.integers(2, 7)),
+            )
+        cv2.rectangle(page, (220, 3420), (820, 3920), (16, 16, 16), -1)
+        hair_pts = np.array([[2150, 3420], [2680, 3500], [2780, 3920], [2420, 4080], [2120, 3820]], np.int32)
+        cv2.fillPoly(page, [hair_pts], (18, 18, 18))
+        for _ in range(180):
+            x = int(rng.integers(1080, 1880))
+            y = int(rng.integers(3450, 4020))
+            cv2.line(page, (x, y), (x + int(rng.integers(12, 36)), y + int(rng.integers(-24, 24))), (20, 20, 20), 4)
+
+        t0 = time.perf_counter()
+        hdr = detect_header_menu_regions(page)
+        hdr_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(hdr_ms, 500.0)
+        self.assertEqual(hdr["header_regions"], [], f"Expected 0 headers on pure interior page, got {hdr['header_regions']}")
+
+        t0 = time.perf_counter()
+        sfx = scan_page_sfx(page)
+        sfx_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(sfx_ms, 500.0)
+        self.assertEqual(sfx, [], f"Expected 0 false SFX on pure interior page, got {sfx}")
+
+    def test_3000x4320_caps_running_header_screentone_and_fast_overlay_save(self):
+        h, w = 4320, 3000
+        # 1) Running header strictly above uppermost panel border (y_bottom <= 0.08*H) + 16 SFX cap + fast 13MP overlay save
+        page = np.full((h, w, 3), 251, np.uint8)
+        cv2.putText(page, "WEEKLY CHEF", (2050, 135), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (25, 25, 25), 6, cv2.LINE_AA)
+        cv2.line(page, (120, 240), (2880, 240), (15, 15, 15), 8)
+        # Text line below panel border inside panel must NOT become running_header or chapter_banner
+        cv2.putText(page, "INSIDE ART", (200, 330), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (25, 25, 25), 6, cv2.LINE_AA)
+
+        # Native pitch=6 screentone patch with bold SFX (must remain classified as screentone!)
+        tone = _make_screentone(640, 960, pitch=6, dot=2, bg=248, ink=45)
+        page[500:1140, 180:1140] = tone
+        cv2.putText(page, "ZAP!", (340, 880), cv2.FONT_HERSHEY_SIMPLEX, 5.4, (10, 10, 10), 22, cv2.LINE_AA)
+
+        # 15 additional SFX clusters across the lower page -> total 16 candidates must cap to <= 12
+        for row in range(3):
+            for col in range(5):
+                cv2.putText(page, "POW", (150 + col * 560, 1750 + row * 820), cv2.FONT_HERSHEY_SIMPLEX, 3.6, (15, 15, 15), 14, cv2.LINE_AA)
+
+        hdr = detect_header_menu_regions(page)
+        self.assertEqual(len(hdr["header_regions"]), 1, f"Expected only 1 running_header, got {hdr['header_regions']}")
+        self.assertEqual(hdr["header_regions"][0]["kind"], "running_header")
+        self.assertEqual(hdr["header_regions"][0]["suggested_alignment"], "right")
+        self.assertLessEqual(hdr["header_regions"][0]["box"][1] + hdr["header_regions"][0]["box"][3], int(0.08 * h))
+
+        sfx = scan_page_sfx(page, bubble_boxes=[hdr["header_regions"][0]["box"]])
+        self.assertEqual(len(sfx), 12, "Output SFX list must be capped at 12 top regions per page")
+        zap = next((r for r in sfx if r["box"][1] < 1200 and r["box"][0] < 1200), None)
+        self.assertIsNotNone(zap, "Screentone SFX must be detected at 3000x4320")
+        self.assertEqual(zap["bg_complexity"], "screentone")
+        self.assertEqual(zap["redraw_difficulty"], "medium")
+
+        # 2) Verify header top-band cap <= 2 and menu_board cap <= 4 on 3000x4320
+        p_cap = np.full((h, w, 3), 252, np.uint8)
+        for idx in range(4):
+            cv2.putText(p_cap, f"TITLE BANNER {idx}", (220 + (idx % 2) * 1350, 180 + (idx // 2) * 320), cv2.FONT_HERSHEY_SIMPLEX, 3.0, (18, 18, 18), 10, cv2.LINE_AA)
+        for idx in range(6):
+            r, c = divmod(idx, 3)
+            bx0, by0 = 150 + c * 920, 1200 + r * 1400
+            cv2.rectangle(p_cap, (bx0, by0), (bx0 + 780, by0 + 1150), (15, 15, 15), 14)
+            for col_i in range(3):
+                for ch_i in range(5):
+                    cv2.putText(p_cap, "A", (bx0 + 120 + col_i * 220, by0 + 220 + ch_i * 190), cv2.FONT_HERSHEY_SIMPLEX, 3.0, (20, 20, 20), 10)
+        h_cap = detect_header_menu_regions(p_cap)["header_regions"]
+        self.assertLessEqual(sum(1 for r in h_cap if r["kind"] in ("chapter_banner", "running_header")), 2)
+        self.assertLessEqual(sum(1 for r in h_cap if r["kind"] == "menu_board"), 4)
+
+        # 3) Fast 13MP transparent RGBA overlay PNG save in redraw_hard_region (< 500ms total)
+        with tempfile.TemporaryDirectory() as td:
+            t0 = time.perf_counter()
+            rd = redraw_hard_region(page, [100, 1550, 620, 1820], Path(td) / "out_13mp", allow_ai_lama=False)
+            rd_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(rd_ms, 500.0, f"13MP redraw_hard_region too slow: {rd_ms:.1f} ms")
+            self.assertGreater(rd["changed_pixels"], 2000)
+            with Image.open(rd["overlay"]) as ov_img:
+                ov = np.asarray(ov_img)
+            self.assertEqual(ov.shape, (h, w, 4))
+            self.assertFalse(np.any(ov[:1500, :, 3] > 0))
 
 
 if __name__ == "__main__":

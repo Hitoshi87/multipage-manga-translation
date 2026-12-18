@@ -591,7 +591,14 @@ def _dispatch_inner(request):
         save_manifest = bool(request.get("save_manifest", False))
         if save_manifest and manifest_path is None:
             raise ValueError("save_manifest=True yêu cầu truyền manifest")
-        detected = header_menu_assist.detect_header_menu_regions(image_path, bubble_boxes=bubble_boxes)
+        m_regions = request.get("manifest_regions")
+        if m_regions is None and manifest is not None:
+            m_regions = manifest.get("regions")
+        detected = header_menu_assist.detect_header_menu_regions(
+            image_path,
+            bubble_boxes=bubble_boxes,
+            manifest_regions=m_regions,
+        )
         if save_manifest:
             header_menu_assist.upsert_header_regions(manifest, detected["header_regions"])
             write_json(manifest_path, manifest)

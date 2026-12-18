@@ -688,18 +688,40 @@ def _suppress_halftone_dots(binary: np.ndarray) -> np.ndarray:
             small_indices.append(idx)
 
     # Reject dense uniform grids of medium halftone dots (e.g. 5x5 or 6x6 dots spaced evenly).
+    # Use a 2D spatial hash grid (cell=26) so dense art scans stay O(N) instead of O(N^2).
     if len(small_indices) >= 8:
         pts = centroids[small_indices]
-        areas = stats[small_indices, cv2.CC_STAT_AREA]
-        for pos, idx in enumerate(small_indices):
-            dx = np.abs(pts[:, 0] - pts[pos, 0])
-            dy = np.abs(pts[:, 1] - pts[pos, 1])
-            near = (dx <= 26) & (dy <= 26)
-            near_areas = areas[near]
-            if len(near_areas) >= 7:
-                similar = np.abs(near_areas - areas[pos]) <= max(6, areas[pos] * 0.45)
-                if int(similar.sum()) >= 7:
-                    keep[idx] = 0
+        areas = stats[small_indices, cv2.CC_STAT_AREA].astype(np.float32)
+        cell_size = 26.0
+        grid: dict[tuple[int, int], list[int]] = {}
+        for pos in range(len(small_indices)):
+            gx = int(pts[pos, 0] // cell_size)
+            gy = int(pts[pos, 1] // cell_size)
+            grid.setdefault((gx, gy), []).append(pos)
+
+        for (gx, gy), cell_positions in grid.items():
+            neigh_pos: list[int] = []
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    bucket = grid.get((gx + ox, gy + oy))
+                    if bucket:
+                        neigh_pos.extend(bucket)
+            if len(neigh_pos) < 7:
+                continue
+            c_idx = np.asarray(cell_positions, dtype=np.int32)
+            n_idx = np.asarray(neigh_pos, dtype=np.int32)
+            cx = pts[c_idx, 0][:, None]
+            cy = pts[c_idx, 1][:, None]
+            ca = areas[c_idx][:, None]
+            nx = pts[n_idx, 0][None, :]
+            ny = pts[n_idx, 1][None, :]
+            na = areas[n_idx][None, :]
+            near = (np.abs(cx - nx) <= 26.0) & (np.abs(cy - ny) <= 26.0)
+            tol = np.maximum(6.0, ca * 0.45)
+            similar_counts = np.sum(near & (np.abs(na - ca) <= tol), axis=1)
+            for local_i, cnt in enumerate(similar_counts):
+                if int(cnt) >= 7:
+                    keep[small_indices[cell_positions[local_i]]] = 0
 
     return keep[labels]
 
@@ -730,16 +752,14 @@ def _extract_cv_sfx_strokes(
 
     allowed = (bubble_mask == 0) & (panel_mask == 0)
 
-    # 1) Dark strokes on lighter background (includes dark outlines of hollow/outlined SFX)
-    dark_contrast = (bg_hi.astype(np.int16) - gray.astype(np.int16)) >= 32
-    dark_cand = ((gray < 155) & dark_contrast & allowed).astype(np.uint8)
-    dark_clean = _suppress_halftone_dots(dark_cand)
-
-    # 2) Bright/white strokes on genuinely dark background (large window so thick white glyphs
-    # inside a dark panel don't self-dilute dark_share, while halftone patches stay rejected!)
+    # 1) Compute local mean & dark share first so dark-on-light and white-on-dark never self-fuse!
     blur_k = max(55, min(115, (min(h, w) // 7) | 1))
     local_mean = cv2.boxFilter(gray.astype(np.float32), -1, (blur_k, blur_k))
     dark_share = cv2.boxFilter((gray < 105).astype(np.float32), -1, (blur_k, blur_k))
+    in_dark_panel = (local_mean < 115.0) & (dark_share >= 0.52)
+
+    # 2) Bright/white strokes on genuinely dark background (large window so thick white glyphs
+    # inside a dark panel don't self-dilute dark_share, while halftone patches stay rejected!)
     bright_cand = (
         (gray > 205)
         & (local_mean < 150.0)
@@ -752,7 +772,7 @@ def _extract_cv_sfx_strokes(
         n, labels, stats, _ = cv2.connectedComponentsWithStats(bright_cand, connectivity=8)
         for idx in range(1, n):
             x, y, cw, ch, area = map(int, stats[idx])
-            if area < 20 or max(cw, ch) < 7 or area > int(0.08 * h * w):
+            if area < 20 or max(cw, ch) < 7 or area > int(0.08 * h * w) or (cw * ch) > int(0.12 * h * w):
                 continue
             x0, y0 = max(0, x - 4), max(0, y - 4)
             x1, y1 = min(w, x + cw + 4), min(h, y + ch + 4)
@@ -760,6 +780,15 @@ def _extract_cv_sfx_strokes(
             ring = (cv2.dilate(comp, np.ones((7, 7), np.uint8)) > 0) & (comp == 0)
             if ring.any() and float(np.median(gray[y0:y1, x0:x1][ring])) < 105.0:
                 bright_clean[y0:y1, x0:x1][comp > 0] = 1
+
+    # 3) Dark strokes on lighter background (strictly excluded from dark-panel interiors & bright-glyph neighborhoods)
+    dark_contrast = (bg_hi.astype(np.int16) - gray.astype(np.int16)) >= 32
+    dark_allowed = allowed & (~in_dark_panel)
+    if np.any(bright_clean):
+        bright_zone = cv2.dilate(bright_clean, np.ones((21, 21), np.uint8)) > 0
+        dark_allowed = dark_allowed & (~bright_zone)
+    dark_cand = ((gray < 155) & dark_contrast & dark_allowed).astype(np.uint8)
+    dark_clean = _suppress_halftone_dots(dark_cand)
 
     # 3) High-chroma colored SFX strokes
     chroma = np.ptp(rgb, axis=2)
@@ -849,21 +878,25 @@ def _estimate_cluster_angle_and_orientation(cluster_mask: np.ndarray) -> tuple[f
 
 def _classify_bg_complexity(
     rgb: np.ndarray,
-    gray: np.ndarray,
+    gray: np.ndarray | None,
     box: list[int],
     cluster_mask: np.ndarray,
 ) -> tuple[str, str]:
     """Classify local background around an SFX box into (bg_complexity, redraw_difficulty)."""
-    h, w = gray.shape
+    h, w = rgb.shape[:2]
     x, y, bw, bh = box
     pad = max(14, min(32, max(bw, bh) // 3))
     x0, y0 = max(0, x - pad), max(0, y - pad)
     x1, y1 = min(w, x + bw + pad), min(h, y + bh + pad)
     sub_rgb = rgb[y0:y1, x0:x1]
-    sub_gray = gray[y0:y1, x0:x1]
+    sub_gray = gray[y0:y1, x0:x1] if gray is not None else cv2.cvtColor(sub_rgb, cv2.COLOR_RGB2GRAY)
 
     local_fg = np.zeros((y1 - y0, x1 - x0), np.uint8)
-    local_fg[y - y0:y - y0 + bh, x - x0:x - x0 + bw] = cluster_mask
+    if cluster_mask.shape != (bh, bw):
+        cm = cv2.resize((cluster_mask > 0).astype(np.uint8), (bw, bh), interpolation=cv2.INTER_NEAREST)
+    else:
+        cm = (cluster_mask > 0).astype(np.uint8)
+    local_fg[y - y0:y - y0 + bh, x - x0:x - x0 + bw] = cm
     dilated_fg = cv2.dilate(local_fg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     ring = dilated_fg == 0
 
@@ -887,20 +920,42 @@ def _classify_bg_complexity(
     highpass = sub_f - cv2.boxFilter(sub_f, -1, (11, 11))
     hp_std = float(np.std(highpass[ring]))
     if non_med_share >= 0.045 and hp_std >= 10.0 and sub_gray.shape[0] >= 20 and sub_gray.shape[1] >= 20:
-        g_norm = highpass.copy()
-        g_norm[~ring] = 0.0
-        repeats = _repeat_vectors(sub_rgb, ring)
+        # Cap the correlation window to <= 220x220 native pixels so high-res crops stay < 3ms
+        # without downsampling away fine screentone dot frequencies!
+        sh, sw = sub_gray.shape
+        if sh > 220 or sw > 220:
+            win_h = min(sh, 220)
+            win_w = min(sw, 220)
+            best_win = (0, 0, -1)
+            for wy in (0, max(0, (sh - win_h) // 2), sh - win_h):
+                for wx in (0, max(0, (sw - win_w) // 2), sw - win_w):
+                    cnt = int(ring[wy:wy + win_h, wx:wx + win_w].sum())
+                    if cnt > best_win[2]:
+                        best_win = (wy, wx, cnt)
+            wy, wx, _ = best_win
+            c_rgb = sub_rgb[wy:wy + win_h, wx:wx + win_w]
+            c_hp = highpass[wy:wy + win_h, wx:wx + win_w]
+            c_ring = ring[wy:wy + win_h, wx:wx + win_w]
+        else:
+            c_rgb = sub_rgb
+            c_hp = highpass
+            c_ring = ring
+
+        g_norm = c_hp.copy()
+        g_norm[~c_ring] = 0.0
+        repeats = _repeat_vectors(c_rgb, c_ring)
+        ch, cw = c_hp.shape
         verified_2d = []
         for dx, dy in repeats[:12]:
-            ys_a = slice(0, sub_gray.shape[0] - dy)
-            ys_b = slice(dy, sub_gray.shape[0])
+            ys_a = slice(0, ch - dy)
+            ys_b = slice(dy, ch)
             if dx >= 0:
-                xs_a = slice(0, sub_gray.shape[1] - dx)
-                xs_b = slice(dx, sub_gray.shape[1])
+                xs_a = slice(0, cw - dx)
+                xs_b = slice(dx, cw)
             else:
-                xs_a = slice(-dx, sub_gray.shape[1])
-                xs_b = slice(0, sub_gray.shape[1] + dx)
-            both = ring[ys_a, xs_a] & ring[ys_b, xs_b]
+                xs_a = slice(-dx, cw)
+                xs_b = slice(0, cw + dx)
+            both = c_ring[ys_a, xs_a] & c_ring[ys_b, xs_b]
             if int(both.sum()) < 64:
                 continue
             a = g_norm[ys_a, xs_a][both]
@@ -914,21 +969,21 @@ def _classify_bg_complexity(
                 return "screentone", "medium"
 
         # Fallback autocorrelation check for halftone dots with mild noise
-        if std_g >= 12.0 and sub_gray.shape[0] >= 24 and sub_gray.shape[1] >= 24:
+        if std_g >= 12.0 and ch >= 24 and cw >= 24:
             best_ncc = 0.0
             for dy in range(0, 15, 2):
                 for dx in range(-14, 15, 2):
                     if dx * dx + dy * dy < 16 or (dy == 0 and dx <= 0):
                         continue
-                    ys_a = slice(0, sub_gray.shape[0] - dy)
-                    ys_b = slice(dy, sub_gray.shape[0])
+                    ys_a = slice(0, ch - dy)
+                    ys_b = slice(dy, ch)
                     if dx >= 0:
-                        xs_a = slice(0, sub_gray.shape[1] - dx)
-                        xs_b = slice(dx, sub_gray.shape[1])
+                        xs_a = slice(0, cw - dx)
+                        xs_b = slice(dx, cw)
                     else:
-                        xs_a = slice(-dx, sub_gray.shape[1])
-                        xs_b = slice(0, sub_gray.shape[1] + dx)
-                    both = ring[ys_a, xs_a] & ring[ys_b, xs_b]
+                        xs_a = slice(-dx, cw)
+                        xs_b = slice(0, cw + dx)
+                    both = c_ring[ys_a, xs_a] & c_ring[ys_b, xs_b]
                     if int(both.sum()) < 100:
                         continue
                     a = g_norm[ys_a, xs_a][both]
@@ -1024,6 +1079,235 @@ def _invoke_ocr(ocr_fn, crop: np.ndarray, box: list[int]) -> str:
     return str(out or "").strip()
 
 
+_SFX_WORK_MAX_DIM = 1200
+_SFX_RESIZE_TRIGGER = 1280
+_SFX_MAX_REGIONS = 12
+
+
+def _scale_work_box_to_native(
+    wx0: int,
+    wy0: int,
+    wx1: int,
+    wy1: int,
+    scale_x: float,
+    scale_y: float,
+    orig_w: int,
+    orig_h: int,
+) -> tuple[int, int, int, int]:
+    if scale_x == 1.0 and scale_y == 1.0:
+        return int(wx0), int(wy0), int(wx1), int(wy1)
+    nx0 = max(0, min(orig_w - 1, int(math.floor(wx0 / scale_x))))
+    ny0 = max(0, min(orig_h - 1, int(math.floor(wy0 / scale_y))))
+    nx1 = max(nx0 + 1, min(orig_w, int(math.ceil(wx1 / scale_x))))
+    ny1 = max(ny0 + 1, min(orig_h, int(math.ceil(wy1 / scale_y))))
+    return nx0, ny0, nx1, ny1
+
+
+def _score_and_validate_sfx_cluster(
+    work_cluster_mask: np.ndarray,
+    work_rgb: np.ndarray,
+    work_gray: np.ndarray,
+    work_barrier: np.ndarray,
+    work_bounds: tuple[int, int, int, int],
+    native_bounds: tuple[int, int, int, int],
+    member_comps: list[tuple],
+    work_shape: tuple[int, int],
+    orig_shape: tuple[int, int],
+    work_min_area: int,
+) -> tuple[bool, float, int]:
+    """Validate an SFX candidate against giant illustration, gutter bleed, hatching,
+    solid hair/coat block, and perimeter contrast guards.
+
+    Returns (is_valid, glyph_confidence, work_fg_area).
+    """
+    work_h, work_w = work_shape
+    orig_h, orig_w = orig_shape
+    wx0, wy0, wx1, wy1 = work_bounds
+    nx0, ny0, nx1, ny1 = native_bounds
+    wbw, wbh = wx1 - wx0, wy1 - wy0
+    nbw, nbh = nx1 - nx0, ny1 - ny0
+
+    num_glyph_components = len(member_comps)
+    if min(wbw, wbh) < 8 or not (1 <= num_glyph_components <= 28):
+        return False, 0.0, 0
+
+    # 1) Giant illustration & page-span limits (native coordinates)
+    orig_page_area = orig_w * orig_h
+    if (nbw * nbh) > int(0.12 * orig_page_area):
+        return False, 0.0, 0
+    if nbw > int(0.58 * orig_w) and nbh > int(0.58 * orig_h):
+        return False, 0.0, 0
+    if nbw > int(0.75 * orig_w) or nbh > int(0.75 * orig_h):
+        minor_major = min(nbw, nbh) / max(1.0, max(nbw, nbh))
+        if not (minor_major < 0.18 and 3 <= num_glyph_components <= 28):
+            return False, 0.0, 0
+
+    # 2) Scanner border / book-spine gutter bleed rejection
+    touches_edge = (
+        nx0 <= 4
+        or ny0 <= 4
+        or nx1 >= orig_w - 4
+        or ny1 >= orig_h - 4
+        or wx0 <= 1
+        or wy0 <= 1
+        or wx1 >= work_w - 1
+        or wy1 >= work_h - 1
+    )
+    aspect = max(nbw, nbh) / max(1.0, min(nbw, nbh))
+    min_edge_dim = max(14, int(min(orig_w, orig_h) * 0.012))
+    if touches_edge and (min(nbw, nbh) < min_edge_dim or aspect > 11.0):
+        return False, 0.0, 0
+    if aspect >= 14.0 and min(wbw, wbh) <= 8:
+        return False, 0.0, 0
+
+    # 3) Foreground area & solid black hair/coat fill ratio guard
+    work_fg_area = int(work_cluster_mask.sum())
+    work_page_area = work_w * work_h
+    if work_fg_area < work_min_area or work_fg_area > int(0.10 * work_page_area):
+        return False, 0.0, work_fg_area
+
+    fill_ratio = work_fg_area / max(1.0, wbw * wbh)
+    if fill_ratio > 0.78:
+        return False, 0.0, work_fg_area
+
+    # Oriented bounding box fill ratio (accurately handles slanted SFX vs sparse art outlines)
+    ys, xs = np.nonzero(work_cluster_mask)
+    if len(xs) < 6:
+        return False, 0.0, work_fg_area
+    pts_cv = np.column_stack((xs, ys)).astype(np.float32)
+    (_, _), (rw, rh), _ = cv2.minAreaRect(pts_cv)
+    oriented_area = max(1.0, float(rw * rh))
+    oriented_fill = work_fg_area / oriented_area
+    if oriented_fill > 0.82 and min(rw, rh) >= 14.0 and num_glyph_components <= 3:
+        return False, 0.0, work_fg_area
+    if (wbw * wbh) >= int(0.025 * work_page_area) and oriented_fill < 0.08:
+        return False, 0.0, work_fg_area
+
+    # 4) Tangled cross-hatch web (enclosed hole count) & stroke-width uniformity
+    contours, hierarchy = cv2.findContours(work_cluster_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    n_holes = 0
+    if hierarchy is not None:
+        hier = hierarchy[0]
+        for k, cnt in enumerate(contours):
+            if int(hier[k][3]) >= 0 and cv2.contourArea(cnt) >= 4.0:
+                n_holes += 1
+    if n_holes > 28 or (num_glyph_components <= 4 and n_holes > 16):
+        return False, 0.0, work_fg_area
+
+    dist = cv2.distanceTransform(work_cluster_mask, cv2.DIST_L2, 5)
+    nz = dist[work_cluster_mask > 0]
+    if nz.size == 0:
+        return False, 0.0, work_fg_area
+    stroke_med = float(np.median(nz) * 2.0)
+    stroke_p80 = float(np.percentile(nz, 80) * 2.0)
+    stroke_p90 = float(np.percentile(nz, 90) * 2.0)
+    stroke_ratio = stroke_p90 / max(1.0, stroke_med)
+
+    # Massive solid art silhouette fused with hairline pen strokes
+    if stroke_ratio > 4.2 and stroke_p90 >= 14.0:
+        return False, 0.0, work_fg_area
+
+    # Single/pair large hairline illustration drawing or hatching web
+    if (wbw * wbh) >= int(0.015 * work_page_area) and stroke_med <= 2.2 and stroke_p80 <= 2.8 and num_glyph_components <= 2:
+        return False, 0.0, work_fg_area
+
+    # Sparse hairline pen-ink illustration curves / stray contour arcs (1-2px thin with sparse fill)
+    if stroke_med <= 2.2 and stroke_p80 <= 2.6 and oriented_fill < 0.22:
+        return False, 0.0, work_fg_area
+    if num_glyph_components == 1 and stroke_p80 <= 2.6 and oriented_fill < 0.28:
+        return False, 0.0, work_fg_area
+
+    # Parallel thin cross-hatching stripes or dense tiny-speck clusters
+    if num_glyph_components >= 6 and stroke_med <= 2.4 and stroke_p80 <= 3.2:
+        hatch_like = 0
+        for comp in member_comps:
+            _, _, _, cw, ch, carea, _, _ = comp
+            c_aspect = max(cw, ch) / max(1.0, min(cw, ch))
+            c_fill = carea / max(1.0, cw * ch)
+            if carea < 26 or c_aspect >= 4.0 or c_fill < 0.22:
+                hatch_like += 1
+        if (hatch_like / num_glyph_components) >= 0.60:
+            return False, 0.0, work_fg_area
+
+    if num_glyph_components >= 8:
+        comp_areas = [float(comp[5]) for comp in member_comps]
+        med_a = float(np.median(comp_areas))
+        max_a = max(comp_areas)
+        tiny_frac = sum(1 for a in comp_areas if a < 28.0) / num_glyph_components
+        if tiny_frac >= 0.72 or (max_a / max(1.0, med_a) > 35.0 and med_a < 45.0):
+            return False, 0.0, work_fg_area
+
+    # 5) Meaningful contrast against immediate perimeter ring + hollowed solid hair/coat block guard
+    ring_pad = 6
+    rx0, ry0 = max(0, wx0 - ring_pad), max(0, wy0 - ring_pad)
+    rx1, ry1 = min(work_w, wx1 + ring_pad), min(work_h, wy1 + ring_pad)
+    local_mask = np.zeros((ry1 - ry0, rx1 - rx0), np.uint8)
+    local_mask[wy0 - ry0:wy1 - ry0, wx0 - rx0:wx1 - rx0] = work_cluster_mask
+    dilated = cv2.dilate(local_mask, np.ones((7, 7), np.uint8)) > 0
+    raw_ring = dilated & (local_mask == 0)
+    clean_ring = raw_ring & (work_barrier[ry0:ry1, rx0:rx1] == 0)
+    ring = clean_ring if int(clean_ring.sum()) >= 16 else raw_ring
+    if int(ring.sum()) < 10:
+        return False, 0.0, work_fg_area
+
+    sub_g = work_gray[ry0:ry1, rx0:rx1]
+    sub_rgb = work_rgb[ry0:ry1, rx0:rx1]
+    fg_bool = local_mask > 0
+    med_fg_g = float(np.median(sub_g[fg_bool]))
+    med_ring_g = float(np.median(sub_g[ring]))
+    med_fg_rgb = np.median(sub_rgb[fg_bool], axis=0).astype(np.float32)
+    med_ring_rgb = np.median(sub_rgb[ring], axis=0).astype(np.float32)
+    ring_contrast = max(abs(med_fg_g - med_ring_g), float(np.max(np.abs(med_fg_rgb - med_ring_rgb))))
+    if ring_contrast < 32.0:
+        return False, 0.0, work_fg_area
+
+    # Catch solid black hair/coat/shadow blocks whose outer rim was hollowed out by local MORPH_CLOSE:
+    # real hollow letters (O/B/A) have bright paper inside their holes, whereas a hollowed solid art
+    # silhouette has dark ink inside its interior matching med_fg_g!
+    crop_g = work_gray[wy0:wy1, wx0:wx1]
+    if med_fg_g < 120.0:
+        if float(np.mean(crop_g < 105)) > 0.78:
+            return False, 0.0, work_fg_area
+        ext_cnts, _ = cv2.findContours(work_cluster_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if ext_cnts:
+            filled = np.zeros_like(work_cluster_mask)
+            cv2.drawContours(filled, ext_cnts, -1, 1, -1)
+            hole_interior = (filled > 0) & (work_cluster_mask == 0)
+            hole_px = int(hole_interior.sum())
+            if hole_px >= 64:
+                same_tone_frac = float(np.mean(np.abs(crop_g[hole_interior].astype(np.float32) - med_fg_g) < 35.0))
+                if same_tone_frac >= 0.65 and (work_fg_area + hole_px) / oriented_area >= 0.55:
+                    return False, 0.0, work_fg_area
+
+    # 6) Compute glyph-likeness confidence score in [0.05, 0.99]
+    contrast_score = min(1.0, ring_contrast / 140.0)
+    if 0.18 <= oriented_fill <= 0.62:
+        fill_score = 1.0
+    elif oriented_fill < 0.18:
+        fill_score = max(0.2, oriented_fill / 0.18)
+    else:
+        fill_score = max(0.2, 1.0 - (oriented_fill - 0.62) / 0.25)
+
+    thickness_term = min(1.0, stroke_med / 4.0)
+    uniformity_term = max(0.2, 1.0 - max(0.0, stroke_ratio - 1.8) / 3.0)
+    stroke_score = 0.55 * thickness_term + 0.45 * uniformity_term
+
+    if 2 <= num_glyph_components <= 16:
+        comp_score = 1.0
+    elif num_glyph_components == 1 or num_glyph_components <= 24:
+        comp_score = 0.85
+    else:
+        comp_score = 0.70
+
+    hole_penalty = max(0.0, (n_holes / max(1.0, float(num_glyph_components)) - 3.0) * 0.12)
+    confidence = float(np.clip(
+        0.35 * contrast_score + 0.25 * fill_score + 0.25 * stroke_score + 0.15 * comp_score - hole_penalty,
+        0.05,
+        0.99,
+    ))
+    return True, confidence, work_fg_area
+
+
 def scan_page_sfx(
     image_or_path,
     bubble_boxes=(),
@@ -1034,37 +1318,60 @@ def scan_page_sfx(
 ) -> list[dict]:
     """Scan standalone sound-effect clusters outside bubble_boxes.
 
-    Returns a list of SFX region dicts with id, box, angle_deg, orientation,
-    visual_style, bg_complexity, redraw_difficulty, and raw_ocr.
+    Resolution-normalizes pages with max(H, W) > 1280 to a 1200px working grid
+    for scale-invariant clustering and <450ms latency, projecting surviving
+    candidates accurately back to native coordinates.
     """
     rgb = _load_rgb(image_or_path)
-    h, w = rgb.shape[:2]
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    orig_h, orig_w = rgb.shape[:2]
 
-    norm_bubbles = _normalize_boxes(bubble_boxes, w, h)
-    bubble_mask = np.zeros((h, w), np.uint8)
-    for bx, by, bw, bh in norm_bubbles:
-        x0, y0 = max(0, bx - 2), max(0, by - 2)
-        x1, y1 = min(w, bx + bw + 2), min(h, by + bh + 2)
-        bubble_mask[y0:y1, x0:x1] = 1
-
-    panel_mask = _detect_panel_frame_mask(gray)
-
+    tm_native: np.ndarray | None = None
     if text_mask is not None:
         tm = np.asarray(text_mask)
         if tm.ndim == 3:
             tm = tm[:, :, 0]
-        if tm.shape != (h, w):
+        if tm.shape != (orig_h, orig_w):
             raise ValueError("text_mask phải có cùng kích thước HxW với ảnh đầu vào")
-        raw_fg = ((tm > 0) & (bubble_mask == 0) & (panel_mask == 0)).astype(np.uint8)
+        tm_native = (tm > 0).astype(np.uint8)
+
+    if max(orig_h, orig_w) > _SFX_RESIZE_TRIGGER:
+        scale = float(_SFX_WORK_MAX_DIM) / float(max(orig_h, orig_w))
+        work_w = max(1, int(round(orig_w * scale)))
+        work_h = max(1, int(round(orig_h * scale)))
+        work_rgb = cv2.resize(rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    else:
+        work_w, work_h = orig_w, orig_h
+        work_rgb = rgb
+
+    scale_x = work_w / float(orig_w)
+    scale_y = work_h / float(orig_h)
+    work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+
+    norm_bubbles = _normalize_boxes(bubble_boxes, orig_w, orig_h)
+    work_bubble_mask = np.zeros((work_h, work_w), np.uint8)
+    for bx, by, bw, bh in norm_bubbles:
+        wx0 = max(0, int(math.floor(bx * scale_x)) - 2)
+        wy0 = max(0, int(math.floor(by * scale_y)) - 2)
+        wx1 = min(work_w, int(math.ceil((bx + bw) * scale_x)) + 2)
+        wy1 = min(work_h, int(math.ceil((by + bh) * scale_y)) + 2)
+        work_bubble_mask[wy0:wy1, wx0:wx1] = 1
+
+    work_panel_mask = _detect_panel_frame_mask(work_gray)
+
+    if tm_native is not None:
+        if work_w != orig_w or work_h != orig_h:
+            tm_work = cv2.resize(tm_native, (work_w, work_h), interpolation=cv2.INTER_NEAREST)
+        else:
+            tm_work = tm_native
+        raw_fg = ((tm_work > 0) & (work_bubble_mask == 0) & (work_panel_mask == 0)).astype(np.uint8)
         fg = _suppress_halftone_dots(raw_fg)
     else:
-        fg = _extract_cv_sfx_strokes(rgb, gray, bubble_mask, panel_mask)
+        fg = _extract_cv_sfx_strokes(work_rgb, work_gray, work_bubble_mask, work_panel_mask)
 
     if not np.any(fg):
         return []
 
-    # Connected components of candidate strokes -> graph-based proximity clustering
+    # Connected components of candidate strokes -> spatial-grid proximity clustering
     n_cc, labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
     comps = []
     for idx in range(1, n_cc):
@@ -1090,79 +1397,188 @@ def scan_page_sfx(
         if ra != rb:
             parent[rb] = ra
 
-    barrier = np.maximum(panel_mask, bubble_mask)
-    page_cap = max(16, min(42, int(round(min(h, w) * 0.036))))
+    barrier = np.maximum(work_panel_mask, work_bubble_mask)
+    page_cap = max(16, min(42, int(round(min(work_h, work_w) * 0.036))))
+    giant_dim = max(160, int(round(min(work_w, work_h) * 0.22)))
+    cell_size = max(16, page_cap)
+    large_span_thresh = cell_size * 4
 
-    for i in range(m):
+    grid: dict[tuple[int, int], list[int]] = {}
+    large_indices: list[int] = []
+    normal_indices: list[int] = []
+    for i, comp in enumerate(comps):
+        _, xi, yi, wi, hi, _, _, _ = comp
+        if wi > large_span_thresh or hi > large_span_thresh:
+            large_indices.append(i)
+        else:
+            normal_indices.append(i)
+            gx0, gx1 = xi // cell_size, (xi + wi) // cell_size
+            gy0, gy1 = yi // cell_size, (yi + hi) // cell_size
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    grid.setdefault((gx, gy), []).append(i)
+
+    def _try_link(i: int, j: int) -> None:
+        if find(i) == find(j):
+            return
         _, xi, yi, wi, hi, _, cxi, cyi = comps[i]
+        _, xj, yj, wj, hj, _, cxj, cyj = comps[j]
+        dx = max(0, max(xi, xj) - min(xi + wi, xj + wj))
+        if dx > page_cap:
+            return
+        dy = max(0, max(yi, yj) - min(yi + hi, yj + hj))
+        if dy > page_cap:
+            return
+        gap = math.hypot(dx, dy)
         si = max(wi, hi)
-        for j in range(i + 1, m):
-            _, xj, yj, wj, hj, _, cxj, cyj = comps[j]
-            sj = max(wj, hj)
-            # Compute box-to-box gap
-            dx = max(0, max(xi, xj) - min(xi + wi, xj + wj))
-            dy = max(0, max(yi, yj) - min(yi + hi, yj + hj))
-            gap = math.hypot(dx, dy)
-            adaptive_dist = min(page_cap, max(12.0, 0.55 * max(si, sj)))
-            if gap > adaptive_dist:
+        sj = max(wj, hj)
+        adaptive_dist = min(page_cap, max(9.0, 0.55 * max(si, sj)))
+        if gap > adaptive_dist:
+            return
+        max_s, min_s = (si, sj) if si >= sj else (sj, si)
+        # Prevent merging wildly different scales across a wide gap
+        if gap > 10.0 and max_s > max(12.0, min_s * 4.5):
+            return
+        # Prevent a giant illustration contour from pulling in an unrelated nearby SFX outside its box
+        if gap > 4.0 and max_s >= giant_dim and max_s > min_s * 4.5:
+            return
+        if _segment_crosses_barrier(barrier, (cxi, cyi), (cxj, cyj)):
+            return
+        union(i, j)
+
+    # Link normal components via 2D spatial grid
+    for i in normal_indices:
+        _, xi, yi, wi, hi, _, _, _ = comps[i]
+        gx0, gx1 = (xi // cell_size) - 1, ((xi + wi) // cell_size) + 1
+        gy0, gy1 = (yi // cell_size) - 1, ((yi + hi) // cell_size) + 1
+        seen: set[int] = set()
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                bucket = grid.get((gx, gy))
+                if not bucket:
+                    continue
+                for j in bucket:
+                    if j <= i or j in seen:
+                        continue
+                    seen.add(j)
+                    _try_link(i, j)
+
+    # Link large components against all spatially close components (only a few large components exist)
+    for i in large_indices:
+        _, xi, yi, wi, hi, _, _, _ = comps[i]
+        x_lo, x_hi = xi - page_cap, xi + wi + page_cap
+        y_lo, y_hi = yi - page_cap, yi + hi + page_cap
+        for j in range(m):
+            if j == i:
                 continue
-            # Prevent merging wildly different scales across a wide gap
-            if gap > 10.0 and max(si, sj) > max(12.0, min(si, sj) * 4.5):
+            _, xj, yj, wj, hj, _, _, _ = comps[j]
+            if xj + wj < x_lo or xj > x_hi or yj + hj < y_lo or yj > y_hi:
                 continue
-            if _segment_crosses_barrier(barrier, (cxi, cyi), (cxj, cyj)):
-                continue
-            union(i, j)
+            _try_link(i, j)
 
     groups: dict[int, list[int]] = {}
     for i in range(m):
         groups.setdefault(find(i), []).append(i)
 
-    candidates = []
+    if work_w == orig_w and work_h == orig_h:
+        work_min_area = min_area
+    else:
+        work_min_area = max(min(min_area, 150), int(round(min_area * scale_x * scale_y)))
+
+    scored_candidates: list[dict] = []
     for member_indices in groups.values():
-        xs0 = [comps[i][1] for i in member_indices]
-        ys0 = [comps[i][2] for i in member_indices]
-        xs1 = [comps[i][1] + comps[i][3] for i in member_indices]
-        ys1 = [comps[i][2] + comps[i][4] for i in member_indices]
-        x0, y0, x1, y1 = min(xs0), min(ys0), max(xs1), max(ys1)
-        bw, bh = x1 - x0, y1 - y0
-        if min(bw, bh) < 8 or (bw * bh) > int(0.45 * h * w):
+        if not (1 <= len(member_indices) <= 28):
+            continue
+        member_comps = [comps[i] for i in member_indices]
+        wx0 = min(c[1] for c in member_comps)
+        wy0 = min(c[2] for c in member_comps)
+        wx1 = max(c[1] + c[3] for c in member_comps)
+        wy1 = max(c[2] + c[4] for c in member_comps)
+        wbw, wbh = wx1 - wx0, wy1 - wy0
+        if min(wbw, wbh) < 8:
             continue
 
-        cluster_mask = np.zeros((bh, bw), np.uint8)
-        for i in member_indices:
-            idx = comps[i][0]
-            sub = labels[y0:y1, x0:x1] == idx
-            cluster_mask[sub] = 1
+        nx0, ny0, nx1, ny1 = _scale_work_box_to_native(
+            wx0, wy0, wx1, wy1, scale_x, scale_y, orig_w, orig_h,
+        )
+        nbw, nbh = nx1 - nx0, ny1 - ny0
 
-        fg_area = int(cluster_mask.sum())
-        if fg_area < min_area or fg_area > int(0.25 * h * w):
-            continue
-
-        # Reject residual straight axis-aligned thin rule/border
-        aspect = max(bw, bh) / max(1.0, min(bw, bh))
-        if aspect >= 14.0 and min(bw, bh) <= 8 and (fg_area / max(1, bw * bh)) >= 0.65:
-            continue
-
-        # Ensure outside bubble_boxes
+        # Quick native bubble exclusion before mask build
         overlap_max = 0.0
         for bx, by, bbw, bbh in norm_bubbles:
-            ox = max(0, min(x1, bx + bbw) - max(x0, bx))
-            oy = max(0, min(y1, by + bbh) - max(y0, by))
-            overlap_max = max(overlap_max, (ox * oy) / max(1, bw * bh))
+            ox = max(0, min(nx1, bx + bbw) - max(nx0, bx))
+            oy = max(0, min(ny1, by + bbh) - max(ny0, by))
+            overlap_max = max(overlap_max, (ox * oy) / max(1, nbw * nbh))
         if overlap_max >= 0.35:
             continue
 
-        box = [int(x0), int(y0), int(bw), int(bh)]
-        angle_deg, orientation = _estimate_cluster_angle_and_orientation(cluster_mask)
-        bg_complexity, redraw_difficulty = _classify_bg_complexity(rgb, gray, box, cluster_mask)
-        crop = rgb[y0:y1, x0:x1]
+        # Fast size pre-check before allocating cluster_mask
+        if (nbw * nbh) > int(0.12 * orig_w * orig_h) or (nbw > int(0.58 * orig_w) and nbh > int(0.58 * orig_h)):
+            continue
+
+        sub_labels = labels[wy0:wy1, wx0:wx1]
+        work_cluster_mask = np.zeros((wbh, wbw), np.uint8)
+        for comp in member_comps:
+            work_cluster_mask[sub_labels == comp[0]] = 1
+
+        is_valid, confidence, work_fg_area = _score_and_validate_sfx_cluster(
+            work_cluster_mask,
+            work_rgb,
+            work_gray,
+            barrier,
+            (wx0, wy0, wx1, wy1),
+            (nx0, ny0, nx1, ny1),
+            member_comps,
+            (work_h, work_w),
+            (orig_h, orig_w),
+            work_min_area,
+        )
+        if not is_valid:
+            continue
+
+        scored_candidates.append({
+            "confidence": round(confidence, 4),
+            "work_fg_area": work_fg_area,
+            "work_bounds": (wx0, wy0, wx1, wy1),
+            "native_bounds": (nx0, ny0, nx1, ny1),
+            "work_cluster_mask": work_cluster_mask,
+        })
+
+    if not scored_candidates:
+        return []
+
+    # Rank by glyph-likeness confidence and cap output to at most 12 top SFX regions per page
+    scored_candidates.sort(key=lambda item: (-item["confidence"], -item["work_fg_area"]))
+    top_candidates = scored_candidates[:_SFX_MAX_REGIONS]
+
+    native_gray_ref = work_gray if (work_w == orig_w and work_h == orig_h) else None
+    inv_area_scale = 1.0 / max(1e-9, scale_x * scale_y)
+
+    candidates = []
+    for cand in top_candidates:
+        wx0, wy0, wx1, wy1 = cand["work_bounds"]
+        nx0, ny0, nx1, ny1 = cand["native_bounds"]
+        nbw, nbh = nx1 - nx0, ny1 - ny0
+        box = [int(nx0), int(ny0), int(nbw), int(nbh)]
+        work_cluster_mask = cand["work_cluster_mask"]
+
+        angle_deg, orientation = _estimate_cluster_angle_and_orientation(work_cluster_mask)
+        bg_complexity, redraw_difficulty = _classify_bg_complexity(rgb, native_gray_ref, box, work_cluster_mask)
+        crop = rgb[ny0:ny1, nx0:nx1]
         raw_ocr = _invoke_ocr(ocr_fn, crop, box)
-        visual_style = _classify_visual_style(cluster_mask, gray[y0:y1, x0:x1], orientation, angle_deg, raw_ocr)
+        visual_style = _classify_visual_style(
+            work_cluster_mask,
+            work_gray[wy0:wy1, wx0:wx1],
+            orientation,
+            angle_deg,
+            raw_ocr,
+        )
         translation = translate_sfx_jp(raw_ocr, context_hint=f"{bg_complexity} {redraw_difficulty}") if raw_ocr else None
+        native_area = cand["work_fg_area"] if (work_w == orig_w and work_h == orig_h) else int(round(cand["work_fg_area"] * inv_area_scale))
 
         candidates.append({
             "box": box,
-            "area": fg_area,
+            "area": native_area,
             "angle_deg": angle_deg,
             "orientation": orientation,
             "visual_style": visual_style,
@@ -1170,10 +1586,11 @@ def scan_page_sfx(
             "redraw_difficulty": redraw_difficulty,
             "raw_ocr": raw_ocr,
             "translation": translation,
+            "confidence": cand["confidence"],
         })
 
-    # Sort deterministically in manga reading order: top band then right-to-left
-    band_h = max(40, h // 10)
+    # Sort surviving top candidates deterministically in manga reading order: top band then right-to-left
+    band_h = max(40, orig_h // 10)
     candidates.sort(key=lambda item: (item["box"][1] // band_h, -item["box"][0], item["box"][1]))
 
     results: list[dict] = []
