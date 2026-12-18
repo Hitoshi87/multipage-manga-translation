@@ -6,7 +6,7 @@
 
 👉 **[Hướng dẫn sử dụng tối ưu & khai thác tối đa sức mạnh V7](docs/runtime/optimal_workflow_guide.md)** · [Koharu HighRes 1920](docs/architecture/KOHARU_MMT.md) · [Kiến trúc MMT](docs/architecture/MMT_V6_PRE_DESKTOP.md) · [Hướng dẫn bật tính năng nâng cao](docs/runtime/upgrade-status.md) · [Nghiên cứu 5 đợt](docs/research/README.md) · [Kế hoạch app desktop](docs/plans/MMT_DESKTOP_EXPORT_PLAN.md)
 
-[Bản chính thức V6.0.0 trên GitHub](https://github.com/Hitoshi87/multipage-manga-translation/releases/tag/v6.0.0) · [Thay đổi, lỗi còn lại và kế hoạch cải thiện](CHANGELOG.md#mmt-v600--2026-12-11)
+[Bản chính thức V6.0.0 trên GitHub](https://github.com/Hitoshi87/multipage-manga-translation/releases/tag/v6.0.0) · [Ghi chú V7 trên `main`](CHANGELOG.md) · [Tiến độ & việc còn mở](MMT_PROGRESS.md)
 
 ```
 ảnh gốc → nhận diện & OCR → duyệt vùng → clean → typeset → PSD / PDF / JPEG
@@ -18,8 +18,8 @@ Bạn có thể cung cấp bản dịch hoặc thử tính năng dịch AI tùy 
 | --- | --- |
 | Giao diện Photoshop | `1107-ui.7` |
 | Engine tùy chọn | `1107-shadow-0.5` — output cần duyệt |
-| Engine mặc định | `baseline-1` |
-| Đã kiểm thử thực tế | Apple M4 (macOS ARM64, CoreML), NVIDIA RTX 3050 (Linux, CUDA). Windows/NVIDIA chưa xác thực native |
+| Engine mặc định | `baseline-1` *(CLI `scan` nhẹ / fallback; tab **Tự động** & preset `balanced` ưu tiên `1107-shadow-0.5`)* |
+| Đã kiểm thử thực tế | Apple M4 (macOS ARM64, CoreML, xuất native Adobe Photoshop 2025 PDF+PSD giữ layer), NVIDIA RTX 3050 (Linux, CUDA). Windows/NVIDIA chưa xác thực native |
 
 ## Mục lục
 

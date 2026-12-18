@@ -1,6 +1,6 @@
 # Hướng dẫn nâng cấp và trạng thái kiểm thử MMT
 
-Lịch sử dưới đây bắt đầu từ Engine 1107 và mốc `8a33183`. Phần xuất và khôi phục được cập nhật ngày 12/12/2026 trên bản phát triển sau `74c91bb`. [Lịch sử thay đổi](../../CHANGELOG.md)
+Lịch sử dưới đây bắt đầu từ Engine 1107 và mốc `8a33183`. Bản nâng cấp & kiểm toán **MMT V7** (18/12/2026) đã được gộp lên `main`; xem [Lịch sử thay đổi](../../CHANGELOG.md), [MMT_PROGRESS.md](../../MMT_PROGRESS.md) và [hướng dẫn V7](optimal_workflow_guide.md).
 
 ## Đợt 6.4.1 · Visual QA sau dịch (Beta)
 

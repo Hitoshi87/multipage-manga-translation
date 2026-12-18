@@ -43,7 +43,7 @@ MMT V7 cung cấp 3 Preset nhanh (**`fast` — Nhanh**, **`balanced` — Cân b�
 | :--- | :--- | :--- | :--- | :--- |
 | **OCR & PSM** | `jpn_vert` (`psm=5`) | `jpn_vert` (`psm=5`) | `jpn_vert` (`psm=5`) | Trong luồng dịch tự động có thêm Baberu OCR + định tuyến Visual OCR theo `max_token_cost`. |
 | **Detector / Layout / Detail** | `ai` / `koharu` / `standard` | `ai` / `koharu` / `koharu_highres` | `ai` / `koharu` / `koharu_highres` | `koharu_highres` (1920) bắt chữ nhỏ, lọc bóng ma trên mặt và sinh `room_shape` sạch cho dàn chữ kim cương. |
-| **Engine xoá chữ (`Clean`)** | `baseline` | **`1107`** (`1107-shadow-0.5`) | **`art_draft`** (`art-draft-0.1`) | `1107` cần `animeheadsv3.onnx` (`download-models --profile 1107` hoặc `all`); cân bằng giữa tỷ lệ tự clean và an toàn nét vẽ. `art_draft` dùng khi nhiều chữ đè lên screentone phức tạp (nháp cần rà ảnh sau clean). |
+| **Engine xoá chữ (`Clean`)** | `baseline` | **`1107`** (`1107-shadow-0.5`) | **`art_draft`** (`art-draft-0.1`) | `1107` cần `animeheadsv3.onnx` (`download-models --profile 1107` hoặc `all`). Bóng đã vẽ pixel ở `1107` (hoặc cắt mép mờ `review_ids`) giữ **hiện** chữ Việt kèm nhãn `[CẦN DUYỆT CLEAN]`; chỉ ẩn `[CẦN CLEAN — CHỮ ẨN]` ở vùng bị guard (`1107_HIGHRES_PROTECTED`/`1107_ROLE_GUARD_*`), vùng chưa vẽ pixel hoặc `ink_clipped_ids`. `art_draft` dùng khi nhiều chữ đè lên screentone phức tạp (nháp cần rà ảnh sau clean). |
 | **Chế độ ảnh gửi Dịch** | `off` | `target_crop` | `page` | `target_crop` gửi ảnh crop cận vùng thoại; `page` gửi cả trang để nhìn toàn cảnh hành động/vai. |
 | **Cỡ nhóm / Ngữ cảnh / Max chars** | `25` / `6` / `24000` | `20` / `8` / `36000` | `15` / `12` / `48000` | Dùng `translate --preset <tên> --estimate-only` để mô phỏng tạm trong bộ nhớ mà không sửa file project. |
 | **Kiểm tra sau dịch & RAG** | Tắt | Bật `dialogue_review` | Bật `dialogue_review` + `context_qa` + `story_mode=semantic` | `dialogue_review` gọi thêm 1 lượt biên tập ngữ cảnh sau mỗi nhóm. |
@@ -136,7 +136,7 @@ Ten_Bo_Truyen/
 ### Bước 3 — Rà soát siêu tốc sau khi hoàn tất (10–15 phút cho cả tập)
 1. Xem **`BAO_CAO.html`** tự động mở cuối lượt chạy (hoặc bấm **`Nhật–Việt đã lưu`** để đọc lướt bảng đối chiếu song ngữ Nhật – Việt nháp – Việt biên tập của toàn tập ngay trên trình duyệt).
 2. Mở lại script, bấm **`3. Rà soát nhanh trong Photoshop`**:
-   - Công cụ chỉ lọc ra đúng vài trang/vùng có cảnh báo (`[CẦN CLEAN — CHỮ ẨN]` hoặc `[RÀ SOÁT CHỮ]`).
+   - Công cụ lọc nhanh các trang/vùng có cảnh báo (`[CẦN CLEAN — CHỮ ẨN]`, `[CẦN DUYỆT CLEAN]` hoặc `[RÀ SOÁT CHỮ]`).
    - Với bóng muốn đổi cách ngắt dòng: chọn phương án bố cục gợi ý sẵn trong danh sách xếp hạng mà không cần gõ Enter thủ công.
 3. Nếu đọc lại phát hiện muốn **đổi tên nhân vật / bỏ hậu tố `-san` / chỉnh lại cỡ chữ hoặc giãn dòng trên toàn bộ 185 file đã xuất**:
    - Vào tab **`3. Typeset & xuất`** → bấm **`Sửa PDF/PSD hàng loạt: khung / font / giãn dòng / 5 tên / dấu câu`** → công cụ tự dàn lại hàng loạt từ dữ liệu đã lưu trong vài phút, **tốn 0 đồng API và không cần quét hay clean lại**.
