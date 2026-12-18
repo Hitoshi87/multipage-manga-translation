@@ -375,19 +375,6 @@ def _paper_fill(rgb_crop, mask=None):
     return [255, 255, 255]
 
 
-def _masks_match(mask, expected, min_iou=0.99):
-    if expected is None or mask.shape != expected.shape:
-        return False
-    if np.array_equal(mask, expected):
-        return True
-    a = mask > 0
-    b = expected > 0
-    union = int(np.count_nonzero(a | b))
-    if union == 0:
-        return True
-    return int(np.count_nonzero(a & b)) / union >= min_iou
-
-
 def region_ocr(rgb, candidate, lang, cancel=None, *, word_reader=None):
     """OCR a geometry-defined interior at 2x; never expand the cleaning region."""
     x, y, w, h = candidate["box"]
@@ -1006,7 +993,7 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
             proof=supported_mask(proof_rgb,geometry,*model_proof)
             expected=project_mask(proof,region['box']) if proof is not None else None
             if (project_box(geometry['box'],size,[manifest['width'],manifest['height']])!=region['box'] or
-                not _masks_match(mask,expected,min_iou=0.99)):
+                expected is None or not np.array_equal(mask,expected)):
                 skipped.append(region['id']);blocked[region['id']]='Không xác minh được mask chữ và vùng bảo vệ mặt';continue
         if region.get('detector') == 'hybrid_closed_balloon':
             from .bubble_refinement import closed_interior
