@@ -32,6 +32,8 @@ LANGUAGES = ("eng", "jpn", "jpn_vert", "chi_sim", "chi_tra", "kor")
 _OCR_EVIDENCE = OrderedDict()
 _OCR_EVIDENCE_LIMIT = 512
 _TESS_LANG_CACHE = {}
+EVIDENCE_VERSION = 2
+CLEAN_POLICY_VERSION = 2
 
 
 def _has_japanese(lang):
@@ -1063,7 +1065,8 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                 if proof is not None:
                     rx, ry, rw, rh = region['box']
                     fill = _paper_fill(rgb[ry:ry+rh, rx:rx+rw], (proof == 0).astype(np.uint8))
-                    region.update(_mask=proof,clean_method='model_supported_text',auto_clean=True,warnings=[],fill=fill)
+                    region.update(_mask=proof,clean_method='model_supported_text',auto_clean=True,warnings=[],fill=fill,
+                                  proof_accel=os.environ.get('MANGA_ACCEL', 'auto').lower())
     if layout not in ('opencv','koharu','magi'):raise ValueError('Model bố cục không hợp lệ')
     if layout == 'koharu' and highres is not None:
         panels = [p['box'] for p in highres['panel']]
@@ -1106,7 +1109,10 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
     masks.mkdir(exist_ok=True)
     for region in regions:
         region['bubble_font_style'] = bubble_font_style(region)
-        save_image(masks / (region["id"] + ".png"), region.pop("_mask"))
+        raw_mask = region.pop("_mask")
+        if region.get('clean_method') == 'model_supported_text':
+            region['proof_sha256'] = hashlib.sha256(np.ascontiguousarray(raw_mask, dtype=np.uint8).tobytes()).hexdigest()
+        save_image(masks / (region["id"] + ".png"), raw_mask)
     save_image(out / "original.png", original_rgb)
     # ScriptUI draws its live region overlays on the unmarked thumbnail.
     # Avoid writing unused full-res preview.png (~7 MiB/page) or copying full RGB.
@@ -1125,7 +1131,8 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         x, y, _, _ = region["box"]
         cv2.putText(thumb_arr, region["id"], (round(x * sx_t), max(10, round(y * sy_t) - 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1)
     Image.fromarray(thumb_arr).save(out / "preview_small.png", compress_level=3)
-    manifest = {"schema": 1, "input": str(Path(input_path).resolve()), "width": original_size[0],
+    manifest = {"schema": 1, "evidence_version": EVIDENCE_VERSION, "clean_policy_version": CLEAN_POLICY_VERSION,
+                "input": str(Path(input_path).resolve()), "width": original_size[0],
                 "height": original_size[1], 'analysis_size':analysis_size, 'detection_detail':detail, "lang": lang, "rtl": bool(rtl), "regions": regions,
                 "ignored_words": max(0, ignored), "seconds": round(time.monotonic()-started, 3),
                 "mapping": [], 'detector': detector, 'panels': panels,
@@ -1196,6 +1203,9 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
             skip_reason_codes[region['id']] = 'TEXT_MASK_EMPTY'
             continue
         if region.get('clean_method')=='model_supported_text':
+            recorded_sha = region.get('proof_sha256')
+            if recorded_sha and hashlib.sha256(np.ascontiguousarray(mask, dtype=np.uint8).tobytes()).hexdigest() != recorded_sha:
+                skipped.append(region['id']);blocked[region['id']]='Không xác minh được mask chữ và vùng bảo vệ mặt';continue
             from .balloon_clean import page_evidence, supported_mask
             size=manifest.get('analysis_size',[manifest['width'],manifest['height']])
             if proof_rgb is None:proof_rgb=cv2.resize(rgb,tuple(size),interpolation=cv2.INTER_AREA)
@@ -1203,11 +1213,29 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
             geometry=region.get('analysis_geometry',region)
             proof=supported_mask(proof_rgb,geometry,*model_proof)
             expected=project_mask(proof,region['box']) if proof is not None else None
-            rad = max(1, math.ceil(max(manifest['width'] / max(1, size[0]), manifest['height'] / max(1, size[1]))))
-            if (project_box(geometry['box'],size,[manifest['width'],manifest['height']])!=region['box'] or
-                not _masks_match_boundary(mask,expected,radius=rad,min_iou=0.99)):
+            same_box = project_box(geometry['box'],size,[manifest['width'],manifest['height']])==region['box']
+            if not same_box or expected is None:
                 skipped.append(region['id']);blocked[region['id']]='Không xác minh được mask chữ và vùng bảo vệ mặt';continue
+            if not np.array_equal(mask, expected):
+                is_legacy = (manifest.get('evidence_version', 1) < EVIDENCE_VERSION
+                             or manifest.get('clean_policy_version', 0) < CLEAN_POLICY_VERSION)
+                cur_accel = os.environ.get('MANGA_ACCEL', 'auto').lower()
+                proof_accel = str(region.get('proof_accel') or '').lower()
+                allow_drift = is_legacy or not (proof_accel == 'cpu' and cur_accel == 'cpu')
+                rad = min(3, max(1, math.ceil(max(manifest['width'] / max(1, size[0]), manifest['height'] / max(1, size[1])))))
+                if not allow_drift or not _masks_match_boundary(mask, expected, radius=rad, min_iou=0.99):
+                    skipped.append(region['id']);blocked[region['id']]='Không xác minh được mask chữ và vùng bảo vệ mặt';continue
             mask = expected
+            if protected is not None and np.any(protected[y:y+h, x:x+w] & (mask > 0)):
+                skipped.append(region['id'])
+                blocked[region['id']] = 'HighRes giữ lại chữ hoặc SFX chưa duyệt'
+                skip_reason_codes[region['id']] = 'HIGHRES_PROTECTED'
+                continue
+            if not np.any(mask):
+                skipped.append(region['id'])
+                blocked[region['id']] = 'Mask rỗng: chưa xóa được chữ, cần clean thủ công'
+                skip_reason_codes[region['id']] = 'TEXT_MASK_EMPTY'
+                continue
         if region.get('detector') == 'hybrid_closed_balloon':
             from .bubble_refinement import closed_interior
             geometry = region.get('analysis_geometry', region)

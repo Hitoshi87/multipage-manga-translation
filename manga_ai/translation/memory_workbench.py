@@ -381,7 +381,24 @@ def _prescan(store, project, root, binding, request, *, allow_unverified=False):
 def dispatch(request):
     project = Path(request['project']).resolve()
     project_root = project.parent
-    settings = request['settings']
+    saved_settings = None
+    if project.is_file():
+        try:
+            loaded = service.load(project)
+            if loaded.get('profiles') and isinstance(loaded['profiles'][-1]['values'].get('series_memory'), dict):
+                saved_settings = loaded['profiles'][-1]['values']['series_memory']
+        except (OSError, ValueError, KeyError, TypeError):
+            saved_settings = None
+    if request.get('settings') is not None:
+        settings = dict(request['settings']) if isinstance(request['settings'], dict) else request['settings']
+        if (isinstance(settings, dict) and saved_settings
+                and 'allow_unverified_context' not in settings
+                and 'allow_unverified_context' in saved_settings):
+            settings['allow_unverified_context'] = saved_settings['allow_unverified_context']
+    elif saved_settings is not None:
+        settings = dict(saved_settings)
+    else:
+        raise ValueError('Thiếu cấu hình Series Memory')
     context.validate_setting(settings)
     draft = context.allow_unverified(settings)
     root = context._storage_root(project_root, settings)

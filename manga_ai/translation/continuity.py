@@ -165,7 +165,7 @@ def _drop_context_item(payload, field, priorities):
 def context_details(payload, context, memory):
     """Record only dispatched role IDs and explain exclusions outside the provider request."""
     roles = {s['id']: {field: s[field]['id'] for field in ('speaker', 'addressee')
-                       if s.get(field, {}).get('status') == 'confirmed'} for s in payload['segments']}
+                       if s.get(field, {}).get('status') in ('confirmed', 'draft_confirmed')} for s in payload['segments']}
     kept = {s['id'] for s in payload.get('context_only', [])}
     omitted = [{'item': s['id'], 'reason': 'context_trimmed', 'target_ids': list(roles)}
                for s in context if s['id'] not in kept]

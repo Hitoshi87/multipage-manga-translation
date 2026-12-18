@@ -110,6 +110,8 @@ class DraftModeContextTests(unittest.TestCase):
             gid = run['groups'][0]['id']
             view = service.preview_group(proj2, run['id'], gid)
             seg = view['payload']['segments'][0]
+            self.assertEqual(seg['speaker']['status'], 'draft_confirmed')
+            self.assertEqual(seg['addressee']['status'], 'draft_confirmed')
             self.assertEqual(seg['turn_context']['self'], 'tôi')
             self.assertEqual(seg['turn_context']['other'], 'anh')
             self.assertTrue(seg['turn_context']['source_unverified'])
@@ -117,11 +119,26 @@ class DraftModeContextTests(unittest.TestCase):
             self.assertTrue(seg['utterance']['source_unverified'])
             self.assertTrue(view['payload'].get('story_rag', {}).get('facts'))
 
-            # Even with auto_accept=True, unreviewed source must stay needs_review after run_group.
+            # Even with auto_accept=True, unreviewed source must stay needs_review after run_group,
+            # and attempt + run must be tagged draft_unverified_context=True.
             reply = json.dumps({'translations': [{'id': s3['segment_id'], 'vi': 'Chào anh Ajisawa!', 'flags': []}]})
             with patch('manga_ai.translation.service.call_provider', return_value=(reply, {})):
                 done = service.run_group(proj2, run['id'], gid)['data']
             self.assertEqual(done['results'][0]['status'], 'needs_review')
+            self.assertTrue(done['attempts'][-1].get('draft_unverified_context'))
+            saved_run = service.load(proj2)['runs'][-1]
+            self.assertTrue(saved_run.get('draft_unverified_context'))
+
+            # Even if the target itself IS verified, unverified memory evidence blocks auto_accept.
+            service.edit_source(proj2, s3['segment_id'], '味沢さん、こんにちは！', verified=True)
+            dispatch({'operation': 'translation_memory', 'project': str(proj2), 'settings': cfg2,
+                      'action': 'register', 'series': 'TestSeries', 'edition': 'ja',
+                      'order_revision': 'v1', 'volume': 2, 'chapter': 1})
+            run2 = service.prepare(proj2)['data']
+            with patch('manga_ai.translation.service.call_provider', return_value=(reply, {})):
+                done2 = service.run_group(proj2, run2['id'], run2['groups'][0]['id'])['data']
+            self.assertEqual(done2['results'][0]['status'], 'needs_review')
+            self.assertTrue(done2['attempts'][-1].get('draft_unverified_context'))
 
     def test_safety_gates_strict_mode_and_bulk_verify(self):
         self.assertFalse(eligible_source_status('excluded', allow_unverified=True))
@@ -154,10 +171,30 @@ class DraftModeContextTests(unittest.TestCase):
                             'volume': 1, 'chapter': 1, 'create': True})
             self.assertEqual(reg['source_count'], 0)
 
-            # Bulk verify promotes only the 1 valid unreviewed segment.
-            res = dispatch({'operation': 'translation_verify_sources', 'project': str(project)})['data']
+            # Bulk verify promotes only the 1 valid unreviewed segment, skips OCR-suspect, and records audit trail.
+            with self.assertRaises(ValueError):
+                dispatch({'operation': 'translation_verify_sources', 'project': str(project), 'confirm': False})
+            st = service.load(project)
+            m_sus = self._make_manifest(root, 'p2', ['疑わしい行', '低信頼行'])
+            p_sus = service.index_page(project, m_sus, '002.png', 2)['data']
+            st = service.load(project)
+            st['pages'][1]['segments'][0]['ocr_review'] = {'reason': 'low_conf'}
+            st['pages'][1]['segments'][1]['baberu_stats'] = {'max_cost': 0.95}
+            service.save(project, st)
+
+            res = dispatch({'operation': 'translation_verify_sources', 'project': str(project),
+                            'editor': 'tester'})['data']
             self.assertEqual(res['verified'], 1)
-            self.assertEqual(res['skipped'], 3)
+            self.assertEqual(res['skipped'], 5)
+            self.assertEqual(res['skipped_suspect'], 2)
+            promoted = service.load(project)['pages'][0]['segments'][0]
+            self.assertEqual(promoted['source_status'], 'verified')
+            self.assertEqual(len(promoted['source_history']), 1)
+            self.assertEqual(promoted['source_provenance']['based_on'], 'bulk_verify')
+            self.assertEqual(promoted['source_provenance']['editor'], 'tester')
+            # Suspect segments stay unreviewed.
+            self.assertEqual(service.load(project)['pages'][1]['segments'][0]['source_status'], 'unreviewed')
+            self.assertEqual(service.load(project)['pages'][1]['segments'][1]['source_status'], 'unreviewed')
 
 
 if __name__ == '__main__':

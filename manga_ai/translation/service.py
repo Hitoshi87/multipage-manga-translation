@@ -309,14 +309,46 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
     raise ValueError('Không tìm thấy segment')
 
 
-def verify_sources(path, *, page_ids=None, segment_ids=None):
-    """Promote eligible non-sentinel unreviewed/user_corrected segments to verified in bulk."""
+def _ocr_suspect_reason(segment, page=None):
+    """Return a non-empty reason if an unverified segment carries OCR uncertainty/disagreement."""
+    if segment.get('ocr_review'):
+        return 'ocr_review'
+    if segment.get('ocr_suspect') or 'ocr_suspect' in (segment.get('flags') or ()):
+        return 'ocr_suspect'
+    alt = valid_visual_ocr(segment, page=page)
+    if alt and (alt.get('uncertain')
+                or (alt.get('main_text') and segment.get('jp')
+                    and classify_ocr_diff(segment['jp'], alt['main_text']) == 'substantive')):
+        return 'visual_ocr_disagreement'
+    stats = segment.get('baberu_stats')
+    if isinstance(stats, dict):
+        if stats.get('hit_max_tokens'):
+            return 'baberu_truncated'
+        max_cost = stats.get('max_cost')
+        if isinstance(max_cost, (int, float)) and max_cost >= 0.6:
+            return 'baberu_low_confidence'
+    return None
+
+
+def verify_sources(path, *, page_ids=None, segment_ids=None, editor=None, confirm=True, skip_suspect=True):
+    """Promote eligible non-sentinel unreviewed/user_corrected segments to verified in bulk.
+
+    Records source_history + source_provenance and skips segments with OCR suspect signals.
+    """
     from .evidence import is_sentinel
+    if confirm is not True:
+        raise ValueError('Cần xác nhận (confirm=true) trước khi duyệt nguồn hàng loạt')
+    actor = 'bulk_verify'
+    if editor is not None:
+        if not isinstance(editor, str) or not editor.strip():
+            raise ValueError('Tên người duyệt không hợp lệ')
+        actor = editor.strip()[:120]
     state = load(path)
     want_pages = set(page_ids) if page_ids is not None else None
     want_segs = set(segment_ids) if segment_ids is not None else None
     updated = []
     skipped = 0
+    skipped_suspect = 0
     stamp = now()
     for page in state['pages']:
         if want_pages is not None and page['page_id'] not in want_pages:
@@ -325,18 +357,31 @@ def verify_sources(path, *, page_ids=None, segment_ids=None):
             if want_segs is not None and segment['id'] not in want_segs:
                 continue
             status = segment.get('source_status')
-            if (status in ('unreviewed', 'user_corrected')
+            if not (status in ('unreviewed', 'user_corrected')
                     and not is_sentinel(segment.get('jp'))
                     and not segment.get('exclusion')
                     and segment.get('source_revision') == revision(segment['jp'])):
-                segment['source_status'] = 'verified'
-                segment['verified_at'] = stamp
-                updated.append(segment['id'])
-            else:
                 skipped += 1
+                continue
+            if skip_suspect and status != 'user_corrected' and _ocr_suspect_reason(segment, page=page):
+                skipped += 1
+                skipped_suspect += 1
+                continue
+            segment.setdefault('source_history', []).append({
+                'jp': segment['jp'], 'revision': segment['source_revision'], 'at': stamp,
+                'status': status, 'provenance': segment.get('source_provenance'), 'ruby': segment.get('ruby'),
+            })
+            segment['source_status'] = 'verified'
+            segment['source_provenance'] = {
+                'based_on': 'bulk_verify', 'status': 'user_reviewed', 'editor': actor,
+            }
+            segment['verified_at'] = stamp
+            updated.append(segment['id'])
     if updated:
         save(path, state)
-    return envelope('source_verify_bulk', 'completed', {'verified': len(updated), 'skipped': skipped, 'segment_ids': updated})
+    return envelope('source_verify_bulk', 'completed', {
+        'verified': len(updated), 'skipped': skipped, 'skipped_suspect': skipped_suspect, 'segment_ids': updated,
+    })
 
 
 def edit_ruby(path, segment_id, entries, confirmed=False):
@@ -1290,7 +1335,7 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
         glossary_changed = bool(adjustments)
         if (run.get('context_qa_version') in (9, 10, 11) and enhanced and profile['series_memory'].get('repair_context')
                 and row.get('_review_completed') and row['id'] in sent and row['id'] not in duplicates
-                and eligible_source_status(target.get('source_status'), allow_unverified=draft_ctx)
+                and target.get('source_status') == 'verified'
                 and target['jp'] == sent[row['id']]['jp']
                 and 'ocr_suspect' not in row['flags'] and 'no_dialogue' not in row['flags']
                 and 'glossary_conflict' not in row['flags'] and not adjustments):
@@ -1300,7 +1345,7 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
             change = None
             if not ('switch_at' in checks or 'possible_switch_at' in checks):
                 clean, change = repair(turn, clean, payload, positions, row.get('_repair_draft'),
-                                       allow_unverified=draft_ctx)
+                                       allow_unverified=False)
             if change:
                 adjustments.append(change)
                 if 'needs_review' not in row['flags']:
@@ -1436,11 +1481,15 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
         if memory_snapshot is not None and memory_settings.get('context_qa'):
             memory = memory_snapshot[0]
             for segment in payload['segments']:
+                live_seg = current.get(segment['id']) or {}
+                role_status = 'confirmed' if live_seg.get('source_status') == 'verified' else 'draft_confirmed'
                 for field, identity in (memory['roles'].get(segment['id']) or {}).items():
-                    segment[field] = {'status': 'confirmed', 'id': identity}
+                    segment[field] = {'status': role_status, 'id': identity}
             for ctx in payload.get('context_only', []):
+                live_ctx = current.get(ctx['id']) or {}
+                role_status = 'confirmed' if live_ctx.get('source_status') == 'verified' else 'draft_confirmed'
                 for field, identity in (memory['roles'].get(ctx['id']) or {}).items():
-                    ctx[field] = {'status': 'confirmed', 'id': identity}
+                    ctx[field] = {'status': role_status, 'id': identity}
             series_context.add_context(payload, memory['facts'], fits, prioritize=True, compact_ids=compact_ids)
     # Older projects retain their compiled prompt while gaining the request
     # instructions for the new optional output and image annotations.
@@ -1767,6 +1816,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                 record_wire(draft_context, meta)
             meta['draft_context'] = {**draft_context, 'status': 'completed'}
         meta.update(stage_seconds)
+        used_unverified_ctx = bool(
+            memory_snapshot is not None and memory_snapshot[0].get('draft_unverified_context'))
         if memory_settings:
             meta['series_memory'] = {'status': 'fallback' if memory_snapshot is None else 'resolved',
                                      'fact_count': len(payload.get('series_memory', {}).get('facts', []))}
@@ -1774,6 +1825,9 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                 meta['series_memory']['revision'] = memory_snapshot[0]['revision']
                 if memory_snapshot[0].get('name_conflicts'):
                     meta['series_memory']['name_conflicts'] = memory_snapshot[0]['name_conflicts']
+            if used_unverified_ctx:
+                meta['series_memory']['draft_unverified_context'] = True
+                meta['draft_unverified_context'] = True
         if story is not None:
             meta['story_rag'] = {key: story[key] for key in ('status', 'selected', 'ranking')}
         if rereview_only:
@@ -1909,6 +1963,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
             attempt['backend'] = call_profile['provider_kind']
         if call_profile.get('provider_kind') != 'local_openai_compatible' and meta.get('usage_complete',True) and profile['input_price_per_million'] is not None and profile['output_price_per_million'] is not None and isinstance(usage.get('prompt_tokens'),int) and isinstance(usage.get('completion_tokens'),int):
             attempt['estimated_cost']=(usage['prompt_tokens']*profile['input_price_per_million']+usage['completion_tokens']*profile['output_price_per_million'])/1000000
+        if used_unverified_ctx:
+            run['draft_unverified_context'] = True
         group['attempts'].append(attempt)
         if rereview_only and review_meta['status'] != 'completed':
             save(path, latest)
@@ -1924,7 +1980,7 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                            **({'source_evidence_error':r['_source_evidence_error']} if r.get('_source_evidence_error') else {}),
                            **({'qa_warnings':r['_qa_warnings']} if r.get('_qa_warnings') else {}),
                            **({'dialogue_original_translation':r['_dialogue_original']} if '_dialogue_original' in r else {}),
-                           'status':'needs_review' if r['flags'] or t.get('source_status','unreviewed') != 'verified' else ('auto_accepted' if profile['auto_accept'] else 'validated'),
+                           'status':'needs_review' if r['flags'] or t.get('source_status','unreviewed') != 'verified' or (used_unverified_ctx and profile['auto_accept']) else ('auto_accepted' if profile['auto_accept'] else 'validated'),
                            'source_revision':t['source_revision'],
                            **({'source_status':t['source_status']} if 'source_status' in t else {}),
                            **({'segment_version':t['segment_version']} if 'segment_version' in t else {})} for t,r in zip(group['targets'],rows)]

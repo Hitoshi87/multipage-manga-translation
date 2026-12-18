@@ -214,7 +214,8 @@ def _source_entry(root, entry):
     return path, locator, reference
 
 
-def _evidence_revisions(root, binding, load_project, *, verified_only=False, verified_refs=None, allow_unverified=False):
+def _evidence_revisions(root, binding, load_project, *, verified_only=False, verified_refs=None,
+                        allow_unverified=False, unverified_refs=None):
     from ..feedback_importer import _infer_volume, current_semantic_approvals
     from .chapter_learning import evidence_stamp
     protected = protected_pages(series=binding.get('series'))
@@ -256,6 +257,8 @@ def _evidence_revisions(root, binding, load_project, *, verified_only=False, ver
                 revisions[reference] = {**locator, 'revision': segment['source_revision']}
                 if verified_refs is not None and eligible_source_status(status, allow_unverified=allow_unverified):
                     verified_refs.add(reference)
+                if unverified_refs is not None and status == 'unreviewed':
+                    unverified_refs.add(reference)
         except UNAVAILABLE:
             continue
     return revisions
@@ -294,7 +297,7 @@ def _targets(group, current, binding, *, scope=None, skipped=None, allow_unverif
                      _confirmed(live, 'addressee', scope=scope, allow_unverified=allow_unverified))
 
 
-def _inputs(path, settings, group, current, load_project, *, skipped=None):
+def _inputs(path, settings, group, current, load_project, *, skipped=None, unverified_refs=None):
     root = Path(path).resolve().parent
     validate_setting(settings)
     draft = allow_unverified(settings)
@@ -310,7 +313,8 @@ def _inputs(path, settings, group, current, load_project, *, skipped=None):
         raise ValueError('Series Memory page order conflicts with project order')
     verified_refs = set()
     revisions = _evidence_revisions(storage_root, binding, load_project,
-                                    verified_refs=verified_refs, allow_unverified=draft)
+                                    verified_refs=verified_refs, allow_unverified=draft,
+                                    unverified_refs=unverified_refs)
     local_refs = {}
     if settings.get('context_qa'):
         project_rel = _project_rel(path, storage_root)
@@ -343,9 +347,11 @@ def _exclude_legacy_names(result):
 def snapshot(path, settings, group, current, load_project, *, explain=False):
     """Return no memory on invalid or unavailable configuration, with an audit status."""
     skipped_targets = []
+    unverified_refs = set()
     try:
         database_path, scope, targets, revisions, binding_digest, verified_refs, local_refs, binding = _inputs(
-            path, settings, group, current, load_project, skipped=skipped_targets)
+            path, settings, group, current, load_project, skipped=skipped_targets, unverified_refs=unverified_refs)
+        draft = allow_unverified(settings)
         story = settings.get('story_mode', 'off') != 'off'
         enhanced = settings.get('context_qa', False)
         with SeriesMemory(database_path) as store:
@@ -355,7 +361,6 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
         if skipped_targets:
             result['skipped_targets'] = skipped_targets
         if enhanced:
-            draft = allow_unverified(settings)
             protected = protected_pages(series=scope.series)
             eligible = not any(is_held_out(protected, t.position.volume, t.page_id) for t in targets)
             if eligible and settings.get('utterance_context'):
@@ -381,6 +386,17 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
                         result['roles'][ctx['id']] = ctx_roles
         if story:
             result['story_targets'] = targets
+        if draft:
+            has_unverified_evidence = bool(
+                unverified_refs and (result.get('facts') or result.get('story') or result.get('local_names')))
+            has_unverified_role = any(
+                (current.get(sid) or {}).get('source_status') != 'verified'
+                for sid, role_vals in (result.get('roles') or {}).items() if role_vals)
+            has_unverified_frame = any(
+                (current.get(sid) or {}).get('source_status') != 'verified'
+                for sid in (result.get('frames') or {}))
+            if has_unverified_evidence or has_unverified_role or has_unverified_frame:
+                result['draft_unverified_context'] = True
         from .prompts import is_chef
         if is_chef(scope.series):
             _exclude_legacy_names(result)

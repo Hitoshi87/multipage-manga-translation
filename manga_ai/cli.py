@@ -266,7 +266,9 @@ def _dispatch_inner(request):
             return service.edit_source(request['project'], request['segment_id'], request['text'], request.get('verified') is True, request.get('based_on','manual'))
         if action == 'verify_sources':
             return service.verify_sources(request['project'], page_ids=request.get('page_ids'),
-                                          segment_ids=request.get('segment_ids'))
+                                          segment_ids=request.get('segment_ids'),
+                                          editor=request.get('editor'),
+                                          confirm=request.get('confirm', True))
         if action == 'ruby':
             return service.edit_ruby(request['project'],request['segment_id'],request['entries'],request.get('confirmed') is True)
         if action == 'exclude':

@@ -157,7 +157,8 @@ def grounded_warnings(target, text, payload, positions, *, allow_unverified=Fals
     facts = [f for f in payload.get('series_memory', {}).get('facts', []) if sid in f['target_ids']]
     checks = []
     listener = target.get('addressee', {})
-    known = listener.get('id') if listener.get('status') == 'confirmed' else None
+    allowed_roles = ('confirmed', 'draft_confirmed') if allow_unverified else ('confirmed',)
+    known = listener.get('id') if listener.get('status') in allowed_roles else None
     identified = any(f['kind'] in ('address', 'relationship') or
                      (known and f.get('subject') == known and f['kind'] in ('role','title','character'))
                      for f in facts)
@@ -222,7 +223,10 @@ def turn_warnings(target, text, payload, positions, *, allow_unverified=False):
                 and re.search(r'\b(?:vâng|đúng vậy)\b', vi) and 'không' not in vi):
             checks.append('meaning_reply')
         speaker = target.get('speaker', {})
-        if (speaker.get('status') == 'confirmed' and speaker == previous.get('speaker')
+        prev_speaker = previous.get('speaker', {})
+        allowed_roles = ('confirmed', 'draft_confirmed') if allow_unverified else ('confirmed',)
+        if (speaker.get('status') in allowed_roles and prev_speaker.get('status') in allowed_roles
+                and speaker.get('id') == prev_speaker.get('id')
                 and re.search(r'(?:いう|言う|話す)な[ッ!。]*$', prev)
                 and re.search(r'自分で(?:考え|決め)る(?:べ|よ|さ|から|わ)?[。!]*$', jp)
                 and re.search(r'\b(?:cậu|anh|mày|bạn|em)\b.*\bđi\b', vi)):

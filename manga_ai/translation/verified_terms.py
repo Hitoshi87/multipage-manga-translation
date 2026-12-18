@@ -168,7 +168,8 @@ def warnings(turn, text, payload, *, allow_unverified=False):
         if not _contains(vi, next(iter(values))):
             flags.append('meaning_term')
     ctx = turn.get('turn_context', {})
-    speaker, listener = _role(turn, 'speaker'), _role(turn, 'addressee')
+    speaker = _role(turn, 'speaker', allow_unverified=allow_unverified)
+    listener = _role(turn, 'addressee', allow_unverified=allow_unverified)
     if speaker and listener and speaker != listener:
         # A clipped kana nickname should not acquire Vietnamese tone marks.
         nick = re.search(r'(?<![ァ-ヶ])([ァ-ヶ]{1,4})ッちゃん', jp)

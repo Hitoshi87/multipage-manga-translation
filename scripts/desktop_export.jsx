@@ -13,7 +13,11 @@
     var previous = app.documents.length ? app.activeDocument : null;
     var ruler = app.preferences.rulerUnits, type = app.preferences.typeUnits, dialogs = app.displayDialogs;
     var doc = null, stage = null, response, job;
-    function active() { return !(new File(job.cancel)).exists; }
+    function active() {
+        if ((new File(job.cancel)).exists) return false;
+        if (job.attempt_cancel && (new File(job.attempt_cancel)).exists) return false;
+        return true;
+    }
     function rpc(payload) {
         payload.ui_version = MTA.uiVersion;
         payload.worker_scope = job.project;

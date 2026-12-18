@@ -164,9 +164,8 @@ def _edits(turn, jp, vi, payload, memory, story, codes, draft, *, allow_unverifi
 
 
 def repair(turn, text, payload, positions, draft=None, *, allow_unverified=False):
-    """Use eligible source and delivered evidence only. Ambiguity leaves the warning intact."""
-    from .evidence import eligible_source_status
-    if (not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified)
+    """Rewrite strictly on verified source and delivered evidence only; draft sources stay untouched."""
+    if (turn.get('source_status') != 'verified'
             or not text or PROTECTED.search(text)
             or turn_context._QUOTE.search(turn['jp'] + text) or payload.get('image_context')):
         return text, None
@@ -181,14 +180,14 @@ def repair(turn, text, payload, positions, draft=None, *, allow_unverified=False
     if any(f['kind'] in ('alias', 'character') and f.get('object') and f['object'] in jp
            and not qa.term_matches(f['object'], f['value'], jp, text) for f in memory):
         return text, None
-    codes = set(qa.turn_warnings(turn, text, payload, positions, allow_unverified=allow_unverified))
-    codes.update(qa.grounded_warnings(turn, text, payload, positions, allow_unverified=allow_unverified))
-    codes.update(turn_context.warnings(turn, text, payload, positions, extended=True, allow_unverified=allow_unverified))
-    codes.update(verified_terms.warnings(turn, text, payload, allow_unverified=allow_unverified))
+    codes = set(qa.turn_warnings(turn, text, payload, positions, allow_unverified=False))
+    codes.update(qa.grounded_warnings(turn, text, payload, positions, allow_unverified=False))
+    codes.update(turn_context.warnings(turn, text, payload, positions, extended=True, allow_unverified=False))
+    codes.update(verified_terms.warnings(turn, text, payload, allow_unverified=False))
     if 'meaning_reading_conflict' in codes or len(codes) > 1:
         return text, None
     changes = [(code, value) for code, value in _edits(turn, jp, text, payload, memory, story, codes, draft,
-                                                       allow_unverified=allow_unverified)
+                                                       allow_unverified=False)
                if value != text]
     if len(changes) != 1:
         return text, None

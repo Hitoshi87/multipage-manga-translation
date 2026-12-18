@@ -92,7 +92,7 @@ def application_literal(app_path):
     return '"' + app_path.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def launch_attempt(app_path, wrapper, *, started=None, cancel=None, pid=None, startup_timeout=120,
+def launch_attempt(app_path, wrapper, *, started=None, cancel=None, attempt_cancel=None, pid=None, startup_timeout=120,
                    pressure=None, memory_limit_kib=None, progress=None, stall_timeout=600):
     script = '''on run argv
     with timeout of 2147483647 seconds
@@ -153,13 +153,16 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
         if has_started and not was_started:
             was_started = True
             last_progress_at = now
-        if (not has_started and cancel is not None and cancel.exists()) or (pid is not None and not process_alive(pid, app_path)):
+        cancel_hit = ((cancel is not None and cancel.exists())
+                      or (attempt_cancel is not None and attempt_cancel.exists()))
+        if (not has_started and cancel_hit) or (pid is not None and not process_alive(pid, app_path)):
             process.terminate()
             break
+        timeout_marker = attempt_cancel if attempt_cancel is not None else cancel
         if has_started and stall_timeout and (now - last_progress_at) >= stall_timeout:
-            if cancel is not None:
+            if timeout_marker is not None:
                 try:
-                    cancel.touch()
+                    timeout_marker.touch()
                 except OSError:
                     pass
             stalled = True
@@ -168,8 +171,8 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
         if not has_started and time.monotonic() >= deadline:
             # The queued Apple event may still be delivered later. The wrapper
             # checks this marker before touching the project.
-            if cancel is not None:
-                cancel.touch()
+            if timeout_marker is not None:
+                timeout_marker.touch()
             timed_out = True
             process.terminate()
             break

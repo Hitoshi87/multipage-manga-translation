@@ -6,12 +6,18 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+import uuid
 
 from .cli import dispatch
 from .io import read_json, write_json
-from .photoshop_supervisor import fcntl, launch_attempt, photoshop_processes, start_photoshop
+from .photoshop_supervisor import fcntl, launch_attempt, photoshop_processes, select_process, start_photoshop
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MAX_CRASHES = 3
+
+
+class _PageTimeoutError(RuntimeError):
+    """Raised when a single Photoshop export attempt stalls or times out on startup."""
 
 
 def _validate(config):
@@ -42,38 +48,63 @@ def _photoshop_sort_key(app_path):
     return (max(nums) if nums else 0, nums, app_path.name.lower())
 
 
+def _running_pid(app):
+    """Return the PID of the single running Photoshop matching `app`, or None if not running."""
+    try:
+        return select_process(app)[0]
+    except RuntimeError as exc:
+        if 'tìm thấy 0' in str(exc):
+            return None
+        raise
+
+
 def _photoshop_page(app, request, directory, cancel, *, pid=None, startup_timeout=120, stall_timeout=300):
-    with TemporaryDirectory(prefix='page-', dir=directory) as scratch:
-        folder = Path(scratch)
-        job, response, wrapper, started = (folder / name for name in ('request.json', 'response.json', 'launch.jsx', 'started'))
-        write_json(job, request, fsync=False, compact=True)
-        variables = {
-            'MMT_DESKTOP_REQUEST': str(job),
-            'MMT_DESKTOP_RESPONSE': str(response),
-            'MMT_DESKTOP_STARTED': str(started),
-            'MMT_DESKTOP_CANCEL': str(cancel),
-        }
-        wrapper.write_text(''.join(
-            '$.global.' + key + '=' + json.dumps(value, ensure_ascii=True) + ';\n'
-            for key, value in variables.items()
-        ) + (
-            'if ((new File($.global.MMT_DESKTOP_CANCEL)).exists) { throw Error("Đã hủy"); }\n'
-            'var _ms = new File($.global.MMT_DESKTOP_STARTED); if (_ms.open("w")) { _ms.write("ok"); _ms.close(); }\n'
-        ) + '$.evalFile(new File(' + json.dumps(str(ROOT / 'scripts' / 'desktop_export.jsx'),
-                                                 ensure_ascii=True) + '));\n', encoding='utf-8')
-        result = launch_attempt(app, wrapper, started=started, cancel=cancel, pid=pid,
-                                startup_timeout=startup_timeout, progress=response,
-                                stall_timeout=stall_timeout)
-        if getattr(result, 'startup_timed_out', False):
-            raise RuntimeError('Photoshop không phản hồi Apple Events trong thời gian chờ')
-        if getattr(result, 'stalled', False):
-            raise RuntimeError('Photoshop bị treo quá thời gian chờ khi xuất trang')
-        if not response.is_file():
-            raise RuntimeError(result.stderr.strip() or 'Photoshop chưa ghi phản hồi xuất trang')
-        envelope = read_json(response)
-        if not envelope['ok']:
-            raise ValueError(envelope['error'])
-        return envelope['result']
+    attempt_cancel = Path(directory) / ('.attempt-cancel-' + uuid.uuid4().hex[:12])
+    timed_out_or_stalled = False
+    try:
+        with TemporaryDirectory(prefix='page-', dir=directory) as scratch:
+            folder = Path(scratch)
+            job, response, wrapper, started = (folder / name for name in ('request.json', 'response.json', 'launch.jsx', 'started'))
+            page_request = {**request, 'attempt_cancel': str(attempt_cancel)}
+            write_json(job, page_request, fsync=False, compact=True)
+            variables = {
+                'MMT_DESKTOP_REQUEST': str(job),
+                'MMT_DESKTOP_RESPONSE': str(response),
+                'MMT_DESKTOP_STARTED': str(started),
+                'MMT_DESKTOP_CANCEL': str(cancel),
+                'MMT_DESKTOP_ATTEMPT_CANCEL': str(attempt_cancel),
+            }
+            wrapper.write_text(''.join(
+                '$.global.' + key + '=' + json.dumps(value, ensure_ascii=True) + ';\n'
+                for key, value in variables.items()
+            ) + (
+                'if ((new File($.global.MMT_DESKTOP_CANCEL)).exists || (new File($.global.MMT_DESKTOP_ATTEMPT_CANCEL)).exists) { throw Error("Đã hủy"); }\n'
+                'var _ms = new File($.global.MMT_DESKTOP_STARTED); if (_ms.open("w")) { _ms.write("ok"); _ms.close(); }\n'
+            ) + '$.evalFile(new File(' + json.dumps(str(ROOT / 'scripts' / 'desktop_export.jsx'),
+                                                     ensure_ascii=True) + '));\n', encoding='utf-8')
+            result = launch_attempt(app, wrapper, started=started, cancel=cancel, attempt_cancel=attempt_cancel,
+                                    pid=pid, startup_timeout=startup_timeout, progress=response,
+                                    stall_timeout=stall_timeout)
+            if getattr(result, 'startup_timed_out', False):
+                timed_out_or_stalled = True
+                raise _PageTimeoutError('Photoshop không phản hồi Apple Events trong thời gian chờ')
+            if getattr(result, 'stalled', False):
+                timed_out_or_stalled = True
+                raise _PageTimeoutError('Photoshop bị treo quá thời gian chờ khi xuất trang')
+            if not response.is_file():
+                raise RuntimeError((getattr(result, 'stderr', '') or '').strip() or 'Photoshop chưa ghi phản hồi xuất trang')
+            envelope = read_json(response)
+            if not envelope['ok']:
+                raise ValueError(envelope['error'])
+            return envelope['result']
+    finally:
+        # Keep the per-attempt cancel marker if we timed out so any late-delivered
+        # Apple Event or in-flight JSX script aborts cleanly without touching user cancel.
+        if not timed_out_or_stalled:
+            try:
+                attempt_cancel.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _draft_report(folder, pages):
@@ -93,7 +124,7 @@ def _draft_report(folder, pages):
     return str(report)
 
 
-def _run_locked(config_path):
+def _run_locked(config_path, *, max_crashes=DEFAULT_MAX_CRASHES):
     directory = config_path.resolve(strict=True).parent
     config = read_json(config_path)
     status_path = directory / 'status.json'
@@ -132,8 +163,7 @@ def _run_locked(config_path):
                 app = str(app_p)
                 if not app_p.is_dir() or app_p.suffix != '.app' or 'photoshop' not in app_p.name.lower():
                     raise ValueError('Chọn đường dẫn gói ứng dụng Adobe Photoshop (.app)')
-                matching = [p for p in photoshop_processes() if p[1] == app]
-                pid = matching[0][0] if matching else None
+                pid = _running_pid(app)
             else:
                 processes = photoshop_processes()
                 if len(processes) > 1:
@@ -146,10 +176,10 @@ def _run_locked(config_path):
             if not app:
                 raise ValueError('Chưa tìm thấy Photoshop')
             if pid is None:
-                try:
-                    pid = start_photoshop(app)[0]
-                except Exception:
-                    pass
+                pid = start_photoshop(app)
+                if type(pid) is not int or pid <= 0:
+                    raise RuntimeError('Không lấy được PID hợp lệ khi khởi động Photoshop')
+            crashes = 0
             draft_dir = None
             if config.get('review_draft') is True:
                 draft_dir = Path(project).parent / 'Ban nhap - can sua' / directory.name
@@ -195,7 +225,35 @@ def _run_locked(config_path):
                         request['allow_hidden_draft'] = True
                     if draft_dir is not None:
                         request['draft_dir'] = str(draft_dir)
-                    result = _photoshop_page(app, request, directory, cancel, pid=pid)
+                    while True:
+                        if cancel.exists():
+                            update('cancelled', current=None)
+                            return
+                        live_pid = _running_pid(app)
+                        if live_pid is None:
+                            if crashes >= max_crashes:
+                                raise RuntimeError(f'Photoshop thoát quá {max_crashes} lần liên tiếp; dừng phục hồi cho trang này')
+                            crashes += 1
+                            live_pid = start_photoshop(app)
+                        pid = live_pid
+                        try:
+                            result = _photoshop_page(app, request, directory, cancel, pid=pid)
+                            crashes = 0
+                            break
+                        except _PageTimeoutError:
+                            raise
+                        except RuntimeError:
+                            if cancel.exists():
+                                raise
+                            # Retry only when Photoshop actually exited mid-page.
+                            if _running_pid(app) is not None:
+                                raise
+                            if crashes >= max_crashes:
+                                raise RuntimeError(f'Photoshop thoát quá {max_crashes} lần liên tiếp; dừng phục hồi cho trang này') from None
+                            crashes += 1
+                            pid = start_photoshop(app)
+                except _PageTimeoutError as exc:
+                    result = {'state': 'attention', 'reason': str(exc)}
                 except (OSError, KeyError, RuntimeError, ValueError) as exc:
                     if cancel.exists():
                         update('cancelled', current=None)

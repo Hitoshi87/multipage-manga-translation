@@ -315,7 +315,8 @@ def review(request):
     turns = {}
     for s in segments:
         sid = s['id']
-        turn = dict(s, **{k: dict(id=v, status='confirmed') for k, v in roles.get(sid, {}).items()})
+        role_status = 'confirmed' if s.get('source_status') == 'verified' else 'draft_confirmed'
+        turn = dict(s, **{k: dict(id=v, status=role_status) for k, v in roles.get(sid, {}).items()})
         turn['turn_context'] = project_turn(turn, all_facts, allow_unverified=draft_ctx)
         turns[sid] = turn
     local = {}

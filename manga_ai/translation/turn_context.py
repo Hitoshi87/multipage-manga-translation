@@ -53,9 +53,10 @@ _FORMS = {
 }
 
 
-def _role(turn, field):
+def _role(turn, field, *, allow_unverified=False):
     value = turn.get(field) or {}
-    return value.get('id') if value.get('status') == 'confirmed' else None
+    allowed = ('confirmed', 'draft_confirmed') if allow_unverified else ('confirmed',)
+    return value.get('id') if value.get('status') in allowed else None
 
 
 def project_turn(turn, facts, *, allow_unverified=False):
@@ -65,7 +66,7 @@ def project_turn(turn, facts, *, allow_unverified=False):
     if not eligible_source_status(status, allow_unverified=allow_unverified) or _QUOTE.search(turn['jp']):
         return {}
     unverified = status != 'verified'
-    speaker, listener = _role(turn, 'speaker'), _role(turn, 'addressee')
+    speaker, listener = _role(turn, 'speaker', allow_unverified=allow_unverified), _role(turn, 'addressee', allow_unverified=allow_unverified)
     out = {}
     pairs = set()
     for fact in facts:
@@ -96,7 +97,7 @@ def project_turn(turn, facts, *, allow_unverified=False):
 def given_name(turn, facts, *, allow_unverified=False):
     """Require both an approved full name and its matching family name for this listener."""
     from .evidence import eligible_source_status
-    listener = _role(turn, 'addressee')
+    listener = _role(turn, 'addressee', allow_unverified=allow_unverified)
     if not listener or not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) or _QUOTE.search(turn['jp']):
         return None
     names = [(f.get('object'), f['value'].split()) for f in facts
@@ -154,7 +155,7 @@ def warnings(turn, text, payload, positions, *, extended=False, allow_unverified
         if ('中流' in jp and re.search('川|河口|渓流|魚', jp) and not re.search('上流|源流|水源', jp)
                 and re.search(r'\bthượng (?:nguồn|lưu)\b', vi) and 'trung lưu' not in vi):
             flags.append('meaning_watercourse')
-        if (_role(turn, 'addressee') and re.fullmatch(r'(?:本当|ホント|ほんと)?に?お(?:綺麗|きれい)です(?:こと|ね|よ)?[!…。]*', jp)
+        if (_role(turn, 'addressee', allow_unverified=allow_unverified) and re.fullmatch(r'(?:本当|ホント|ほんと)?に?お(?:綺麗|きれい)です(?:こと|ね|よ)?[!…。]*', jp)
                 and re.search(r'\b(?:cô|chị|anh|bà) ấy\b', vi)):
             flags.append('meaning_direct_praise')
         name = ctx.get('listener_given_name')

@@ -110,7 +110,7 @@ def attach(payload, frames, fits, *, switches=False, allow_unverified=False):
         if not switches:
             frame.pop('switch_at', None)
             frame.pop('second_listener', None)
-        frame.setdefault('mode', 'dialogue' if _role(turn, 'addressee') else 'unknown')
+        frame.setdefault('mode', 'dialogue' if _role(turn, 'addressee', allow_unverified=allow_unverified) else 'unknown')
         pair = project_turn(turn, facts, allow_unverified=allow_unverified)
         if turn.get('source_status') != 'verified':
             frame['source_unverified'] = True
