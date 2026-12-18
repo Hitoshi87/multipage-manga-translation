@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path
 from .contracts import normalize_result
+from ..runtime import paths as runtime_paths
 
 ROOT=Path(__file__).resolve().parents[2]
 API_VERSION=1
@@ -27,7 +28,7 @@ _ENGINES={
 def list_engines():
     rows=[]
     for d in _ENGINES.values():
-        row=asdict(d);row['api_version']=API_VERSION;row['missing_models']=[p for p in d.required_models if not (ROOT/p).is_file()];row['ready']=not row['missing_models'];rows.append(row)
+        row=asdict(d);row['api_version']=API_VERSION;row['missing_models']=[p for p in d.required_models if not runtime_paths.resolve_asset(p, ROOT).is_file()];row['ready']=not row['missing_models'];rows.append(row)
     from ..ui_capabilities import WORKFLOW_PRESETS, ui_features
     from ..hardware import default_volume_batch_size
     return {'api_version':API_VERSION,'engines':rows,'default':'baseline','ui_features':ui_features(),
@@ -46,7 +47,7 @@ def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version
         raise ValueError('experimental_p5 chỉ hỗ trợ clean art_draft với preview=false.')
     d=_ENGINES[engine_id]
     if version is not None and version!=d.version:raise ValueError('Phiên bản engine không khớp: '+str(version)+'; cần '+d.version)
-    missing=[p for p in d.required_models if not (ROOT/p).is_file()]
+    missing=[p for p in d.required_models if not runtime_paths.resolve_asset(p, ROOT).is_file()]
     if missing:raise RuntimeError('Engine thiếu weights: '+', '.join(missing))
     handler=getattr(import_module(d.module),d.callable_name)
     if engine_id == 'baseline' and preserve_manifest:
@@ -55,6 +56,15 @@ def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version
         result=handler(manifest,mapping,cancel,preview)
     result=normalize_result(result,mapping)
     result.update(engine_id=d.id,version=d.version,engine_api_version=API_VERSION)
+    if engine_id == '1107' and not preview:
+        # 1) Plain white balloons & floating residual glyphs inside painted white balloons.
+        from .white_fallback import apply as white_fallback
+        from .art_fallback import apply as art_fallback
+        selected={m['id'] for m in mapping if m.get('clean',True) and str(m.get('translation','')).strip()}
+        white_fallback(result, manifest, selected)
+        # 2) Selective LaMa fallback for remaining untouched textured/art-background text.
+        art_fallback(result, manifest, selected, cancel=cancel)
+        result=normalize_result(result,mapping)
     if not preview:
         # One Photoshop layer per cleaned bubble instead of a single page-wide layer.
         from ..clean_layers import attach_from_manifest

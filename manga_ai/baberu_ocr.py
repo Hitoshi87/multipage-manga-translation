@@ -1,6 +1,7 @@
 """Local Baberu ONNX inference, based on upstream Apache-2.0 onnx_infer.py."""
 
 from .hardware import configure_worker_session_options
+from .runtime import paths as runtime_paths
 from .runtime.resources import sha256_file
 from functools import lru_cache
 from pathlib import Path
@@ -10,7 +11,8 @@ import unicodedata
 import numpy as np
 from PIL import Image
 
-ROOT=Path(__file__).resolve().parent.parent/'models/baberu'
+ROOT=runtime_paths.model_path('baberu')
+_DEFAULT_ROOT=ROOT
 FILES={
  'onnx/vision_int4.onnx':'1967ecef502e4c1e1e7c512ea0a2e06396b39ded87a8a9cc77bd7db2e981a361',
  'onnx/decoder_prefill_int8.onnx':'187a59cb61d3870f1f97c9eb027eb34ff19d023fba801cda113a13870be0b724',
@@ -27,8 +29,9 @@ def _model_sha256(path, identity):
 @lru_cache(maxsize=1)
 def sessions():
     import onnxruntime as ort
+    base=runtime_paths.resolve_override(ROOT,_DEFAULT_ROOT,lambda:runtime_paths.model_path('baberu'))
     for name,checksum in FILES.items():
-        f=ROOT/name
+        f=base/name
         try:
             stat = f.stat()
             identity = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
@@ -40,8 +43,8 @@ def sessions():
     opts=ort.SessionOptions();opts.intra_op_num_threads=2;opts.inter_op_num_threads=1
     opts.enable_cpu_mem_arena=False;opts.enable_mem_pattern=False
     configure_worker_session_options(opts)
-    def load(name):return ort.InferenceSession(str(ROOT/name),sess_options=opts,providers=['CPUExecutionProvider'])
-    chars=json.loads((ROOT/'tokenizer/vocab.json').read_text(encoding='utf8'))
+    def load(name):return ort.InferenceSession(str(base/name),sess_options=opts,providers=['CPUExecutionProvider'])
+    chars=json.loads((base/'tokenizer/vocab.json').read_text(encoding='utf8'))
     return load('onnx/vision_int4.onnx'),load('onnx/decoder_prefill_int8.onnx'),load('onnx/decoder_step_int8.onnx'),chars
 
 
@@ -88,7 +91,7 @@ def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
     pos_arr=np.array([[emb.shape[1]+1]],np.int64)
     out=pre.run(None,{'vision_embeds':emb,'input_ids':tok_arr})
     logits,past=out[0][0,-1].astype(np.float32,copy=True),out[1:]
-    seen={1};tokens=[];costs=[];raw_costs=[];eos_cost=None;hit_max=False
+    seen={1};tokens=[];costs=[];raw_costs=[];eos_cost=None;hit_max=False;rep_loop=False
     n_chars=len(chars)
     for step_i in range(max_tokens):
         if (step_i & 7) == 0:
@@ -112,6 +115,23 @@ def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
         costs.append(float(np.log(np.exp(l64 - l64[token]).sum())))
         raw_costs.append(rcost)
         tokens.append(token);seen.add(token)
+        # Break degenerate multi-token decoder cycles (e.g. 'ここで\n' repeated 4x).
+        if len(tokens) >= 12:
+            for period in range(2, min(11, len(tokens) // 4 + 1)):
+                tail = tokens[-period:]
+                if (tokens[-2*period:-period] == tail
+                        and tokens[-3*period:-2*period] == tail
+                        and tokens[-4*period:-3*period] == tail):
+                    ch_tail = ''.join(chars[t-4] for t in tail if 4<=t<n_chars+4)
+                    if ch_tail and not all(c in '.。・…ー〜~!?！？\n ' for c in ch_tail):
+                        # Trim the 3 redundant repeated copies so output doesn't balloon.
+                        del tokens[-3*period:]
+                        del costs[-3*period:]
+                        del raw_costs[-3*period:]
+                        rep_loop = True
+                        break
+            if rep_loop:
+                break
         if len(tokens)>=max_tokens:
             hit_max=True
             break
@@ -123,9 +143,18 @@ def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
         pos_arr[0,0]+=1
     check_cancel(cancel)
     text=''.join(chars[t-4] for t in tokens if 4<=t<n_chars+4)
+    non_jis = 0
+    for ch in text:
+        if '\u4e00' <= ch <= '\u9fff':
+            try:
+                ch.encode('euc_jp')
+            except UnicodeEncodeError:
+                non_jis += 1
     st={
         'tokens': len(tokens),
         'hit_max_tokens': hit_max,
+        'repetition_loop': rep_loop,
+        'non_jis_kanji': non_jis,
         'eos_cost': eos_cost,
         'max_cost': max(costs) if costs else 0.0,
         'mean_cost': (sum(costs)/len(costs)) if costs else 0.0,

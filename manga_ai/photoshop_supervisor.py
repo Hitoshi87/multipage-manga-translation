@@ -402,7 +402,10 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         state.update(state='running', pid=pid, attempt=attempt, message='')
         write_json(status_path, state)
         credential_before = credential_version(job.get('profile', {}).get('key_env', 'MANGA_TRANSLATION_API_KEY'))
+        # A startup timeout revokes only this wrapper (never the whole job), so a
+        # slow Photoshop relaunch can be fenced and retried at the same cursor.
         result = launch_attempt(app_path, bootstrap, started=started, cancel=cancel_path, pid=pid,
+                                attempt_cancel=revoked,
                                 pressure=pressure, memory_limit_kib=recycle_rss_limit,
                                 progress=job.get('progress'))
         peak = max(0, int(getattr(result, 'peak_rss_kib', 0) or 0))
@@ -419,9 +422,17 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             previous_min = state.get('min_system_free_percent')
             state['min_system_free_percent'] = min_free if previous_min is None else min(previous_min, min_free)
         write_json(status_path, state)
-        if getattr(result, 'startup_timed_out', False):
-            raise RuntimeError('Photoshop chưa bắt đầu script sau 120 giây; có thể đang chờ hộp thoại. Đã dừng và giữ checkpoint.')
+        startup_timeout = bool(getattr(result, 'startup_timed_out', False))
+        if startup_timeout and (started.exists() or not process_alive(pid, app_path)):
+            if started.exists():
+                raise RuntimeError('Photoshop bắt đầu script đúng lúc hết thời gian chờ; đã dừng để không chạy trùng. '
+                                   'Kiểm tra checkpoint rồi bấm Tiếp tục.')
+            startup_timeout = False  # Photoshop exited while launching: use the crash recovery path below.
         if getattr(result, 'stalled', False):
+            try:
+                cancel_path.touch()  # stop the running script at its next page checkpoint
+            except OSError:
+                pass
             raise RuntimeError('Photoshop không có tiến độ mới trong 10 phút; có thể bị treo hoặc chờ hộp thoại. Đã dừng an toàn tại checkpoint để bạn kiểm tra và chạy tiếp.')
         response = None
         if attempt_path.exists():
@@ -532,13 +543,16 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
         # the barrier cannot pass it unnoticed. Never replay an active script.
         error_text = str(getattr(result, 'stderr', '') or '')
         apple_event_timeout = '(-1712)' in error_text
-        if (apple_event_timeout or '(-600)' in error_text) and not started.exists() and process_alive(pid, app_path):
+        if (startup_timeout or apple_event_timeout or '(-600)' in error_text) and not started.exists() and process_alive(pid, app_path):
             revoked.touch()
             launch_failures += 1
             if launch_failures > 3:
-                raise RuntimeError('Photoshop chưa sẵn sàng nhận lệnh sau 3 lần thử; checkpoint vẫn được giữ.')
+                raise RuntimeError(('Photoshop chưa bắt đầu script sau 3 lần chờ; có thể đang mở hộp thoại. '
+                                    if startup_timeout else 'Photoshop chưa sẵn sàng nhận lệnh sau 3 lần thử; ')
+                                   + 'checkpoint vẫn được giữ.')
             state.update(state='waiting_photoshop', launch_retries=launch_failures,
-                         message=('Apple Events hết thời gian phản hồi; đang kiểm tra lệnh cũ.' if apple_event_timeout
+                         message=('Photoshop khởi động chậm; đang xác minh lệnh cũ rồi thử lại cùng trang.' if startup_timeout
+                                  else 'Apple Events hết thời gian phản hồi; đang kiểm tra lệnh cũ.' if apple_event_timeout
                                   else 'Photoshop đang khởi động; chờ kết nối lại an toàn.'))
             write_json(status_path, state)
             sleep(3 * launch_failures)
@@ -558,6 +572,8 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
                 break
             if fenced and not started.exists() and process_alive(pid, app_path):
                 continue
+            if startup_timeout and not started.exists():
+                raise RuntimeError('Photoshop chưa bắt đầu script sau 120 giây; có thể đang chờ hộp thoại. Đã dừng và giữ checkpoint.')
             raise RuntimeError('Không xác minh được lệnh trước đã dừng; đã giữ checkpoint và không chạy trùng.')
         # Never replay a possibly running AppleScript against a live Photoshop.
         if process_alive(pid, app_path):
@@ -597,7 +613,8 @@ def main(argv=None):
         write_json(directory / 'supervisor_status.json', {'state': 'failed', 'message': 'Chế độ giám sát hiện chỉ hỗ trợ macOS.'})
         return 1
     # One supervisor may control this application at a time, even for different volumes.
-    lock_path = Path.home() / '.manga_typesetter' / 'photoshop_supervisor.lock'
+    from .runtime.paths import photoshop_lock_path
+    lock_path = photoshop_lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open('a+b') as lock:
         try:

@@ -100,11 +100,17 @@ def load(path):
     obj = read_json(p)
     if obj.get('schema_version') != 1:
         raise ValueError('Phiên bản project dịch không hỗ trợ')
+    base = p.resolve().parent
+    src_dir = obj.get('source_dir')
+    if isinstance(src_dir, str) and src_dir.strip():
+        sref = Path(src_dir)
+        if not sref.is_absolute():
+            obj['source_dir'] = str((base / sref).resolve())
     for page in obj['pages']:
         for binding, field in _export_path_bindings(page):
             ref = Path(binding[field])
             if not ref.is_absolute():
-                binding[field] = str((p.resolve().parent / ref).resolve())
+                binding[field] = str((base / ref).resolve())
     return obj
 
 
@@ -121,10 +127,18 @@ def save(path, obj):
         from copy import deepcopy
         obj = deepcopy(obj)
         base = Path(path).resolve().parent
+        def _rel(raw_path):
+            asset = (base / raw_path).resolve()
+            try:
+                return Path(os.path.relpath(asset, base)).as_posix()
+            except ValueError:
+                return str(asset)
+        src_dir = obj.get('source_dir')
+        if isinstance(src_dir, str) and src_dir.strip():
+            obj['source_dir'] = _rel(src_dir)
         for page in obj['pages']:
             for binding, field in _export_path_bindings(page):
-                asset = (base / binding[field]).resolve()
-                binding[field] = Path(os.path.relpath(asset, base)).as_posix()
+                binding[field] = _rel(binding[field])
     write_json(path, obj)
 
 
@@ -293,6 +307,7 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
     for page in state['pages']:
         for segment in page['segments']:
             if segment['id'] == segment_id:
+                old_jp = segment.get('jp')
                 segment.setdefault('source_history', []).append({'jp':segment['jp'], 'revision':segment['source_revision'], 'at':now(),
                     'status':segment.get('source_status'), 'provenance':segment.get('source_provenance'), 'ruby':segment.get('ruby')})
                 if model_excluded(segment):
@@ -305,6 +320,18 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
                 if verified: segment['verified_at']=now()
                 else: segment.pop('verified_at',None)
                 save(path, state)
+                if based_on in ('manual', 'visual_ocr') and old_jp and not is_sentinel(old_jp):
+                    try:
+                        from .. import engine_learning
+                        series = ((state.get('profiles') or [{}])[-1].get('values') or {}).get('series_name') or ''
+                        engine_learning.record_ocr_feedback(
+                            old_jp, text,
+                            baberu_stats=segment.get('baberu_stats'),
+                            series=series,
+                            origin='user_corrected' if based_on == 'manual' else 'visual_ocr',
+                        )
+                    except Exception:
+                        pass
                 return envelope('source_edit','completed',segment)
     raise ValueError('Không tìm thấy segment')
 
@@ -556,7 +583,10 @@ def auto_ocr_page(path, page_id, cancel=None):
     readings = {}
     baberu_stats_map = {}
     from ..ocr_print import glossary_names
+    from .. import ocr_adaptive
     names = glossary_names(state)
+    series_name = ((state.get('profiles') or [{}])[-1].get('values') or {}).get('series_name') or ''
+    use_adaptive = japanese and getattr(read, '__module__', '') == 'manga_ai.baberu_ocr'
     todo_items = []
     for s in page['segments']:
         check_cancel(cancel)
@@ -587,6 +617,14 @@ def auto_ocr_page(path, page_id, cancel=None):
         else:
             x,y,w,h=region['box']
             crop, value, trace = read_region(pixels[y:y+h, x:x+w], manifest, region, read, cancel, names=names, stats_out=st)
+        if use_adaptive and trace is None and isinstance(st, dict) and 'max_cost' in st:
+            value, st, ad_trace = ocr_adaptive.read_adaptive(
+                crop, region, read,
+                cancel=cancel, vertical=vertical_japanese, names=names,
+                series=series_name, base_result=(value, st),
+            )
+            if ad_trace is not None:
+                trace = ad_trace
         if st:
             baberu_stats_map[s['id']] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in st.items()}
         if trace:
@@ -654,8 +692,29 @@ _VISION_NUM_OR_NAME_RE = re.compile(
     r'[0-9]|[一二三四五六七八九十百千万億〇零]+(?:円|年|月|日|分|時|人|個|割)|'
     r'[\u3400-\u9fff]{4,}|[\u3400-\u9fff]{2,4}(?:さん|さま|様|君|ちゃん|先生)'
 )
-_VISION_OCR_ARTIFACT_RE = re.compile(r'[\ufffd@#$%^*_=\\|<>{}\[\]]')
+_VISION_OCR_ARTIFACT_RE = re.compile(r'[\ufffd\u2500-\u257f@#$%^*_=\\|<>{}\[\]]')
 _VISION_KANJI_RE = re.compile(r'[\u3400-\u9fff]')
+
+
+_HALLUCINATION_DEMONSTRATIVE_RE = re.compile('それ|これ|あれ|ここ|そこ|どれ')
+_HALLUCINATION_KANJI_RE = re.compile('[\u3400-\u9fff]')
+
+
+def looks_like_ocr_hallucination(text):
+    """Filler or degenerate repetition loop a vision-language OCR invents on unreadable text.
+
+    Calibrated on 17,380 real segments (The Chef): demonstrative filler matched 10, nine of
+    them invented filler; multi-token cycle detection additionally catches decoder loops
+    such as ``ここで\\nここで\\nここで...`` (Vol 35 p.079 B003).
+    """
+    from .. import engine_learning
+    if engine_learning.has_ngram_repetition_loop(text):
+        return True
+    core = re.sub(r'[\s.。、,!?！？…ー〜~・]', '', unicodedata.normalize('NFKC', text or ''))
+    if len(core) < 14:
+        return False
+    kanji_share = len(_HALLUCINATION_KANJI_RE.findall(core)) / len(core)
+    return len(_HALLUCINATION_DEMONSTRATIVE_RE.findall(core)) >= 3 and kanji_share <= .15
 
 
 def visual_ocr_reason(segment, *, max_cost_threshold=0.6):
@@ -665,6 +724,7 @@ def visual_ocr_reason(segment, *, max_cost_threshold=0.6):
     measured confidence (catches ~90%+ of real error bubbles at equal/lower API
     budget vs regex heuristics). Falls back to legacy heuristics on older segments.
     """
+    from .. import engine_learning
     if segment.get('source_status') in ('verified', 'user_corrected', 'excluded'):
         return None
     if (segment.get('ocr_review') or {}).get('reason') == 'no_text_evidence':
@@ -675,10 +735,17 @@ def visual_ocr_reason(segment, *, max_cost_threshold=0.6):
         return 'empty_or_sentinel'
     if _VISION_OCR_ARTIFACT_RE.search(jp):
         return 'ocr_artifact_char'
+    if looks_like_ocr_hallucination(jp):
+        # Baberu can be "confident" while inventing filler on handwriting/dense art.
+        return 'ocr_hallucination'
+    if engine_learning.has_non_jis_kanji(jp):
+        return 'non_jis_chinese_char'
     stats = segment.get('baberu_stats')
     if isinstance(stats, dict) and isinstance(stats.get('max_cost'), (int, float)):
         if stats.get('hit_max_tokens'):
             return 'baberu_truncated'
+        if stats.get('repetition_loop'):
+            return 'baberu_repetition_loop'
         if stats['max_cost'] >= max_cost_threshold:
             return 'baberu_low_confidence'
         if not is_sentinel(raw):
@@ -1056,6 +1123,27 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
             'image_digest':page['image_digest'],'profile_revision':profile['revision'],'ocr_cache_key':ocr_cache_key,
             **({'box': list(segment['box'])} if isinstance(segment.get('box'), list) and len(segment['box']) == 4 else {})}
     save(path,latest)
+    try:
+        from .. import engine_learning
+        series = (settings.get('series_name') or '').strip()
+        learned_any = False
+        for target in targets:
+            seg = current.get(target['id']) or {}
+            v = seg.get('visual_ocr') or {}
+            vtxt = (v.get('main_text') or '').strip()
+            if vtxt and not v.get('uncertain'):
+                engine_learning.record_ocr_feedback(
+                    seg.get('jp'), vtxt,
+                    baberu_stats=seg.get('baberu_stats'),
+                    series=series,
+                    origin='visual_ocr',
+                    save=False,
+                )
+                learned_any = True
+        if learned_any:
+            engine_learning.save_store(engine_learning.load_store())
+    except Exception:
+        pass
     return result('review_required', done=len(eligible)==len(targets), attempted=len(targets),
                   attempted_by_page=dict(Counter(item['page_id'] for item in plan)), verified=False, metadata=meta)
 
@@ -1927,6 +2015,10 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_
             if target.get('source_status') not in ('verified','user_corrected') and re.search(r'[0-9０-９]',target['jp']):
                 row.setdefault('_qa_warnings',[]).append('numeric_source_unverified')
                 if 'needs_review' not in row['flags']:row['flags'].append('needs_review')
+            if target.get('source_status') not in ('verified','user_corrected') and looks_like_ocr_hallucination(target['jp']):
+                row.setdefault('_qa_warnings',[]).append('ocr_hallucination')
+                for flag in ('ocr_suspect','needs_review'):
+                    if flag not in row['flags']:row['flags'].append(flag)
             pages_by_id = {p['page_id']: p for p in state['pages']}
             alternative = valid_visual_ocr(target, page=pages_by_id.get(target.get('page_id')))
             if alternative and (alternative.get('uncertain') or
@@ -2341,7 +2433,7 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             results.update((row['id'], row) for row in rows if draft or row['status'] in ('human_approved', 'auto_accepted'))
     pages=[]
     for page in selected_pages:
-        mapping=[];review=[];held=[]
+        mapping=[];review=[];held=[];held_ids=set()
         manifest_path=Path(page['manifest'])
         image_path=manifest_path.parent/'original.png'
         if not image_path.is_file() or sha256_file(image_path)!=page.get('image_digest'):
@@ -2356,7 +2448,13 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
                 if segment['region_id'] not in regions or regions[segment['region_id']]['box'] != segment['box']:
                     raise ValueError('Vùng trong manifest đã thay đổi; cần index lại')
                 no_dialogue = 'no_dialogue' in row.get('flags', [])
-                if not no_dialogue:
+                if no_dialogue:
+                    # Drafts keep the original art for a bubble the model judged silent
+                    # (no clean, no text, high-priority review) instead of failing the
+                    # whole page. Final (non-draft) mapping still requires a human decision.
+                    if draft:
+                        held_ids.add(segment['region_id'])
+                else:
                     text = row.get('lettering_translation') if row.get('lettering_status')=='human_approved' else None
                     mapping.append({'id':segment['region_id'],'translation':text or row['semantic_translation'],'clean':True})
                 if draft:(held if no_dialogue else review).append({'region_id':segment['region_id'],'segment_id':segment['id'],
@@ -2364,12 +2462,35 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
                     'qa_warnings':row.get('qa_warnings',[]),
                     'merged_suspect':regions[segment['region_id']].get('merged_suspect'),
                     'priority':'high' if row.get('flags') or row.get('source_evidence_error') or row.get('qa_warnings') or regions[segment['region_id']].get('merged_suspect') else 'normal'})
+        if draft and len(mapping) > 1:
+            # Older scans may hold two detections of one balloon; lettering both stacks two
+            # copies of the same line. Keep the first, hold the twin for review.
+            from ..engine import duplicate_boxes
+            seg_by_region = {s['region_id']: s for s in page['segments']}
+            compact = lambda rid: re.sub(r'\s', '', seg_by_region[rid].get('jp') or '')
+            kept = []
+            for row in mapping:
+                rid = row['id']
+                twin = next((k for k in kept if duplicate_boxes(seg_by_region[k['id']]['box'], seg_by_region[rid]['box'])
+                             and (compact(k['id']) == compact(rid) or compact(rid) in compact(k['id'])
+                                  or compact(k['id']) in compact(rid))), None)
+                if twin is None:
+                    kept.append(row)
+                    continue
+                held_ids.add(rid)
+                review[:] = [item for item in review if item['region_id'] != rid]
+                held.append({'region_id': rid, 'segment_id': seg_by_region[rid]['id'], 'flags': ['duplicate_region'],
+                             'translation_status': 'held', 'source_status': seg_by_region[rid].get('source_status', 'unreviewed'),
+                             'qa_warnings': [], 'merged_suspect': None, 'duplicate_of': twin['id'], 'priority': 'normal'})
+            mapping = kept
         # Display normalization never moves punctuation between bubbles.
         from .textnorm import normalize_page
         for row,shown in zip(mapping,normalize_page([m['translation'] for m in mapping],'keep')):
             row['display']=shown
         excluded=[s['region_id'] for s in page['segments'] if s.get('source_status') == 'excluded']
-        required=[s['region_id'] for s in page['segments'] if s.get('source_status') != 'excluded']
+        required=[s['region_id'] for s in page['segments']
+                  if s.get('source_status') != 'excluded' and s['region_id'] not in held_ids]
+        held_regions=[s['region_id'] for s in page['segments'] if s['region_id'] in held_ids]
         geometry_current = (
             len(manifest['regions']) == len(regions) == len(page['segments'])
             and {s['region_id'] for s in page['segments']} == regions.keys()
@@ -2380,11 +2501,13 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             'profile': run['profile_revision'], 'prompt': run.get('compiled_system_revision'),
             'sources': [segment_version(s) for s in page['segments']],
             'required': required, 'excluded': excluded, 'mapping': mapping,
+            **({'held': held_regions} if held_regions else {}),
         }) if geometry_current else None
         pages.append({'page_id':page['page_id'],'manifest':page['manifest'],'mapping':mapping,
                       **({'source_jpeg':True} if page.get('source_jpeg') else {}),
                       **({'source_snapshot':True} if page.get('source_snapshot') else {}),
                       'excluded_regions':excluded,'required_count':len(required),
+                      **({'held_regions':held_regions} if held_regions else {}),
                       'required_regions':required,'integrity_revision':integrity_revision,
                       **({'review':review+held} if draft else {})})
     return envelope('mapping','review_required' if draft else 'completed',{'pages':pages,'draft':draft},job_id=run_id)

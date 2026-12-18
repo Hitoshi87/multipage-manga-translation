@@ -94,9 +94,16 @@ class NoDialogueWorkflowTests(unittest.TestCase):
                 self.assertEqual(service.load(self.project)['pages'][0]['segments'][0]['source_status'], 'unreviewed')
                 page = service.export_mapping(self.project, run['id'], draft=True)['data']['pages'][0]
                 self.assertEqual(page['mapping'], [])
-                self.assertEqual(page['required_count'], 1)
+                # Drafts keep the page exportable: the silent bubble is held (original art
+                # stays, no clean/text) and listed for high-priority review.
+                self.assertEqual(page['required_count'], 0)
+                self.assertEqual(page['held_regions'], ['B001'])
                 self.assertEqual(page['review'][0]['priority'], 'high')
                 self.assertIn('no_dialogue', page['review'][0]['flags'])
+                # A final mapping still demands a human decision for that bubble.
+                final = service.export_mapping(self.project, run['id'])['data']['pages'][0]
+                self.assertEqual(final['required_count'], 1)
+                self.assertNotIn('held_regions', final)
 
     def test_kana_without_visual_ocr_is_kept_for_human_review(self):
         run = self.prepare()
@@ -111,7 +118,34 @@ class NoDialogueWorkflowTests(unittest.TestCase):
         page = service.export_mapping(self.project, run['id'], draft=True)['data']['pages'][0]
         self.assertEqual(page['excluded_regions'], [])
         self.assertEqual(page['mapping'], [])
-        self.assertEqual(page['required_count'], 1)
+        self.assertEqual(page['required_count'], 0)
+        self.assertEqual(page['held_regions'], ['B001'])
+        self.assertIsNotNone(page['integrity_revision'])
+
+    def test_one_silent_bubble_no_longer_fails_the_whole_draft_page(self):
+        # Vol 33 p.115: B001 'チワッ' marked no_dialogue, other bubbles translated.
+        path = self.root / '1/manifest.json'
+        manifest = read_json(path)
+        manifest['regions'].append({'id': 'B002', 'box': [50, 50, 30, 30], 'safe': [50, 50, 30, 30],
+                                    'fill': [255, 255, 255], 'auto_clean': True, 'source': 'よお早太'})
+        write_json(path, manifest)
+        service.index_page(self.project, path, '1.jpg', 1)
+        run = self.prepare('off')
+
+        def provider(profile, system, payload):
+            return json.dumps({'translations': [
+                {'id': t['id'], 'vi': '' if t['jp'] == 'チワッ' else 'Chào Hayata.',
+                 'flags': ['no_dialogue'] if t['jp'] == 'チワッ' else []} for t in payload['segments']]}), {}
+
+        with patch.object(service, 'call_provider', side_effect=provider):
+            for group in run['groups']:
+                service.run_group(self.project, run['id'], group['id'])
+        page = service.export_mapping(self.project, run['id'], draft=True, page_ids=['1.jpg'])['data']['pages'][0]
+        self.assertEqual([m['id'] for m in page['mapping']], ['B002'])
+        self.assertEqual(page['required_regions'], ['B002'])
+        self.assertEqual(page['held_regions'], ['B001'])
+        # Same completeness rule as chapterMappingIssue / output_integrity._complete_mapping.
+        self.assertEqual(set(page['required_regions']), {m['id'] for m in page['mapping']})
 
     def test_unreadable_ocr_marker_allows_exclusion_but_raw_kana_blocks_it(self):
         for raw, excluded in [('[OCR chưa đọc được]', True), ('チワ ッ', False)]:

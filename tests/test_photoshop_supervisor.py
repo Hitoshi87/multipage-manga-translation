@@ -203,6 +203,52 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(barrier.call_count,2)
             restart.assert_not_called()
 
+    def test_slow_relaunch_startup_timeout_is_fenced_and_retried_same_cursor(self):
+        # Vol 33: a freshly recycled Photoshop missed the 120 s start window and the
+        # whole volume stopped at page 117. Now only that wrapper is revoked and retried.
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.make_job(tmp)
+            wrappers, kwargs_seen = [], []
+            def attempt(app, wrapper, **kwargs):
+                wrappers.append(Path(wrapper))
+                kwargs_seen.append(kwargs)
+                if len(wrappers) == 1:
+                    kwargs['attempt_cancel'].touch()  # what launch_attempt does on timeout
+                    return SimpleNamespace(stderr='', startup_timed_out=True, stalled=False)
+                write_json(Path(wrapper).with_suffix('.json'), {'state': 'complete'})
+                return SimpleNamespace(stderr='')
+            with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                 patch.object(supervisor, 'launch_attempt', side_effect=attempt), \
+                 patch.object(supervisor, 'process_alive', return_value=True), \
+                 patch.object(supervisor, 'javascript_barrier', return_value=True) as barrier, \
+                 patch.object(supervisor, 'start_photoshop') as restart:
+                result = supervisor.run_job(job, sleep=lambda _: None)
+            self.assertEqual(result['state'], 'complete')
+            self.assertEqual(result['cursor'], 0)
+            self.assertEqual(len(wrappers), 2)
+            self.assertEqual(kwargs_seen[0]['attempt_cancel'], wrappers[0].with_suffix('.revoked'))
+            self.assertTrue(wrappers[0].with_suffix('.revoked').exists())
+            self.assertFalse((job.parent / 'cancel').exists(), 'a startup timeout must not cancel the whole job')
+            self.assertEqual(barrier.call_count, 1)
+            restart.assert_not_called()
+
+    def test_startup_timeout_stops_safely_when_photoshop_stays_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.make_job(tmp)
+            def attempt(app, wrapper, **kwargs):
+                kwargs['attempt_cancel'].touch()
+                return SimpleNamespace(stderr='', startup_timed_out=True, stalled=False)
+            with patch.object(supervisor, 'select_process', return_value=(11, '/Photoshop.app')), \
+                 patch.object(supervisor, 'launch_attempt', side_effect=attempt) as launch, \
+                 patch.object(supervisor, 'process_alive', return_value=True), \
+                 patch.object(supervisor, 'javascript_barrier', return_value=False), \
+                 patch.object(supervisor, 'start_photoshop') as restart:
+                with self.assertRaisesRegex(RuntimeError, '120 giây'):
+                    supervisor.run_job(job, sleep=lambda _: None)
+            self.assertEqual(launch.call_count, 1)
+            restart.assert_not_called()
+            self.assertEqual(read_json(job.parent / 'supervisor_status.json')['cursor'], 0)
+
     def test_minus_600_never_retries_if_script_started_or_barrier_fails(self):
         for mode in ('started','barrier_failure','starts_during_barrier'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:

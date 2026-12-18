@@ -106,5 +106,56 @@ def render(manifest_path, mapping, cancel=None, preview=False):
             baseline_status='baseline đã tạo mask' if k in base['applied'] else 'baseline bỏ qua'
             blocked[k]='1107: '+baseline_status+'; recovery: '+str(reason)+' — kiểm tra output trước khi dùng'
             if k in guarded:codes[k]='1107_'+guarded[k];blocked[k]='1107: không phải thoại bubble ('+guarded[k]+') — giữ nguyên ảnh gốc'
-        painted_ids=sorted(r['id'] for r in manifest['regions'] if r['id'] in selected and r['id'] not in guarded and mask[max(0,r['box'][1]):r['box'][1]+r['box'][3],max(0,r['box'][0]):r['box'][0]+r['box'][2]].any())
+        # Measure painted_ids using each region's OWN polygon minus neighbouring cleaned
+        # regions so an adjacent bubble overlapping this box never falsely marks an
+        # uncleaned bubble (e.g. Vol 33 053.jpg B002) as painted.
+        import cv2
+        painted_ids = []
+        mh, mw = mask.shape
+        for r in manifest['regions']:
+            rid = r['id']
+            if rid not in selected or rid in guarded:
+                continue
+            rx, ry, rw, rh = r['box']
+            x0, y0 = max(0, rx), max(0, ry)
+            x1, y1 = min(mw, rx + rw), min(mh, ry + rh)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            sub_mask = mask[y0:y1, x0:x1]
+            if not sub_mask.any():
+                continue
+            pts = np.asarray(r.get('outline') or [], np.int32)
+            if len(pts) >= 3:
+                own = np.zeros((y1 - y0, x1 - x0), np.uint8)
+                cv2.fillPoly(own, [pts - np.array([x0, y0], np.int32)], 1)
+            else:
+                own = np.ones((y1 - y0, x1 - x0), np.uint8)
+            # Exclude pixels that belong to another actively-cleaned neighbouring region.
+            for other in manifest['regions']:
+                oid = other['id']
+                if oid == rid or oid not in selected or oid in guarded:
+                    continue
+                ox, oy, ow, oh = other['box']
+                if ox >= x1 or ox + ow <= x0 or oy >= y1 or oy + oh <= y0:
+                    continue
+                o_reasons = reasons.get(oid) or []
+                o_active = oid in base['applied'] or any(
+                    ev.get('decision') in ('SHADOW_PREVIEW_REVIEW', 'SHADOW_FINISH_REVIEW') for ev in o_reasons
+                )
+                if not o_active:
+                    continue
+                opts = np.asarray(other.get('outline') or [], np.int32)
+                if len(opts) >= 3:
+                    cv2.fillPoly(own, [opts - np.array([x0, y0], np.int32)], 0)
+                else:
+                    own[max(0, oy - y0):min(y1 - y0, oy + oh - y0),
+                        max(0, ox - x0):min(x1 - x0, ox + ow - x0)] = 0
+            own_painted = int(np.count_nonzero(sub_mask & (own > 0)))
+            if own_painted >= 16:
+                painted_ids.append(rid)
+            elif own_painted > 0 and (rid in base['applied'] or any(
+                ev.get('decision') in ('SHADOW_PREVIEW_REVIEW', 'SHADOW_FINISH_REVIEW') for ev in (reasons.get(rid) or [])
+            )):
+                painted_ids.append(rid)
+        painted_ids.sort()
         return {'overlay':str(overlay_path),'preview':str(clean_path),'mask':str(mask_path),'trace':str(trace_out),'manifest':str(manifest_path),'applied':applied,'skipped':skipped,'review_ids':skipped.copy(),'painted_ids':painted_ids,'blocked':blocked,'skip_reason_codes':codes,'experimental':True,'full_page':True,'mask_pixels':int(mask.sum()),'version':VERSION,'hardware':{'profile':runtime_info(),'sessions':dict(SESSION_REPORTS)}}

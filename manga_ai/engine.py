@@ -1105,6 +1105,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         extra_text_count += len(extra)
         regions.extend(extra)
         regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl, page_size=original_size)
+    regions = drop_duplicate_regions(regions)
     for index, region in enumerate(regions, 1):
         region['id'] = f'B{index:03d}'
     if highres is not None:
@@ -1148,6 +1149,50 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         manifest['hardware']={'profile':runtime_info(),'sessions':dict(SESSION_REPORTS)}
     write_json(out / "manifest.json", manifest)
     return {"manifest": str(out / "manifest.json"), **manifest}
+
+
+def _coverage(a, b):
+    x, y, w, h = a
+    u, v, p, q = b
+    return (max(0, min(x + w, u + p) - max(x, u)) * max(0, min(y + h, v + q) - max(y, v))) / max(1, w * h)
+
+
+def duplicate_boxes(a, b):
+    """Two detections of the same balloon (same rule as koharu_highres.duplicate)."""
+    small, large = sorted((_coverage(a, b), _coverage(b, a)))
+    return small >= .70 and large >= .82
+
+
+def _region_rank(region):
+    text = re.sub(r'\s', '', region.get('source') or '')
+    _, _, w, h = region['box']
+    return (bool(region.get('auto_clean')), float(region.get('detector_confidence') or 0),
+            len(text), w * h)
+
+
+def drop_duplicate_regions(regions):
+    """Keep one region per physical balloon.
+
+    Two overlapping detections of one bubble (Vol 33 p.011/061) made HighRes see the
+    other copy's text as foreign ink, so both were protected: nothing was erased and
+    the translation was hidden. Keep the better-evidenced copy, in original order.
+    """
+    keep = list(regions)
+    dropped = set()
+    for i, a in enumerate(keep):
+        if i in dropped:
+            continue
+        for j in range(i + 1, len(keep)):
+            if j in dropped:
+                continue
+            b = keep[j]
+            if not duplicate_boxes(a['box'], b['box']):
+                continue
+            loser = j if _region_rank(a) >= _region_rank(b) else i
+            dropped.add(loser)
+            if loser == i:
+                break
+    return [r for k, r in enumerate(keep) if k not in dropped]
 
 
 def _box_overlap(inner, outer):

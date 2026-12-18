@@ -37,10 +37,10 @@ def split_text_groups(rgb, candidates, detections):
                 ys=np.flatnonzero(parent['interior'][:,max(0,min(w-1,column))])
                 return int(ys[-1]-ys[0]+1) if len(ys) else 0
             # Whitespace alone can separate columns of the same sentence.
-            # Also require a neck in the balloon silhouette at this join.
+            # Require a genuine indented neck (>= 20% pinch) in the balloon silhouette.
             cut=int(min(choices,key=lambda c:(span(c),abs(c-middle))))
             neighbour=max(span(a[0]+a[2]//2-x),span(b[0]+b[2]//2-x))
-            if span(cut)>.95*neighbour:valid=False;break
+            if span(cut)>.80*neighbour:valid=False;break
             cuts.append(cut)
         if not valid:result.append(parent);continue
         cuts.append(w)

@@ -23,6 +23,29 @@ _STRIP = re.compile('^[\\s　・…「」『』()（）\\[\\]【】.。,、!！-
 _DIGITS = re.compile('^[\\d０-９\\s　\\-ー・]{1,4}$')
 EDGE = .04                       # a page number sits in the outer 4% of the page height
 HUMAN_STATES = ('verified', 'user_corrected', 'excluded')
+_HIRAGANA = re.compile('[\u3041-\u3096]')
+_CJK = re.compile('[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff]')
+
+
+def content_outside_bubble(text, region, page_width=None, page_height=None):
+    """True for free text a reader needs: chapter titles, notes/headlines, side speech.
+
+    Vol 33 lost chapter titles (MENU / 三位一体), a plot note (「７時にレストランロイヤルで待っています」), a
+    headline and handwritten asides (「いいじゃん」, 「このーッ」) to the outside-bubble rule.
+    Running header strips, signs, credits and katakana-only SFX stay excluded.
+    """
+    core = (text or '').strip()
+    if not core or core.startswith('[') or not region:
+        return False
+    x, y, w, h = region['box']
+    if page_height and y + h < .09 * page_height and h < .045 * page_height:
+        return False  # running chapter header repeated on every page
+    if re.search('MENU', core, re.I) and _CJK.search(core):
+        return True   # chapter title card
+    if (page_width and page_height and w >= .35 * page_width and h >= .06 * page_height
+            and y < .25 * page_height and len(_CJK.findall(core)) >= 3):
+        return True   # large chapter title
+    return len(_HIRAGANA.findall(core)) >= 2
 
 
 def classify_non_dialogue(segment, region, page_width=None, page_height=None):
@@ -30,7 +53,8 @@ def classify_non_dialogue(segment, region, page_width=None, page_height=None):
     text = (segment.get('jp') or '').strip()
     detector = (region or {}).get('detector')
     if region and detector == 'comic_text_ai' and region.get('clean_method') == 'review_only' and region.get('ocr_status') != 'printed_text':
-        return 'outside_bubble'
+        if not content_outside_bubble(text, region, page_width, page_height):
+            return 'outside_bubble'
     if not text:
         return None
     core = _STRIP.sub('', text)

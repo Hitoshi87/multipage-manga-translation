@@ -23,7 +23,9 @@ class TriageTests(unittest.TestCase):
         (page / 'original.png').write_bytes(b'img')
         regions = [
             region('B001', 'ありがとう'),
-            region('B002', 'さよなら', detector='comic_text_ai', clean='review_only'),
+            # Katakana-only free text (SFX/sign) outside a balloon stays excluded; free text with
+            # hiragana (side speech, notes) is now kept — see test_vol33_missed_bubbles.py.
+            region('B002', 'ドドド', detector='comic_text_ai', clean='review_only'),
             region('B003', '新連載'),
             region('B004', '★この物語はフィクションであり、実在の人物とは関係ありません。'),
             region('B005', '１％'),
