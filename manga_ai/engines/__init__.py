@@ -20,7 +20,7 @@ class EngineDescriptor:
 _ENGINES={
     'baseline':EngineDescriptor('baseline','baseline-1','Baseline',(),False,'manga_ai.engine','render_clean'),
     '1107':EngineDescriptor('1107','1107-shadow-0.5','1107 — nền chữ liên tục, kiểm tra clean',('models/balloon.onnx','models/comic_ctd.onnx','models/comic_text_int8.onnx','models/face/animeheadsv3.onnx'),True,'manga_ai.engine_1107','render'),
-    'art_draft':EngineDescriptor('art_draft','art-draft-0.1','AI phục hồi nền — NHÁP CẦN KIỂM TRA',('models/comic_ctd.onnx','models/comic_text_int8.onnx','models/lama_manga.onnx'),True,'manga_ai.engine_art_draft','render'),
+    'art_draft':EngineDescriptor('art_draft','art-draft-0.1','AI phục hồi nền — NHÁP CẦN KIỂM TRA',('models/comic_ctd.onnx','models/comic_text_int8.onnx','models/lama_manga.onnx','models/face/animeheadsv3.onnx'),True,'manga_ai.engine_art_draft','render'),
 }
 
 

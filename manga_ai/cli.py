@@ -309,7 +309,8 @@ def _dispatch_inner(request):
                     budget_seconds=request.get('budget_seconds'), auto_exclude=request.get('auto_exclude') is not False, cancel=request.get('cancel'),
                     max_page_ordinal=request.get('max_page_ordinal'), max_groups=request.get('max_groups'),
                     max_slice_attempts=request.get('max_slice_attempts'), retry_parked=request.get('retry_parked') is True,
-                    ordered=request.get('ordered') is True, before_last_group=before_last_group)
+                    ordered=request.get('ordered') is True, before_last_group=before_last_group,
+                    fail_on_memory_unavailable=request.get('fail_on_memory_unavailable') is True)
             if request.get('scan_ahead') and request.get('ordered') is True:
                 from .worker_daemon import with_scan_ahead
                 return with_scan_ahead(request['project'], request['scan_ahead'], request.get('max_page_ordinal'),
@@ -580,6 +581,8 @@ def main(argv=None):
                            help="Chỉ ước tính trong bộ nhớ (không ghi thay đổi vào file project)")
     translate.add_argument("--retry-parked", action="store_true",
                            help="Thử lại các nhóm đã từng bị parked sau lỗi tạm thời")
+    translate.add_argument("--fail-on-memory-unavailable", action="store_true",
+                           help="Báo lỗi nhóm thay vì fallback im lặng khi Series Memory không khả dụng")
     translate.add_argument("--no-shorten", action="store_true", help="Không tự rút gọn các dòng làm chữ bị bé")
     translate.add_argument("--no-cast", action="store_true", help="Không tự phân tích nhân vật và xưng hô trước khi dịch")
     scan = sub.add_parser("scan", help="Tiền xử lý độc lập; JSX nhập manifest.json")
@@ -700,7 +703,9 @@ def main(argv=None):
                   file=sys.stderr, flush=True)
             report = autopilot.autopilot(args.project, max_attempts=args.max_attempts,
                                          auto_exclude=not args.no_exclude,
-                                         retry_parked=args.retry_parked, progress=show)
+                                         retry_parked=args.retry_parked,
+                                         fail_on_memory_unavailable=args.fail_on_memory_unavailable,
+                                         progress=show)
             report['effective_config'] = effective_cfg
             if report['all_completed'] and not args.no_shorten:
                 from .translation import shorten

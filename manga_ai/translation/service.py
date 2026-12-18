@@ -1475,11 +1475,13 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
     compact_ids = (payload['task']['target_ids'] if run.get('compact_fact_budget')
                    and scoped_turns and mode == 'off' else None)
     memory_snapshot = None
+    resolved_snapshot = None
     if memory_settings:
         from . import series_context
         memory_snapshot = series_context.snapshot(path, memory_settings, group, current, load, explain=explain)
-        if memory_snapshot is not None and memory_settings.get('context_qa'):
-            memory = memory_snapshot[0]
+        resolved_snapshot = memory_snapshot if isinstance(memory_snapshot, tuple) else None
+        if resolved_snapshot is not None and memory_settings.get('context_qa'):
+            memory = resolved_snapshot[0]
             for segment in payload['segments']:
                 live_seg = current.get(segment['id']) or {}
                 role_status = 'confirmed' if live_seg.get('source_status') == 'verified' else 'draft_confirmed'
@@ -1503,9 +1505,9 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
         if fits(trial):
             payload = trial
     def add_story():
-        if memory_snapshot is None:
+        if resolved_snapshot is None:
             return None
-        memory = memory_snapshot[0]
+        memory = resolved_snapshot[0]
         if not memory_settings.get('context_qa'):
             series_context.add_context(payload, memory['facts'], fits)
         if 'story' in memory:
@@ -1530,10 +1532,10 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
                        cuts=memory.get('cuts') if scoped_turns else None,
                        compact_ids=compact_ids)
     draft_ctx = series_context.allow_unverified(memory_settings) if memory_settings else False
-    if scoped_turns and memory_snapshot:
+    if scoped_turns and resolved_snapshot:
         from . import utterance
         switches = run['context_qa_version'] == 11
-        utterance.attach(payload, memory_snapshot[0].get('frames', {}), fits, switches=switches,
+        utterance.attach(payload, resolved_snapshot[0].get('frames', {}), fits, switches=switches,
                          allow_unverified=draft_ctx)
         if switches:
             from . import turn_review
@@ -1672,7 +1674,11 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
     payload, _, _, settings, snapshot, story = _group_context(path, state, run, group, current, positions, profile,
                                                               explain=True, scene_plan=scene_plan)
     memory = {'status': 'off' if not settings else 'fallback'}
-    if snapshot is not None:
+    if isinstance(snapshot, dict) and snapshot.get('status') == 'unavailable':
+        memory['error'] = snapshot.get('error')
+        if snapshot.get('message'):
+            memory['detail'] = snapshot['message']
+    if isinstance(snapshot, tuple):
         selected = payload.get('series_memory', {}).get('facts', [])
         inspection = snapshot[0]['inspection']
         memory = {'status': 'ready', 'revision': snapshot[0]['revision'],
@@ -1706,7 +1712,7 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
     return result
 
 
-def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
+def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_on_memory_unavailable=False):
     from .grouping import prior_readings, reading_order
     from .ledger import causal_ledger
     from .qa import ledger_terms
@@ -1744,8 +1750,14 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
     revision = run['profile_revision']
     prompt_revision = run['compiled_system_revision']
     scene_plan = [] if run.get('scene_context_version') else None
-    payload, plan, selected_terms, memory_settings, memory_snapshot, story = _group_context(
+    payload, plan, selected_terms, memory_settings, raw_memory_snapshot, story = _group_context(
         path, state, run, group, current, positions, profile, scene_plan=scene_plan)
+    memory_unavailable = (raw_memory_snapshot if isinstance(raw_memory_snapshot, dict)
+                          and raw_memory_snapshot.get('status') == 'unavailable' else None)
+    memory_snapshot = raw_memory_snapshot if isinstance(raw_memory_snapshot, tuple) else None
+    if memory_unavailable and (fail_on_memory_unavailable
+                               or (memory_settings and memory_settings.get('fail_on_memory_unavailable'))):
+        raise ValueError('Series Memory không khả dụng: ' + str(memory_unavailable.get('error') or 'unknown'))
     if memory_settings and memory_settings.get('require_context'):
         from .series_context import check_delivery
         check_delivery(payload, required=True)
@@ -1833,6 +1845,10 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
                 meta['series_memory']['revision'] = memory_snapshot[0]['revision']
                 if memory_snapshot[0].get('name_conflicts'):
                     meta['series_memory']['name_conflicts'] = memory_snapshot[0]['name_conflicts']
+            elif memory_unavailable is not None:
+                meta['series_memory']['error'] = memory_unavailable.get('error')
+                if memory_unavailable.get('message'):
+                    meta['series_memory']['detail'] = memory_unavailable['message']
             if used_unverified_ctx:
                 meta['series_memory']['draft_unverified_context'] = True
                 meta['draft_unverified_context'] = True

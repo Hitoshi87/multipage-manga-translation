@@ -261,7 +261,11 @@ def openai_compatible(profile, system, payload):
                     'finish_reason':choice.get('finish_reason')}
             if wire is not None:
                 meta['wire_context'] = {**wire, 'http_status': status}
-            if choice.get('finish_reason') not in _STOP_FINISH_REASONS:
+            finish = choice.get('finish_reason')
+            if finish not in _STOP_FINISH_REASONS:
+                if finish == 'length':
+                    raise ProviderResponseError(
+                        'API trả kết quả bị cắt do vượt giới hạn max_tokens (finish_reason=length)', meta)
                 raise ProviderResponseError('API trả kết quả chưa hoàn tất', meta)
             if not models_match(profile.get('model'), meta.get('model_returned')):
                 # HTTP 200 with finish_reason=stop already consumed/billed tokens;

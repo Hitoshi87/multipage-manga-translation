@@ -55,7 +55,7 @@ def validate_setting(value):
         return
     required = {'binding', 'database'}
     options = {'story_mode', 'context_qa', 'require_context', 'repair_context', 'utterance_context',
-               'turn_review', 'allow_unverified_context', 'series_root'}
+               'turn_review', 'allow_unverified_context', 'series_root', 'fail_on_memory_unavailable'}
     if not isinstance(value, dict) or not required <= value.keys() <= required | options:
         raise ValueError('Series Memory requires a project-relative binding and database')
     if type(value.get('context_qa', False)) is not bool:
@@ -77,6 +77,8 @@ def validate_setting(value):
         raise ValueError('QA v7.4 cần bật ngữ cảnh v7.3')
     if type(value.get('allow_unverified_context', False)) is not bool:
         raise ValueError('Invalid allow_unverified_context setting')
+    if type(value.get('fail_on_memory_unavailable', False)) is not bool:
+        raise ValueError('Invalid fail_on_memory_unavailable setting')
     if 'series_root' in value:
         _validate_series_root_syntax(value['series_root'])
     for key in required:
@@ -344,8 +346,12 @@ def _exclude_legacy_names(result):
         result[section] = keep
 
 
+def is_unavailable(value):
+    return value is None or (isinstance(value, dict) and value.get('status') == 'unavailable')
+
+
 def snapshot(path, settings, group, current, load_project, *, explain=False):
-    """Return no memory on invalid or unavailable configuration, with an audit status."""
+    """Return (result, binding_digest, revisions) or {'status':'unavailable','error':...}."""
     skipped_targets = []
     unverified_refs = set()
     try:
@@ -354,7 +360,7 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
         draft = allow_unverified(settings)
         story = settings.get('story_mode', 'off') != 'off'
         enhanced = settings.get('context_qa', False)
-        with SeriesMemory(database_path) as store:
+        with SeriesMemory(database_path, read_only=True) as store:
             result = store.retrieve(scope, targets, revisions, limit=MAX_FACTS, explain=explain,
                                     story=story, verified_story_refs=verified_refs, prioritize=enhanced,
                                     local_refs=local_refs, prioritize_roles=settings.get('utterance_context', False))
@@ -400,8 +406,8 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
         from .prompts import is_chef
         if is_chef(scope.series):
             _exclude_legacy_names(result)
-    except UNAVAILABLE:
-        return None
+    except UNAVAILABLE as exc:
+        return {'status': 'unavailable', 'error': type(exc).__name__, 'message': str(exc)[:200]}
     return result, binding_digest, revisions
 
 
@@ -414,7 +420,7 @@ def suggest_terms(path, settings, group, current, load_project):
     if not targets or any(is_held_out(protected, target.position.volume, target.page_id) for target in targets):
         return {'status': 'not_eligible', 'candidates': []}
     first = targets[0]
-    with SeriesMemory(database) as memory:
+    with SeriesMemory(database, read_only=True) as memory:
         revision = memory.revision
         rows = memory.candidate_terms(scope, first, revisions, limit=32)
         if memory.revision != revision:
@@ -493,7 +499,7 @@ def publish(path, settings, initial, group, current, load_project):
         with SeriesMemory(_resolve_database(root, settings)) as store:
             with store.transaction(write=True):
                 latest = snapshot(path, settings, group, current, load_project)
-                if (latest is None or latest[1] != initial[1] or latest[2] != initial[2]
+                if (not isinstance(latest, tuple) or latest[1] != initial[1] or latest[2] != initial[2]
                         or snapshot_content_key(latest[0]) != snapshot_content_key(initial[0])):
                     raise MemoryConflict('Series Memory evidence or context changed while translating')
                 yield

@@ -201,7 +201,7 @@ class AutopilotTests(unittest.TestCase):
         self.assertEqual(calls[0],calls[1])
 
     def test_unrecorded_validation_failures_eventually_park(self):
-        with patch.object(service,'run_group',side_effect=ValueError('Nguồn đã thay đổi')):
+        with patch.object(service,'run_group',side_effect=ValueError('Lỗi tạm thời chưa được ghi trước try/except')):
             first=autopilot.autopilot(self.project,auto_exclude=False,max_page_ordinal=1,max_groups=1,max_slice_attempts=1)
             second=autopilot.autopilot(self.project,run_id=first['run_id'],auto_exclude=False,max_groups=1,max_slice_attempts=1)
             third=autopilot.autopilot(self.project,run_id=first['run_id'],auto_exclude=False,max_groups=1,max_slice_attempts=1)

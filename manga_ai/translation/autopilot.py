@@ -16,20 +16,30 @@ from .providers import is_payment_required
 
 PERMANENT = ('Chưa có API key', 'API HTTP 4', 'Nguồn đã thay đổi', 'Nguồn hoặc profile', 'Profile đã thay đổi',
              'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn',
-             'Không tìm thấy', 'Thiếu Series Memory')
+             'Không tìm thấy', 'Thiếu Series Memory', 'Series Memory không khả dụng',
+             'finish_reason=length', 'vượt giới hạn max_tokens', 'API trả kết quả bị cắt')
 SYSTEMIC = ('Chưa có API key', 'API HTTP 401', 'API HTTP 403', 'Đã hủy',
             'API trả sai model', 'Local model response does not identify',
             'API upstream temporarily unavailable', 'Upstream temporarily unavailable, please retry.')
 
 
-def classify_error(message):
-    """Return 'systemic', 'permanent' or 'transient' for an error message."""
+def classify_error(message, metadata=None):
+    """Return 'systemic', 'permanent' or 'transient' for an error message (and optional attempt metadata)."""
     text = str(message)
     if is_payment_required(text) or any(marker in text for marker in SYSTEMIC):
         return 'systemic'
+    if isinstance(metadata, dict) and metadata.get('finish_reason') == 'length':
+        return 'permanent'
     if any(marker in text for marker in PERMANENT) and 'API HTTP 429' not in text and 'API HTTP 408' not in text:
         return 'permanent'
     return 'transient'
+
+
+def _classify_attempt(attempt):
+    return classify_error(
+        str(attempt.get('error', '')) + ' ' + str(attempt.get('response_excerpt', '')),
+        metadata=attempt,
+    )
 
 
 def _failed_attempts(group):
@@ -37,7 +47,18 @@ def _failed_attempts(group):
     # particular translation group has exhausted its retry budget. Keep the
     # audit history but allow the same group to run after credentials change.
     return sum(1 for a in group.get('attempts', []) if a.get('status') == 'failed'
-               and classify_error(a.get('error', '') + ' ' + a.get('response_excerpt', '')) != 'systemic')
+               and _classify_attempt(a) != 'systemic')
+
+
+def _has_permanent_failure(group):
+    return any(a.get('status') == 'failed' and _classify_attempt(a) == 'permanent'
+               for a in group.get('attempts', []))
+
+
+def _is_parked(group, max_attempts):
+    return group.get('status') != 'completed' and (
+        _failed_attempts(group) >= max_attempts or _has_permanent_failure(group)
+    )
 
 
 def _recorded_failures(group):
@@ -46,11 +67,14 @@ def _recorded_failures(group):
 
 
 def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=None, cancel=None,
-                         sleep=time.sleep, now=time.monotonic, max_slice_attempts=None):
+                         sleep=time.sleep, now=time.monotonic, max_slice_attempts=None,
+                         fail_on_memory_unavailable=False):
     """Run one group, retrying transient failures. Never raises for provider errors."""
     state = service.load(path)
     run = next(r for r in state['runs'] if r['id'] == run_id)
     group = next(g for g in run['groups'] if g['id'] == group_id)
+    if _has_permanent_failure(group):
+        return {'group_id': group_id, 'status': 'failed', 'attempts': 0, 'error': _last_error(group), 'kind': 'permanent'}
     already = _failed_attempts(group)
     tries = 0
     last = ''
@@ -61,7 +85,10 @@ def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=Non
         tries += 1
         before_attempts=_recorded_failures(next(g for r in service.load(path)['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id))
         try:
-            service.run_group(path, run_id, group_id, cancel)
+            if fail_on_memory_unavailable:
+                service.run_group(path, run_id, group_id, cancel, fail_on_memory_unavailable=True)
+            else:
+                service.run_group(path, run_id, group_id, cancel)
             return {'group_id': group_id, 'status': 'completed', 'attempts': tries, 'error': '', 'kind': ''}
         except Exception as exc:  # provider, schema and source errors all arrive as exceptions
             last = str(exc)
@@ -70,9 +97,13 @@ def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=Non
             latest=service.load(path)
             current=next(g for r in latest['runs'] if r['id']==run_id for g in r['groups'] if g['id']==group_id)
             if current['status']!='completed' and _recorded_failures(current)==before_attempts:
-                current['status']='failed';current.setdefault('attempts',[]).append({'at':service.now(),'status':'failed','error':last[:300]})
+                entry = {'at': service.now(), 'status': 'failed', 'error': last[:300]}
+                exc_meta = getattr(exc, 'metadata', None)
+                if isinstance(exc_meta, dict) and exc_meta.get('finish_reason'):
+                    entry['finish_reason'] = exc_meta['finish_reason']
+                current['status']='failed';current.setdefault('attempts',[]).append(entry)
                 service.save(path,latest)
-            kind = classify_error(last)
+            kind = classify_error(last, getattr(exc, 'metadata', None))
             if kind != 'transient':
                 break
             if max_slice_attempts is not None and tries >= max_slice_attempts and already + tries < max_attempts:
@@ -88,13 +119,16 @@ def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=Non
 
 def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_consecutive=5, auto_exclude=True,
               cancel=None, progress=None, sleep=time.sleep, now=time.monotonic, max_page_ordinal=None,
-              max_groups=None, max_slice_attempts=None, retry_parked=False, ordered=False, before_last_group=None):
+              max_groups=None, max_slice_attempts=None, retry_parked=False, ordered=False, before_last_group=None,
+              fail_on_memory_unavailable=False):
     """Translate every pending group of the latest (or given) run.
 
     Returns a report where `done` (`queue_done`) is True when nothing is left
-    to attempt (all groups completed or parked after `max_attempts` failures),
-    while `all_completed` is True only when every group succeeded with zero
-    pending, parked or aborted groups. `status` distinguishes `'completed'`,
+    to attempt (all groups completed or parked after `max_attempts` transient
+    failures or immediately on a permanent failure such as `finish_reason=length`
+    or HTTP 4xx), while `all_completed` is True only when every group succeeded
+    with zero pending, parked or aborted groups. `retry_parked` only unparks
+    transiently parked groups. `status` distinguishes `'completed'`,
     `'completed_with_failures'`, `'incomplete'` and `'aborted'`. The time budget
     is checked between calls and cannot interrupt a provider call already in flight.
     """
@@ -121,7 +155,8 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
     if retry_parked:
         unparked = False
         for group in run['groups']:
-            if group['status'] != 'completed' and _failed_attempts(group) >= max_attempts and classify_error(_last_error(group)) == 'transient':
+            if (group['status'] != 'completed' and _failed_attempts(group) >= max_attempts
+                    and not _has_permanent_failure(group) and classify_error(_last_error(group)) == 'transient'):
                 group.setdefault('prior_attempts', []).extend(group.get('attempts', []))
                 group['attempts'] = []
                 group['status'] = 'pending'
@@ -138,7 +173,7 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
     for index, group in enumerate(groups, 1):
         if group['status'] == 'completed':
             continue
-        if _failed_attempts(group) >= max_attempts:
+        if _is_parked(group, max_attempts):
             failed.append({'group_id': group['id'], 'error': _last_error(group), 'attempts': _failed_attempts(group), 'parked': True})
             if ordered:
                 aborted, reason = True, 'Nhóm trước chưa hoàn tất: '+_last_error(group)
@@ -154,7 +189,8 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
         if before_last_group:
             before_last_group()
         result = run_group_with_retry(path, run_id, group['id'], max_attempts=max_attempts, deadline=deadline,
-                                      cancel=cancel, sleep=sleep, now=now, max_slice_attempts=max_slice_attempts)
+                                      cancel=cancel, sleep=sleep, now=now, max_slice_attempts=max_slice_attempts,
+                                      fail_on_memory_unavailable=fail_on_memory_unavailable)
         visited+=1
         if progress:
             progress({'index': index, 'total': len(run['groups']), **result})
@@ -165,7 +201,7 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
         elif result['status'] == 'failed':
             consecutive += 1
             failed.append({'group_id': group['id'], 'error': result['error'], 'attempts': result['attempts'],
-                           'parked': _failed_attempts_now(path, run_id, group['id']) >= max_attempts or result['kind'] != 'transient'})
+                           'parked': _is_parked_now(path, run_id, group['id'], max_attempts)})
             if result['kind'] == 'systemic':
                 aborted, reason = True, result['error']
                 break
@@ -177,10 +213,19 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
                 break
     state = service.load(path)
     run = next(r for r in state['runs'] if r['id'] == run_id)
-    pending = [g['id'] for g in run['groups'] if g['status'] != 'completed' and _failed_attempts(g) < max_attempts]
+    pending = [g['id'] for g in run['groups'] if g['status'] != 'completed' and not _is_parked(g, max_attempts)]
     completed = sum(1 for g in run['groups'] if g['status'] == 'completed')
-    parked = [{'group_id': g['id'], 'error': _last_error(g), 'attempts': _failed_attempts(g)}
-              for g in run['groups'] if g['status'] != 'completed' and _failed_attempts(g) >= max_attempts]
+    parked = [{'group_id': g['id'], 'error': _last_error(g), 'attempts': _failed_attempts(g),
+               'permanent': _has_permanent_failure(g)}
+              for g in run['groups'] if _is_parked(g, max_attempts)]
+    memory_fallback_groups = []
+    for g in run['groups']:
+        if g['status'] != 'completed':
+            continue
+        ok_attempts = [a for a in g.get('attempts', []) if a.get('status') == 'completed']
+        sm = (ok_attempts[-1].get('series_memory') or {}) if ok_attempts else {}
+        if sm.get('status') == 'fallback':
+            memory_fallback_groups.append({'group_id': g['id'], 'error': sm.get('error', 'unknown')})
     queue_done = not pending and not aborted
     total = len(run['groups'])
     all_completed = queue_done and not parked and completed == total
@@ -192,10 +237,18 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
         run_status = 'completed_with_failures'
     else:
         run_status = 'incomplete'
-    return {'run_id': run_id, 'total': total, 'completed': completed, 'pending': len(pending),
-            'parked': parked, 'failed': failed, 'aborted': aborted, 'abort_reason': reason,
-            'done': queue_done, 'queue_done': queue_done, 'all_completed': all_completed,
-            'status': run_status, 'auto_excluded': excluded, 'seconds': round(now() - started, 1)}
+    report = {'run_id': run_id, 'total': total, 'completed': completed, 'pending': len(pending),
+              'parked': parked, 'failed': failed, 'aborted': aborted, 'abort_reason': reason,
+              'done': queue_done, 'queue_done': queue_done, 'all_completed': all_completed,
+              'status': run_status, 'auto_excluded': excluded,
+              'memory_fallback_count': len(memory_fallback_groups),
+              'memory_fallback_groups': memory_fallback_groups,
+              'seconds': round(now() - started, 1)}
+    if memory_fallback_groups:
+        report['warnings'] = [
+            f'Series Memory không khả dụng ở {len(memory_fallback_groups)} nhóm (đã fallback không dùng memory).'
+        ]
+    return report
 
 
 def _measured_stats(run):
@@ -327,6 +380,11 @@ def _last_error(group):
 def _failed_attempts_now(path, run_id, group_id):
     run = next(r for r in service.load(path)['runs'] if r['id'] == run_id)
     return _failed_attempts(next(g for g in run['groups'] if g['id'] == group_id))
+
+
+def _is_parked_now(path, run_id, group_id, max_attempts):
+    run = next(r for r in service.load(path)['runs'] if r['id'] == run_id)
+    return _is_parked(next(g for g in run['groups'] if g['id'] == group_id), max_attempts)
 
 
 def _exists(path):

@@ -96,7 +96,8 @@ class ToneScreentoneTests(unittest.TestCase):
             write_json(manifest, {"schema": 1, "width": image.shape[1], "height": image.shape[0],
                                   "regions": [region]})
             Image.fromarray(image).save(folder / "original.png")
-            with (patch("manga_ai.model_preview.detailed_mask", return_value=(self.mask, detections)),
+            with (patch("manga_ai.engine_art_draft.detect_heads", return_value=[]),
+                  patch("manga_ai.model_preview.detailed_mask", return_value=(self.mask, detections)),
                   patch("manga_ai.model_preview.lama_clean") as lama):
                 result = render(manifest, [{"id": "B001", "translation": "A", "clean": True}])
             lama.assert_not_called()

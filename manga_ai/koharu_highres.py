@@ -250,7 +250,12 @@ def foreign_mask(page, region, *, ocr=False):
     own = [t for t in page['text'] if t.get('owner') == region['id']]
     if ocr and not own:
         return None
-    others = [t for t in page['text'] if t.get('owner') != region['id']]
+    if ocr:
+        # Leave unowned/orphan text untouched in OCR crops so stray glyph boxes inside
+        # a bubble are not blanked out; clean conflict checks (ocr=False) stay strict.
+        others = [t for t in page['text'] if t.get('owner') and t['owner'] != region['id']]
+    else:
+        others = [t for t in page['text'] if t.get('owner') != region['id']]
     others.extend(page['sfx'])
     if not any(coverage(box, t['box']) for t in others):
         return None

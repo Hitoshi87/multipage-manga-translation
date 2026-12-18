@@ -176,12 +176,12 @@ class VolumeScanTests(unittest.TestCase):
         def provider(_, __, payload):
             calls.append(payload['segments'][0]['page_id'])
             if len(calls)==1:
-                raise ValueError('API HTTP 400')
+                raise ValueError('API tạm thời lỗi HTTP 503')
             return self.answer(payload)
         with patch.object(service,'call_provider',side_effect=provider):
-            first = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True)
+            first = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True,max_attempts=1)
             self.assertEqual(calls,['001.jpg'])
-            second = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True)
+            second = self.dispatch('translation_autopilot',max_page_ordinal=2,ordered=True,max_attempts=1,retry_parked=True)
         self.assertTrue(first['aborted'])
         self.assertTrue(second['done'])
         self.assertEqual(calls,['001.jpg','001.jpg','002.jpg'])

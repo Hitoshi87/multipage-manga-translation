@@ -184,7 +184,7 @@ def _context(project, state, profile, page, segments):
     current = {s['id']: s for p in ordered_pages for s in p['segments']}
     snapshot = series_context.snapshot(project, {**settings, 'context_qa': True},
                                        {'targets': segments}, current, service.load)
-    if snapshot is None:
+    if not isinstance(snapshot, tuple):
         return {}, {}, {}
     memory = snapshot[0]
     roles = memory['roles']

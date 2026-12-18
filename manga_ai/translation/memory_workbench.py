@@ -457,22 +457,26 @@ def dispatch(request):
             return _alter(store, root, binding, request, allow_unverified=draft)
         if action == 'decide_batch':
             scope = _scope(binding)
-            items = request.get('decisions') or []
+            items = request.get('decisions')
+            if not isinstance(items, list) or not items:
+                raise ValueError('Danh sách quyết định không hợp lệ')
             for item in items:
+                if not isinstance(item, dict) or not item.get('fact_id'):
+                    raise ValueError('Mục quyết định không hợp lệ')
+                fact = store.db.execute("""
+                    SELECT e.source_ref,e.source_revision FROM facts f JOIN evidence e ON e.id=f.evidence_id
+                    WHERE f.id=? AND e.series=? AND e.edition=? AND e.order_revision=?
+                    """, (item['fact_id'], scope.series, scope.edition, scope.order_revision)).fetchone()
+                if not fact:
+                    raise ValueError('Fact không thuộc series/edition đang mở')
                 if item.get('status') == 'approved':
-                    fact = store.db.execute("""
-                        SELECT e.source_ref,e.source_revision FROM facts f JOIN evidence e ON e.id=f.evidence_id
-                        WHERE f.id=? AND e.series=? AND e.edition=? AND e.order_revision=?
-                        """, (item['fact_id'], scope.series, scope.edition, scope.order_revision)).fetchone()
-                    if not fact:
-                        raise ValueError('Fact không thuộc series/edition đang mở')
                     for source in store.story_sources(item['fact_id']) or [fact]:
                         _, row = _registered(root, binding, source['source_ref'], allow_unverified=draft)
                         if (row['source_revision'] != source['source_revision']
                                 or not eligible_source_status(row.get('source_status'), allow_unverified=draft)
                                 or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
                             raise ValueError('Evidence không còn đủ điều kiện')
-            return {'revision': store.decide_batch(items, **_changes(request))}
+            return {'revision': store.decide_batch(items, scope=scope, **_changes(request))}
         if action == 'extract_chapter':
             from .chapter_learning import extract_chapter_memory
             return extract_chapter_memory(project, binding_path, request['page_id'],

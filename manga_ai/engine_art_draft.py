@@ -75,6 +75,7 @@ def render(manifest_path,mapping,cancel=None,preview=False):
                 and regions[m['id']].get('clean_method') != 'review_only'
                 and regions[m['id']].get('ocr_status') != 'unconfirmed']
     flat_ids = []
+    flat_masks = {}
     heads = None
     checked_heads = False
     for rid in selected:
@@ -110,18 +111,23 @@ def render(manifest_path,mapping,cancel=None,preview=False):
         patch[active, :3] = paper
         patch[active, 3] = 255
         flat_ids.append(rid)
+        flat_masks[rid] = (x, y, active.copy())
     restored_ids = set(flat_ids)
     selected = [rid for rid in selected if rid not in restored_ids]
     risk=[];tone_ids=[];art_mask=np.zeros(original.shape[:2],np.uint8)
-    risk_masks={};painted_masks={}
-    for rid in flat_ids:
-        rx, ry, rw, rh = regions[rid]['box']
-        painted_masks[rid] = (rx, ry, overlay[ry:ry+rh, rx:rx+rw, 3] > 0)
+    risk_masks={};painted_masks=dict(flat_masks)
     if selected:
         check_cancel(cancel)
         if not checked_heads:
             heads = detect_heads(original)
             checked_heads = True
+        if heads is None:
+            codes_map = result.setdefault('skip_reason_codes', {})
+            for rid in selected:
+                result['blocked'][rid] = 'Thiếu hoặc lỗi model bảo vệ đầu/mặt (animeheadsv3.onnx); giữ lại để duyệt'
+                codes_map[rid] = 'HEAD_PROTECTION_UNAVAILABLE'
+            selected = []
+    if selected:
         base,detections=detailed_mask(original,'ctd',cancel,target_boxes=[regions[rid]['box'] for rid in selected])
         for rid in selected:
             check_cancel(cancel);candidate=_local_glyph_mask(original,regions[rid],base,detections)

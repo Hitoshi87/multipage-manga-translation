@@ -250,5 +250,221 @@ class PracticalVol35AndPromptTests(unittest.TestCase):
             self.assertEqual(len(released), 1)
 
 
+class P2CoreFixesTests(unittest.TestCase):
+    def test_sqlite_migration_backs_up_and_read_only_never_migrates(self):
+        import sqlite3
+        from manga_ai.translation.series_memory import SCHEMA_VERSION, SeriesMemory
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'series.sqlite3'
+            with SeriesMemory(db, create=True) as store:
+                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
+            # Downgrade user_version to 3 to simulate a pre-v4 DB.
+            with sqlite3.connect(db) as raw:
+                raw.execute('PRAGMA user_version=3')
+            bak = db.with_suffix('.v3.bak')
+            self.assertFalse(bak.exists())
+            # read_only=True must reject unmigrated DB without mutating or creating backup.
+            with self.assertRaises(ValueError):
+                SeriesMemory(db, read_only=True)
+            self.assertFalse(bak.exists())
+            # Normal open backs up .v3.bak and migrates to v4.
+            with SeriesMemory(db) as store:
+                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
+            self.assertTrue(bak.is_file())
+            # read_only=True succeeds on v4 and refuses write transactions.
+            with SeriesMemory(db, read_only=True) as ro:
+                with self.assertRaises(ValueError):
+                    with ro.transaction(write=True):
+                        pass
+
+    def test_fts_failure_does_not_bump_user_version_to_4_and_logs_warning(self):
+        import sqlite3
+        from manga_ai.translation.series_memory import SeriesMemory
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'series.sqlite3'
+            with SeriesMemory(db, create=True):
+                pass
+            with sqlite3.connect(db) as raw:
+                raw.execute('PRAGMA user_version=3')
+            with (patch.object(SeriesMemory, '_rebuild_fts', return_value=False),
+                  self.assertLogs('manga_ai.translation.series_memory', level='WARNING')):
+                with SeriesMemory(db) as store:
+                    self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], 3)
+            # Subsequent open with FTS working retries and bumps to 4.
+            with SeriesMemory(db) as store:
+                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], 4)
+
+    def test_decide_batch_checks_scope_for_all_statuses_and_rejects_non_dict(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_a = root / 'a.json'
+            p_b = root / 'b.json'
+            m = root / 'm' / 'manifest.json'
+            write_json(m, {'schema': 1, 'width': 20, 'height': 20, 'regions': [
+                {'id': 'B001', 'box': [1, 1, 10, 10], 'safe': [1, 1, 10, 10],
+                 'fill': [255, 255, 255], 'auto_clean': False, 'source': 'テスト'}]})
+            cfg_a = {'binding': 'a.binding.json', 'database': 'shared.sqlite3'}
+            cfg_b = {'binding': 'b.binding.json', 'database': 'shared.sqlite3'}
+            service.index_page(p_a, m, '001.png', 1)
+            service.index_page(p_b, m, '001.png', 1)
+            reg_a = dispatch({'operation': 'translation_memory', 'project': str(p_a), 'settings': cfg_a,
+                              'action': 'register', 'series': 'SeriesA', 'edition': 'ja', 'order_revision': 'v1',
+                              'volume': 1, 'chapter': 1, 'create': True})
+            src_a, = dispatch({'operation': 'translation_memory', 'project': str(p_a), 'settings': cfg_a,
+                               'action': 'sources', 'page_id': '001.png'})
+            fact = dispatch({'operation': 'translation_memory', 'project': str(p_a), 'settings': cfg_a,
+                             'action': 'propose', 'revision': reg_a['revision'], 'editor': 'ed',
+                             'source_ref': src_a['reference'], 'source_revision': src_a['revision'],
+                             'kind': 'term', 'subject': 'テスト', 'object': '', 'value': 'Test', 'valid_from': [1, 1, 1]})
+            dispatch({'operation': 'translation_memory', 'project': str(p_b), 'settings': cfg_b,
+                      'action': 'register', 'series': 'SeriesB', 'edition': 'ja', 'order_revision': 'v1',
+                      'volume': 1, 'chapter': 1})
+            # Cross-series reject must fail.
+            with self.assertRaisesRegex(ValueError, 'không thuộc series'):
+                dispatch({'operation': 'translation_memory', 'project': str(p_b), 'settings': cfg_b,
+                          'action': 'decide_batch', 'revision': fact['revision'], 'editor': 'ed',
+                          'decisions': [{'fact_id': fact['fact_id'], 'status': 'rejected'}]})
+            # Non-dict decision item must raise ValueError, not AttributeError.
+            with self.assertRaises(ValueError):
+                dispatch({'operation': 'translation_memory', 'project': str(p_a), 'settings': cfg_a,
+                          'action': 'decide_batch', 'revision': fact['revision'], 'editor': 'ed',
+                          'decisions': ['not-a-dict']})
+
+    def test_memory_unavailable_is_reported_and_fail_on_flag_blocks(self):
+        from manga_ai.translation import autopilot, series_context
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'p.json'
+            m = root / 'm' / 'manifest.json'
+            write_json(m, {'schema': 1, 'width': 20, 'height': 20, 'regions': [
+                {'id': 'B001', 'box': [1, 1, 10, 10], 'safe': [1, 1, 10, 10],
+                 'fill': [255, 255, 255], 'auto_clean': False, 'source': 'テスト'}]})
+            cfg = {'binding': 'missing.binding.json', 'database': 'missing.sqlite3'}
+            service.save_profile(project, {'series_memory': cfg, 'group_size': 1})
+            seg = service.index_page(project, m, '001.png', 1)['data']['segments'][0]
+            snap = series_context.snapshot(project, cfg, {'targets': [seg]}, {seg['id']: seg}, service.load)
+            self.assertEqual(snap['status'], 'unavailable')
+            self.assertEqual(snap['error'], 'FileNotFoundError')
+
+            reply = json.dumps({'translations': [{'id': seg['id'], 'vi': 'Test.', 'flags': []}]})
+            with patch.object(service, 'call_provider', return_value=(reply, {})):
+                rep = autopilot.autopilot(project, auto_exclude=False)
+            self.assertEqual(rep['memory_fallback_count'], 1)
+            self.assertEqual(rep['memory_fallback_groups'][0]['error'], 'FileNotFoundError')
+            self.assertTrue(rep.get('warnings'))
+
+            # With fail_on_memory_unavailable=True, run fails without calling provider.
+            run2 = service.prepare(project)['data']
+            with patch.object(service, 'call_provider') as cp:
+                with self.assertRaisesRegex(ValueError, 'Series Memory không khả dụng'):
+                    service.run_group(project, run2['id'], run2['groups'][0]['id'], fail_on_memory_unavailable=True)
+            cp.assert_not_called()
+
+    def test_finish_reason_length_and_permanent_errors_park_on_first_pass_and_exit_4(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from manga_ai.cli import main as cli_main
+        from manga_ai.translation import autopilot, providers
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'p.json'
+            m = root / 'm' / 'manifest.json'
+            write_json(m, {'schema': 1, 'width': 20, 'height': 20, 'regions': [
+                {'id': 'B001', 'box': [1, 1, 10, 10], 'safe': [1, 1, 10, 10],
+                 'fill': [255, 255, 255], 'auto_clean': False, 'source': 'テスト'}]})
+            service.save_profile(project, {'group_size': 1})
+            service.index_page(project, m, '001.png', 1)
+
+            err_exc = providers.ProviderResponseError(
+                'API trả kết quả bị cắt do vượt giới hạn max_tokens (finish_reason=length)',
+                {'finish_reason': 'length'},
+            )
+            self.assertEqual(autopilot.classify_error('truncated', {'finish_reason': 'length'}), 'permanent')
+            with patch.object(service, 'call_provider', side_effect=err_exc) as cp:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = cli_main(['translate', '--project', str(project), '--no-exclude', '--no-shorten', '--max-attempts', '3'])
+            self.assertEqual(cp.call_count, 1, 'finish_reason=length must not retry identical payload')
+            self.assertEqual(code, 4, 'permanent error parked on 1st pass -> exit 4')
+            rep = json.loads(out.getvalue().splitlines()[1] if out.getvalue().count('{') == 1 else out.getvalue()[out.getvalue().index('\n{'):])
+            self.assertTrue(rep['done'])
+            self.assertEqual(rep['status'], 'completed_with_failures')
+            self.assertEqual(len(rep['parked']), 1)
+            self.assertTrue(rep['parked'][0]['permanent'])
+            self.assertEqual(rep['failed'][0]['parked'], True)
+
+            # Systemic error must NOT be marked parked=True in failed[].
+            run2 = service.prepare(project)['data']
+            with patch.object(service, 'call_provider', side_effect=ValueError('API HTTP 401')):
+                rep_sys = autopilot.autopilot(project, run_id=run2['id'], auto_exclude=False)
+            self.assertTrue(rep_sys['aborted'])
+            self.assertEqual(rep_sys['parked'], [])
+            self.assertEqual(rep_sys['failed'][0]['parked'], False)
+
+    def test_configure_tessdata_requires_all_languages(self):
+        from manga_ai import ocr_runtime
+        with TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            tess = fake_root / 'models' / 'tessdata'
+            tess.mkdir(parents=True)
+            (tess / 'eng.traineddata').write_bytes(b'x')
+            fake_mod = fake_root / 'manga_ai' / 'ocr_runtime.py'
+            fake_mod.parent.mkdir(parents=True)
+            fake_mod.write_text('', encoding='utf-8')
+            with (patch.object(ocr_runtime, '__file__', str(fake_mod)),
+                  patch.dict(os.environ, {}, clear=True)):
+                ocr_runtime.configure_tessdata()
+                self.assertNotIn('TESSDATA_PREFIX', os.environ)
+                for lang in ocr_runtime.LANGUAGES:
+                    (tess / f'{lang}.traineddata').write_bytes(b'x')
+                ocr_runtime.configure_tessdata()
+                self.assertEqual(os.environ.get('TESSDATA_PREFIX'), str(tess.resolve()))
+
+    def test_art_draft_requires_head_model_and_skips_when_heads_none_and_tracks_flat_masks(self):
+        from manga_ai import engine_art_draft
+        from manga_ai.engines import _ENGINES
+        self.assertIn('models/face/animeheadsv3.onnx', _ENGINES['art_draft'].required_models)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rgb = np.full((120, 120, 3), 240, np.uint8)
+            rgb[40:60, 40:60] = 10
+            region = {
+                'id': 'B001', 'box': [10, 10, 100, 100], 'safe': [15, 15, 90, 90],
+                'outline': [[10, 10], [109, 10], [109, 109], [10, 109]],
+                'detector': 'ai_balloon', 'auto_clean': False, 'fill': [255, 255, 255],
+            }
+            manifest = root / 'manifest.json'
+            write_json(manifest, {'schema': 1, 'width': 120, 'height': 120, 'regions': [region]})
+            Image.fromarray(rgb).save(root / 'original.png')
+            with (patch.object(engine_art_draft, 'detect_heads', return_value=None),
+                  patch('manga_ai.model_preview.detailed_mask') as det,
+                  patch('manga_ai.model_preview.lama_clean') as lama):
+                res = engine_art_draft.render(manifest, [{'id': 'B001', 'translation': 'Hi', 'clean': True}])
+            det.assert_not_called()
+            lama.assert_not_called()
+            self.assertEqual(res['applied'], [])
+            self.assertEqual(res['skipped'], ['B001'])
+            self.assertEqual(res['skip_reason_codes']['B001'], 'HEAD_PROTECTION_UNAVAILABLE')
+
+    def test_koharu_foreign_mask_preserves_orphan_text_for_ocr_but_not_clean(self):
+        from manga_ai import koharu_highres as kh
+        def rect(x, y, w, h, **kw):
+            return dict(box=[x, y, w, h], polygons=[[[x, y], [x + w, y], [x + w, y + h], [x, y + h]]], **kw)
+        region = {'id': 'A', 'box': [0, 0, 80, 60]}
+        page = {
+            'text': [
+                rect(10, 10, 15, 20, owner='A'),
+                rect(35, 10, 15, 20),  # orphan (no owner)
+            ],
+            'sfx': [],
+        }
+        # For OCR crop (ocr=True), orphan text must NOT be masked out.
+        self.assertIsNone(kh.foreign_mask(page, region, ocr=True))
+        # For clean conflict safety (ocr=False), orphan text IS still flagged as foreign.
+        clean_mask = kh.foreign_mask(page, region, ocr=False)
+        self.assertIsNotNone(clean_mask)
+        self.assertTrue(clean_mask[15, 40])
+
+
 if __name__ == '__main__':
     unittest.main()

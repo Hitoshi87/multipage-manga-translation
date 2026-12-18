@@ -4,12 +4,15 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import logging
 import os
 import sqlite3
 import unicodedata
 import uuid
 
 from ..held_out import is_held_out, page_key, protected_pages
+
+LOG = logging.getLogger(__name__)
 
 
 FACT_TYPES = frozenset({
@@ -108,15 +111,19 @@ class MemoryConflict(ValueError):
 
 
 class SeriesMemory:
-    def __init__(self, path, *, create=False):
+    def __init__(self, path, *, create=False, read_only=False):
+        if create and read_only:
+            raise ValueError('Cannot combine create and read_only')
         self.path = Path(path).resolve()
+        self.read_only = bool(read_only)
         created = False
         if create:
             _create_private(self.path)
             created = True
+        mode = 'ro' if self.read_only else 'rw'
         try:
-            self.db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, timeout=10,
-                                     isolation_level=None)
+            self.db = sqlite3.connect(self.path.as_uri() + '?mode=' + mode, uri=True, timeout=10,
+                                      isolation_level=None)
         except BaseException:
             if created:
                 self._unlink_quiet(self.path)
@@ -124,18 +131,24 @@ class SeriesMemory:
         self.db.row_factory = sqlite3.Row
         self._fts_enabled = False
         self._fts_tokenizer = None
+        self._fts_failed = False
         try:
             self.db.execute('PRAGMA foreign_keys=ON')
             self.db.execute('PRAGMA busy_timeout=10000')
-            try:
-                self.db.execute('PRAGMA journal_mode=WAL')
-                self.db.execute('PRAGMA synchronous=NORMAL')
-            except sqlite3.OperationalError:
-                pass
-            if create:
-                self._initialize()
-            self._migrate()
-            self._check_schema(self.db)
+            if not self.read_only:
+                try:
+                    self.db.execute('PRAGMA journal_mode=WAL')
+                    self.db.execute('PRAGMA synchronous=NORMAL')
+                except sqlite3.OperationalError:
+                    pass
+                if create:
+                    self._initialize()
+                else:
+                    version = self.db.execute('PRAGMA user_version').fetchone()[0]
+                    if 0 < version < SCHEMA_VERSION:
+                        self._backup_before_migrate(version)
+                self._migrate()
+            self._check_schema(self.db, allow_v3_fts_pending=(not self.read_only and self._fts_failed))
             fts_row = self.db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='facts_fts'").fetchone()
             self._fts_enabled = bool(fts_row)
@@ -146,6 +159,24 @@ class SeriesMemory:
             if created:
                 self._unlink_quiet(self.path)
             raise
+
+    def _backup_before_migrate(self, version):
+        backup_path = self.path.with_suffix(f'.v{version}.bak')
+        if backup_path.exists():
+            return backup_path
+        tmp_path = self.path.with_suffix(f'.v{version}.bak.tmp')
+        try:
+            with closing(sqlite3.connect(str(tmp_path))) as dest:
+                self.db.backup(dest)
+            os.replace(tmp_path, backup_path)
+            try:
+                os.chmod(backup_path, 0o600)
+            except OSError:
+                pass
+        except BaseException:
+            self._unlink_quiet(tmp_path)
+            raise
+        return backup_path
 
     @staticmethod
     def _unlink_quiet(path):
@@ -164,8 +195,9 @@ class SeriesMemory:
         self.db.close()
 
     @staticmethod
-    def _check_schema(connection):
-        if connection.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
+    def _check_schema(connection, *, allow_v3_fts_pending=False):
+        version = connection.execute('PRAGMA user_version').fetchone()[0]
+        if version != SCHEMA_VERSION and not (allow_v3_fts_pending and version == 3):
             raise ValueError('Unsupported Series Memory schema')
         row = connection.execute('SELECT revision FROM memory_state WHERE id=1').fetchone()
         if not row or not isinstance(row[0], str) or not row[0]:
@@ -258,15 +290,19 @@ class SeriesMemory:
                         self.db.execute("""INSERT INTO facts_fts (fact_id, subject, object, value)
                             SELECT f.id, f.subject, COALESCE(sf.cue, f.object), f.value
                             FROM facts f LEFT JOIN story_facts sf ON sf.id=f.id""")
-                    except sqlite3.OperationalError:
-                        pass
+                    except sqlite3.OperationalError as exc:
+                        LOG.warning('Không tạo được facts_fts unicode61 khi migrate v2→v3: %s', exc)
                     self.db.execute('PRAGMA user_version=3')
             version = 3
         if version == 3:
             with self.transaction(write=True):
                 if self.db.execute('PRAGMA user_version').fetchone()[0] == 3:
-                    self._rebuild_fts()
-                    self.db.execute('PRAGMA user_version=4')
+                    if self._rebuild_fts():
+                        self.db.execute('PRAGMA user_version=4')
+                        self._fts_failed = False
+                    else:
+                        self._fts_failed = True
+                        LOG.warning('Không thể khởi tạo FTS5 facts_fts; giữ user_version=3 để thử lại ở lần mở sau.')
 
     def _rebuild_fts(self):
         try:
@@ -289,9 +325,12 @@ class SeriesMemory:
                       unicodedata.normalize('NFKC', r['value'] or '')) for r in rows],
                 )
             self._fts_enabled = True
-        except sqlite3.OperationalError:
+            return True
+        except sqlite3.OperationalError as exc:
+            LOG.warning('Lỗi tạo/nạp bảng FTS5 facts_fts: %s', exc)
             self._fts_enabled = False
             self._fts_tokenizer = None
+            return False
 
     def _sync_fts(self, fact_id):
         if not getattr(self, '_fts_enabled', False):
@@ -313,6 +352,8 @@ class SeriesMemory:
 
     @contextmanager
     def transaction(self, *, write=False):
+        if write and getattr(self, 'read_only', False):
+            raise ValueError('Series Memory đang mở ở chế độ chỉ đọc')
         self.db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         try:
             yield
@@ -456,7 +497,7 @@ class SeriesMemory:
 
         return self._change('decision', (fact_id, status), apply=apply, **change)
 
-    def decide_batch(self, decisions, *, operation_id, actor, expected_revision):
+    def decide_batch(self, decisions, *, operation_id, actor, expected_revision, scope=None):
         """Atomically approve, reject, or revoke multiple facts in one revision."""
         if not decisions or not isinstance(decisions, list):
             raise ValueError('Need at least one decision')
@@ -470,11 +511,22 @@ class SeriesMemory:
             for fact_id, status in pairs:
                 if status == 'approved' and any(not row['active'] for row in self.story_sources(fact_id)):
                     raise MemoryConflict('Story evidence is no longer active')
-                result = self.db.execute(
-                    """UPDATE facts SET status=?,revision=? WHERE id=? AND status=?
-                       AND evidence_id IN (SELECT id FROM evidence WHERE active=1)""",
-                    (status, revision, fact_id, APPROVAL_TRANSITIONS[status]),
-                )
+                if scope is not None:
+                    result = self.db.execute(
+                        """UPDATE facts SET status=?,revision=? WHERE id=? AND status=?
+                           AND evidence_id IN (
+                               SELECT id FROM evidence WHERE active=1
+                               AND series=? AND edition=? AND order_revision=?
+                           )""",
+                        (status, revision, fact_id, APPROVAL_TRANSITIONS[status],
+                         scope.series, scope.edition, scope.order_revision),
+                    )
+                else:
+                    result = self.db.execute(
+                        """UPDATE facts SET status=?,revision=? WHERE id=? AND status=?
+                           AND evidence_id IN (SELECT id FROM evidence WHERE active=1)""",
+                        (status, revision, fact_id, APPROVAL_TRANSITIONS[status]),
+                    )
                 if result.rowcount != 1:
                     raise MemoryConflict('Fact decision no longer applies: ' + fact_id)
 

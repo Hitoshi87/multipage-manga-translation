@@ -7,9 +7,10 @@ from pathlib import Path
 LANGUAGES = ('eng', 'jpn', 'jpn_vert', 'chi_sim', 'chi_tra', 'kor', 'vie')
 
 
-def configure_tessdata():
+def configure_tessdata(languages=None):
     local = Path(__file__).resolve().parents[1] / 'models/tessdata'
-    if local.is_dir() and any((local / (lang + '.traineddata')).is_file() for lang in LANGUAGES):
+    required = tuple(languages) if languages is not None else LANGUAGES
+    if local.is_dir() and required and all((local / (lang + '.traineddata')).is_file() for lang in required):
         os.environ.setdefault('TESSDATA_PREFIX', str(local))
 
 
