@@ -259,6 +259,7 @@ tests/test_coordinates.py
 tests/test_cover_redraw.py
 tests/test_cover_redraw_ui.js
 tests/test_cross_manga_ownership_shadow.py
+tests/test_desktop_export.py
 tests/test_desktop_project_switch.js
 tests/test_dialogue_continuity.py
 tests/test_dialogue_policy.js
@@ -337,6 +338,7 @@ tests/test_scene_context.py
 tests/test_scene_window.py
 tests/test_series_context.py
 tests/test_series_memory.py
+tests/test_series_memory_ui.js
 tests/test_story_memory.py
 tests/test_series_styles.js
 tests/test_shadow_color_audit.py
@@ -373,6 +375,7 @@ tests/test_ui_capabilities.py
 tests/test_ui_modes.js
 tests/test_uniform_font_size.js
 tests/test_v7_audit_review.py
+tests/test_v7_neon_fixes.py
 tests/test_verified_terms.py
 tests/test_vision_detail.py
 tests/test_visual_ocr.py

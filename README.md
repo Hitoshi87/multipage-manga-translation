@@ -2,7 +2,7 @@
 
 **MangaTypesetter Lite · Engine 1107** — công cụ local chạy trong Photoshop: nhận diện bong bóng/chữ, OCR, clean, ghép bản dịch và xuất PSD giữ layer.
 
-**Cập nhật V7 · 18/12/2026** — Tối ưu tốc độ toàn chuỗi nhanh gấp ~1,85× V6, hợp nhất nhận diện bóng **Koharu HighRes 1920**, dàn chữ tiếng Việt dáng kim cương/oval theo biên `room_shape`, **Series Memory nối nhiều tập**, **Story RAG Hybrid (FTS5 Trigram + E5)** và mở khóa ngữ cảnh xưng hô ngay từ lượt nháp.
+**Cập nhật V7 · 18/12/2026** — Tối ưu hiệu năng quét/OCR/clean (cache SHA-256, quét trực tiếp JPEG/PNG xám, xả worker `koharu_highres` sau chặng quét; xem phạm vi đo thực tế tại [P7 Benchmark](docs/implementation/P7_BENCHMARK_REPORT.md) và [hướng dẫn V7](docs/runtime/optimal_workflow_guide.md) — chưa có benchmark trọn gói toàn tập từ ảnh gốc tới bản biên tập cuối trong repo), hợp nhất nhận diện bóng **Koharu HighRes 1920**, dàn chữ tiếng Việt dáng kim cương/oval theo biên `room_shape`, **Series Memory nối nhiều tập (SQLite schema v4)**, **Story RAG Hybrid (FTS5 Trigram + E5)** và chế độ ngữ cảnh nháp (`allow_unverified_context`, kèm chốt an toàn).
 
 👉 **[Hướng dẫn sử dụng tối ưu & khai thác tối đa sức mạnh V7](docs/runtime/optimal_workflow_guide.md)** · [Koharu HighRes 1920](docs/architecture/KOHARU_MMT.md) · [Kiến trúc MMT](docs/architecture/MMT_V6_PRE_DESKTOP.md) · [Hướng dẫn bật tính năng nâng cao](docs/runtime/upgrade-status.md) · [Nghiên cứu 5 đợt](docs/research/README.md) · [Kế hoạch app desktop](docs/plans/MMT_DESKTOP_EXPORT_PLAN.md)
 

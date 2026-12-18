@@ -36,7 +36,8 @@ bash setup_macos.command --install
 MMT V7 cung cấp 3 Preset nhanh (**`fast` — Nhanh**, **`balanced` — Cân bằng**, **`quality` — Chất lượng tối đa**) ở tab **1. Nguồn & nhận diện**, hoặc qua CLI (`--preset`). Mặc định khuyến nghị là **`balanced`** (với manga Nhật dọc `jpn_vert`, `psm=5`).
 
 - **Lối vào CLI `scan` không truyền `--preset`:** giữ mặc định nhẹ không cần tải weights AI (`opencv` / `standard` / `eng` / `psm=11`). Với manga Nhật, luôn truyền `--preset balanced` (hoặc `--lang jpn_vert --psm 5`). Trước khi chạy, CLI luôn in cấu hình thực tế sẽ dùng.
-- **Lối vào `Photoshop_Typeset.jsx`:** mở ở chế độ `Tùy chỉnh` (giữ nguyên profile đã lưu); chọn `Preset:` để áp đồng bộ detector/detail/layout/engine/accel và các khóa dịch thuật (nếu thiếu model của engine `1107` hoặc `HighRes`, UI tự giữ fallback và ghi rõ thông báo).
+- **Lối vào `Photoshop_Typeset.jsx`:** mở ở tab **Tự động (khuyên dùng)** với chế độ dịch mặc định **`Cân bằng` (`target_crop`)**, tự nâng mức quét lên **`Koharu HighRes 1920`** khi máy đã cài sẵn model, ưu tiên engine **`1107 → art_draft → baseline`** và để trống ô **Tên model** ở lần đầu (lần sau tự nhớ). Ở tab 1 có thể chọn `Preset:` để áp đồng bộ detector/detail/layout/engine/accel và các khóa dịch thuật (nếu thiếu model, UI giữ fallback và ghi rõ thông báo).
+- **Ảnh JPEG/PNG xám (`mode='L'`):** đường quét lô Python (`volume_scan`) giải mã trực tiếp cả ảnh `RGB` và `Grayscale ('L')` không xoay EXIF (qua Pillow → RGB, không qua phép đổi gamma working-space của Photoshop). Ảnh `CMYK` và JPEG có EXIF xoay (`orientation ≠ 1`) vẫn đi qua snapshot Photoshop. Tiến trình `koharu_worker` tự giải phóng ngay sau `scan_and_ocr_batch` / `with_scan_ahead` (và có idle timeout 45 giây) để không chiếm RAM sang chặng clean/xuất.
 
 | Preset / Thành phần | `fast` (Nhanh) | `balanced` (Cân bằng — khuyên dùng) | `quality` (Chất lượng tối đa) | Ghi chú kỹ thuật |
 | :--- | :--- | :--- | :--- | :--- |
@@ -146,13 +147,15 @@ Ten_Bo_Truyen/
 
 Khi dịch các bộ dài nhiều tập có hệ thống nhân vật, phe phái và thuật ngữ dày đặc, hãy mở **`Dịch AI / project… → Series Memory`** để bật bộ não liên tập:
 
-1. **Dùng chung một kho SQLite xuyên suốt nhiều tập (`Multi-Volume Memory`):**
-   - Đặt cấu hình `series_root: ".."` (hoặc trỏ chung `database: "series-memory.sqlite3"` ở thư mục cha của bộ truyện, riêng mỗi tập một file `binding` như `vol35.binding.json`).
-   - Khi bấm **`Đăng ký tập/chương`** ở Tập 35, hệ thống tự động nối (`auto_link`) toàn bộ tên chuẩn, biệt danh, thuật ngữ và cặp xưng hô đã duyệt từ Tập 1 → Tập 34 mà **tuyệt đối không rò rỉ spoiler** của các chương/tập tương lai nhờ bộ lọc mốc thời gian `known_from` / `valid_from`.
+1. **Dùng chung một kho SQLite xuyên suốt nhiều tập (`Multi-Volume Memory`, SQLite `SCHEMA_VERSION = 4`):**
+   - Trong hộp thoại **`Series Memory`**, chọn **`Thư mục gốc`** (`series_root`: `.`, `..`, hoặc `../..`) và trỏ chung `database: "series-memory.sqlite3"` ở thư mục cha của bộ truyện, riêng mỗi tập một file `binding` như `vol35.binding.json`. Hộp thoại giữ nguyên `series_root` và cờ `allow_unverified_context` mỗi lần lưu. Trước khi migrate schema cũ lên v4, hệ thống tự sao lưu sang `<db>.v<N>.bak`; đường đọc (`snapshot`, `suggest_terms`) mở ở chế độ `read_only=True`.
+   - Khi bấm **`Đăng ký tập/chương`** ở Tập 35, hệ thống tự động nối (`auto_link`) tên chuẩn, biệt danh, thuật ngữ và cặp xưng hô đã duyệt từ Tập 1 → Tập 34 trong cùng `series`/`edition`/`order_revision`. Bộ lọc mốc thời gian `known_from` / `valid_from` giúp chặn dữ kiện tương lai **khi thứ tự tập/chương/trang được đăng ký chính xác** (lưu ý: ảnh `vision_mode=page` có thể chứa nội dung lân cận trong cùng trang, và dữ kiện ở chế độ nháp vẫn phụ thuộc độ chính xác OCR chưa duyệt).
 2. **Bật Story RAG Hybrid (`Exact` hoặc `E5 ngoại tuyến`):**
-   - Kết hợp chỉ mục **SQLite FTS5 Trigram** (bắt chính xác cụm chữ Nhật/tên riêng trong mili-giây) với **Multilingual-E5** (tìm sự kiện/tóm tắt chương liên quan theo ngữ nghĩa, đã hiệu chuẩn chống nhiễu câu ngắn).
-3. **Tận dụng ngữ cảnh ngay cả ở lượt dịch nháp (`context_qa`):**
-   - Bật **`Gửi vai đã duyệt và ưu tiên kiểm nghĩa`** (`context_qa: true`). Ở bản V7, hệ thống tự động chiếu cặp xưng hô `{"self": ..., "other": ...}` vào từng lượt thoại ngay trong chế độ dịch nháp và hỗ trợ xác nhận nhanh nguồn OCR hàng loạt.
+   - Kết hợp chỉ mục **SQLite FTS5 Trigram** (schema v4, bắt cụm chữ Nhật/tên riêng, giữ nguyên `user_version=3` và ghi cảnh báo nếu FTS5 lỗi để thử lại ở lần mở sau) với **Multilingual-E5** (tìm sự kiện/tóm tắt chương liên quan theo ngữ nghĩa, đã hiệu chuẩn chống nhiễu câu ngắn).
+3. **Ngữ cảnh nháp (`allow_unverified_context`) và xác nhận nguồn hàng loạt (`verify_sources`):**
+   - Ở bản V7, `allow_unverified_context` **mặc định bật (`True`)** cho luồng nội bộ (có thể tắt ngay bằng checkbox **`Chế độ nháp`** trong hộp thoại `Series Memory` để chuyển sang chế độ strict chỉ nhận `verified`). Khi có ngữ cảnh/vai chưa duyệt tham gia, hệ thống vẫn giữ 4 chốt an toàn: (1) `context_repair.repair()` **chỉ** tự sửa trên bóng `source_status == 'verified'`; (2) vai từ nguồn chưa duyệt gửi nhãn `draft_confirmed` thay vì `confirmed`; (3) gắn cờ `draft_unverified_context: true` vào `attempt` và `run`; (4) chặn `auto_accept` trên các dòng chịu ảnh hưởng (giữ `needs_review`).
+   - Thao tác `verify_sources` (RPC `translation_verify_sources`) hỗ trợ duyệt nhanh hàng loạt nhưng **tự ghi `source_history` + `source_provenance` (`based_on: 'bulk_verify'`, `editor`)** và **tự bỏ qua** các bóng có dấu hiệu nghi ngờ OCR (`ocr_review`, `ocr_suspect`, bất đồng `visual_ocr`, `baberu_stats.max_cost ≥ 0.6` hoặc `hit_max_tokens`).
+   - Nếu kho SQLite/binding gặp lỗi lúc dịch, `snapshot()` trả trạng thái `unavailable` kèm tên lỗi; `autopilot` đếm `memory_fallback_count` và ghi cảnh báo (truyền `--fail-on-memory-unavailable` để dừng nhóm thay vì fallback).
 4. **Gợi ý người nói → người nghe từ hình ảnh (`Vai từ ảnh` & `Smart Vision 6.3.1`):**
    - Với các cảnh đông người khó biết ai đang nói với ai qua chữ thuần túy, mở **`Vai từ ảnh · Beta`**, gán mẫu khuôn mặt nhân vật ở vài trang đầu bằng **MAGI** (chạy offline tại máy) hoặc dùng **`Smart Vision · Bổ sung vai thiếu…`** kết hợp bộ lọc đồng thuận `6.3.1` để khoanh nhanh cặp `speaker → addressee`.
 5. **Học lại từ bản sửa tay của biên tập viên:**
