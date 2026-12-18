@@ -185,9 +185,9 @@ class PracticalVol35AndPromptTests(unittest.TestCase):
             for i, jp in enumerate([
                 '希望の里へようこそ',
                 '希望の里の料理です',
-                '一度だけ登場',
+                '一度登場',
                 '既知用語と既知用語',
-                '希望の里と一度だけ登場と既知用語',
+                '希望の里と一度登場と既知用語と今回初出',
                 '未来の地名が未来の地名',
             ], 1):
                 m = root / f'p{i}' / 'manifest.json'
@@ -213,10 +213,99 @@ class PracticalVol35AndPromptTests(unittest.TestCase):
             state = service.load(project)
             cur_run = state['runs'][-1]
             cur_group = cur_run['groups'][4]
+            # Default min_count=1 catches the 2nd total occurrence (1 earlier + current) and ranks by count.
             found = repeating_jp_terms(state, cur_run, cur_group, glossary='既知用語 → Known')
-            self.assertEqual([item['jp'] for item in found], ['希望の里'])
+            self.assertEqual([item['jp'] for item in found], ['希望の里', '一度登場'])
             self.assertEqual(found[0]['count'], 2)
+            self.assertEqual(found[1]['count'], 1)
             self.assertIn('Làng Hy Vọng', found[0]['first_vi'])
+            # Explicit min_count=2 still filters to terms seen >= 2 times earlier.
+            found2 = repeating_jp_terms(state, cur_run, cur_group, glossary='既知用語 → Known', min_count=2)
+            self.assertEqual([item['jp'] for item in found2], ['希望の里'])
+
+    def test_repeating_jp_terms_allows_ocr_suspect_only_when_visual_ocr_agrees(self):
+        from manga_ai.translation.evidence import revision
+        from manga_ai.translation.ledger import repeating_jp_terms
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'p.json'
+            service.save_profile(project, {'group_size': 1, 'context_segments': 0})
+            pages_spec = [
+                ('希望の里へ来たのが三ヵ月前', '希望の里へ来たのが三ヶ月前', ['ocr_suspect'], 'trại trẻ Hy Vọng'),
+                ('北海の港へ来た', '南海の港へ来た', ['ocr_suspect'], 'cảng biển bắc'),
+                ('未知の村へ来た', None, ['ocr_suspect'], 'làng lạ'),
+                ('衝突の館へ来た', '衝突の館へ来た', ['glossary_conflict'], 'dinh thự'),
+                '希望の里と北海の港と未知の村と衝突の館',
+            ]
+            for i, spec in enumerate(pages_spec, 1):
+                jp = spec if isinstance(spec, str) else spec[0]
+                m = root / f'p{i}' / 'manifest.json'
+                write_json(m, {'schema': 1, 'width': 10, 'height': 10, 'regions': [
+                    {'id': 'B001', 'box': [1, 1, 8, 8], 'safe': [1, 1, 8, 8],
+                     'fill': [255, 255, 255], 'auto_clean': False, 'source': jp}]})
+                service.index_page(project, m, f'{i:03d}.png', i)
+            pre = service.load(project)
+            for idx in range(4):
+                jp, vis_text, _, _ = pages_spec[idx]
+                if vis_text is None:
+                    continue
+                pg = pre['pages'][idx]
+                pg['image_digest'] = f'dig{idx}'
+                pg['segments'][0]['visual_ocr'] = {
+                    'status': 'proposed', 'origin': 'independent_vision_crop',
+                    'based_on_revision': revision(jp), 'image_digest': f'dig{idx}',
+                    'main_text': vis_text,
+                }
+            service.save(project, pre)
+            run = service.prepare(project)['data']
+            for idx in range(4):
+                jp, vis_text, flags, vi = pages_spec[idx]
+                gid = run['groups'][idx]['id']
+                sid = run['groups'][idx]['targets'][0]['id']
+                reply = json.dumps({'translations': [{'id': sid, 'vi': vi, 'flags': flags}]})
+                with patch.object(service, 'call_provider', return_value=(reply, {})):
+                    service.run_group(project, run['id'], gid)
+            state = service.load(project)
+            cur_run = state['runs'][-1]
+            found = repeating_jp_terms(state, cur_run, cur_run['groups'][4])
+            self.assertEqual([item['jp'] for item in found], ['希望の里'])
+
+    def test_hybrid_closed_balloon_without_closed_white_component_disables_auto_clean(self):
+        import cv2
+        import numpy as np
+        from PIL import Image
+        from manga_ai.engine import analyse, clean_block_reason
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rgb = np.full((600, 600, 3), 255, np.uint8)
+            cv2.ellipse(rgb, (110, 150), (60, 90), 0, 0, 360, (0, 0, 0), 2)
+            cv2.putText(rgb, 'ABC', (85, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            Image.fromarray(rgb).save(root / 'in.png')
+            interior = np.zeros((180, 120), np.uint8)
+            cv2.ellipse(interior, (60, 90), (55, 85), 0, 0, 360, 255, -1)
+            cand = {
+                'box': [50, 60, 120, 180], 'interior': interior,
+                'detector': 'hybrid_closed_balloon', 'detector_confidence': 0.92,
+                'geometry_evidence': 'text_groups_whitespace',
+            }
+            def words(_rgb, c, _lang, _cancel):
+                x, y, w, h = c['box']
+                return [{'text': 'こんにちは', 'confidence': 94, 'box': [x + w // 2 - 25, y + h // 2 - 15, 55, 25]}]
+            with (patch('manga_ai.balloon_ai.detect', return_value=[cand]),
+                  patch('manga_ai.comic_text_ai.detect', return_value=[]),
+                  patch('manga_ai.comic_text_ai.detect_multiscale', return_value=[]),
+                  patch('manga_ai.bubble_refinement.split_closed_balloons', side_effect=lambda _, cs: cs),
+                  patch('manga_ai.head_protection.detect', return_value=[]),
+                  patch('manga_ai.model_preview.ctd_mask', side_effect=lambda img: np.zeros(img.shape[:2], np.uint8)),
+                  patch('manga_ai.engine.region_ocr', side_effect=words),
+                  patch('manga_ai.engine.tesseract_path'),
+                  patch('manga_ai.engine.pytesseract.get_languages', return_value=['jpn_vert'])):
+                res = analyse(root / 'in.png', root / 'out', lang='jpn_vert', detector='ai')
+            self.assertEqual(len(res['regions']), 1)
+            region = res['regions'][0]
+            self.assertFalse(region['auto_clean'])
+            self.assertIn('Bong bóng tách cần hình học khép kín', region['warnings'])
+            self.assertIsNotNone(clean_block_reason({'lang': 'jpn_vert', 'width': 600, 'height': 600}, region))
 
     def test_grayscale_direct_jpeg_and_highres_worker_released_after_batch(self):
         import sys

@@ -46,8 +46,14 @@ def causal_ledger(state, run, group, limit=24):
     return list(terms.values())[:limit]
 
 
-def repeating_jp_terms(state, run, group, *, existing=(), glossary='', min_count=2, limit=8):
-    """Find JP proper-noun/dish/place phrases seen >= min_count times in earlier completed groups."""
+def repeating_jp_terms(state, run, group, *, existing=(), glossary='', min_count=1, limit=8):
+    """Find JP proper-noun/dish/place phrases seen >= min_count times in earlier completed groups.
+
+    Default min_count=1 catches the 2nd total occurrence (1 earlier + current group) before it
+    diverges. Rows flagged ocr_suspect are still checked when validated visual_ocr agrees on the
+    exact candidate phrase (e.g. a minor kana mismatch elsewhere in the bubble).
+    """
+    from .evidence import valid_visual_ocr
     from .service import same_source
 
     sources, positions = reading_order(state)
@@ -58,6 +64,7 @@ def repeating_jp_terms(state, run, group, *, existing=(), glossary='', min_count
     skip = {unicodedata.normalize('NFKC', item) for item in existing if isinstance(item, str)}
     skip.update(_GENERIC_JP_TERMS)
     norm_glossary = unicodedata.normalize('NFKC', glossary or '')
+    pages_by_id = {p.get('page_id'): p for p in state.get('pages', []) if isinstance(p, dict)}
     counts = {}
     first_seen = {}
     for previous in completed_before(run, group, positions):
@@ -67,8 +74,16 @@ def repeating_jp_terms(state, run, group, *, existing=(), glossary='', min_count
             row, source = rows.get(sid), sources.get(sid)
             if not row or not source or not same_source(snapshot, source) or not same_source(row, source):
                 continue
-            if set(row.get('flags', [])) & {'ocr_suspect', 'glossary_conflict'}:
+            flags = set(row.get('flags', []))
+            if 'glossary_conflict' in flags:
                 continue
+            agreed_visual = None
+            if 'ocr_suspect' in flags:
+                visual = valid_visual_ocr(source, page=pages_by_id.get(source.get('page_id')))
+                main_text = visual.get('main_text') if isinstance(visual, dict) else None
+                if not isinstance(main_text, str) or not main_text.strip():
+                    continue
+                agreed_visual = unicodedata.normalize('NFKC', main_text)
             vi = row.get('semantic_translation')
             if not isinstance(vi, str) or not vi.strip():
                 continue
@@ -77,6 +92,8 @@ def repeating_jp_terms(state, run, group, *, existing=(), glossary='', min_count
             pos = positions.get(sid, 0)
             for term in matched:
                 if term in skip or (norm_glossary and term in norm_glossary):
+                    continue
+                if agreed_visual is not None and term not in agreed_visual:
                     continue
                 counts[term] = counts.get(term, 0) + 1
                 prev_first = first_seen.get(term)

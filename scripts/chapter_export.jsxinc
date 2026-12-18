@@ -49,7 +49,7 @@ var MTAChapterExport = (function () {
             if(s.timings)timing(s.timings,'clean',seconds(cleanStarted));
         }
         s.cleanResult=result;
-        s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[],fallbackInfos=[],expectedLayers=[];
+        s.manualText=[]; s.cleanReview=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[],fallbackInfos=[],expectedLayers=[];
         var typesetStarted = s.timings ? (new Date()).getTime() : 0;
         var perfOn = MTA.perf && MTA.perf.enabled();
         if (perfOn) MTA.perf.setContext({ page_id: s.doc ? decodeURI(s.doc.name) : null });
@@ -98,6 +98,17 @@ var MTAChapterExport = (function () {
                 var textTok = perfOn ? MTA.perf.begin('text_layer_creation') : null;
                 var nonOpaque=(result.art_inpaint_ids||[]).concat(result.ink_clipped_ids||[]),lobeBlocked={};
                 for(var bi=0;bi<nonOpaque.length;bi++)lobeBlocked['$'+nonOpaque[bi]]=true;
+                var reviewMap={}, paintedMap={}, skipCodes=result.skip_reason_codes||{};
+                var reviewIds=result.review_ids||[];
+                for(var rvi=0;rvi<reviewIds.length;rvi++)reviewMap['$'+reviewIds[rvi]]=true;
+                if(result.region_layers && typeof result.region_layers.length==='number'){
+                    for(var rli=0;rli<result.region_layers.length;rli++){
+                        var rlayer=result.region_layers[rli];
+                        if(rlayer && rlayer.pixels>0)paintedMap['$'+rlayer.id]=true;
+                    }
+                }else if(result.painted_ids && typeof result.painted_ids.length==='number'){
+                    for(var pdi=0;pdi<result.painted_ids.length;pdi++)paintedMap['$'+result.painted_ids[pdi]]=true;
+                }
                 for (var j = 0; j < s.mapping.length; j++) {
                     if (!env.tick('Dàn chữ ' + s.mapping[j].id, 65 + 25 * j / Math.max(1, s.mapping.length))) throw Error('Đã hủy');
                     if (!s.mapping[j].translation.replace(/\s/g, '')) continue;
@@ -150,11 +161,19 @@ var MTAChapterExport = (function () {
                         }
                     }
                     if(s.draft && s.draftReview){for(var dri=0;dri<s.draftReview.length;dri++)if(s.draftReview[dri].region_id===region.id){var dr=s.draftReview[dri];if(dr.flags.length || dr.source_status!=='verified')textLayer.name='[NHÁP CẦN DUYỆT] '+textLayer.name;break;}}
-                    var wasCleaned=false;
+                    var wasCleaned=false, reviewCleaned=false, rKey='$'+region.id;
                     for(var cleanedIndex=0;cleanedIndex<result.applied.length;cleanedIndex++) if(result.applied[cleanedIndex]===region.id) wasCleaned=true;
+                    if (!wasCleaned && reviewMap[rKey] && paintedMap[rKey]) {
+                        var skipCode = skipCodes[region.id] ? String(skipCodes[region.id]) : '';
+                        var guardedClean = skipCode.indexOf('1107_') === 0 && skipCode.indexOf('1107_REVIEW_') !== 0;
+                        if (!guardedClean) { wasCleaned = true; reviewCleaned = true; }
+                    }
                     var clippedInk=result.ink_clipped_ids||[];
-                    for(var clippedIndex=0;clippedIndex<clippedInk.length;clippedIndex++) if(clippedInk[clippedIndex]===region.id) wasCleaned=false;
-                    if (!wasCleaned && !env.alreadyClean) {
+                    for(var clippedIndex=0;clippedIndex<clippedInk.length;clippedIndex++) if(clippedInk[clippedIndex]===region.id) { wasCleaned=false; reviewCleaned=false; }
+                    if (wasCleaned && reviewCleaned && !env.alreadyClean) {
+                        textLayer.name = '[CẦN DUYỆT CLEAN] ' + textLayer.name;
+                        s.cleanReview.push(region.id);
+                    } else if (!wasCleaned && !env.alreadyClean) {
                         textLayer.name = '[CẦN CLEAN — CHỮ ẨN] ' + textLayer.name;
                         textLayer.visible = false;
                         hiddenCleanLayers.push(textLayer);
@@ -233,7 +252,7 @@ var MTAChapterExport = (function () {
                     lettering.export_review={reading_order_review:s.readingOrderReview||null,
                         clean_skipped:result.skipped||[],clean_applied:(result.applied||[]).length,
                         clean_layers:s.cleanLayerCount||0,geometry_clipped:result.geometry_clipped||{},
-                        art_inpaint_review:result.art_inpaint_ids||[],contrast_review:s.contrastReview,
+                        clean_review:s.cleanReview,art_inpaint_review:result.art_inpaint_ids||[],contrast_review:s.contrastReview,
                         layout_review:s.layoutReview,manual_text:s.manualText,layout_fallback:s.layoutFallback};
                 }
                 for(var si=0;si<layoutInfos.length;si++){var info=layoutInfos[si];lettering.regions['$'+info.id]={styleId:info.styleId,text:info.sourceText,layout:info.selection,sizeException:info.sizeException||null,renderedText:info.content};}
@@ -325,6 +344,10 @@ var MTAChapterExport = (function () {
             for(var m=0;m<state.manualText.length;m++){
                 var id=state.manualText[m];
                 flag(id,'Chữ Việt đang ẩn. Cần clean tay rồi hiện layer'+(blocked[id]?' · '+blocked[id]:(reasons[id]?' · '+reasons[id]:'')));
+            }
+            for(var cr=0;state.cleanReview&&cr<state.cleanReview.length;cr++){
+                var crid=state.cleanReview[cr];
+                flag(crid,'Đã clean (chữ đang hiện, cần duyệt lại vùng xóa)'+(blocked[crid]?' · '+blocked[crid]:(reasons[crid]?' · '+reasons[crid]:'')));
             }
             for(var l=0;l<state.layoutFallback.length;l++)flag(state.layoutFallback[l].id,'Cần dàn lại chữ · '+state.layoutFallback[l].reason);
             for(var a=0;a<state.contrastReview.length;a++)flag(state.contrastReview[a],'Kiểm tra tương phản chữ');

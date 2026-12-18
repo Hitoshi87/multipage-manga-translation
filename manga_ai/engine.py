@@ -999,8 +999,12 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
             reasons.append("OCR có độ tin cậy thấp")
         if candidate.get('detector') == 'ai_balloon' and candidate.get('detector_confidence', 1) < .9:
             reasons.append('AI chưa đủ tin cậy: cần duyệt vùng')
-        if candidate.get('detector') == 'hybrid_closed_balloon' and confidence < 85:
-            reasons.append('Bong bóng tách cần OCR Nhật rõ')
+        if candidate.get('detector') == 'hybrid_closed_balloon':
+            jp_count = len(re.findall(r'[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff\uac00-\ud7af]', ''.join(g['text'] for g in group)))
+            if confidence < 85 or jp_count < 3:
+                reasons.append('Bong bóng tách cần OCR Nhật rõ')
+            if candidate.get('geometry_evidence') != 'closed_white_component':
+                reasons.append('Bong bóng tách cần hình học khép kín')
         if regional and w*h > gray.size*.08:
             reasons.append("Vùng lớn có thể gộp panel/nhân vật; chỉ nhận diện để duyệt")
         if not np.any(glyph_mask):

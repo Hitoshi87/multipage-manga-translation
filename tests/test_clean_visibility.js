@@ -88,3 +88,85 @@ context.state = {
 vm.runInContext('build(state, false, true, false)', context);
 assert.deepStrictEqual(order, ['save', 'sidecar', 'close working copy', 'reopen']);
 assert.deepStrictEqual(context.state.nativeVerified.pdf, {width:200, height:400, editable:true, layers:{}});
+
+// Painted review_ids (1107 and pale-edge clipped) stay visible with [CẦN DUYỆT CLEAN],
+// while guarded 1107 regions, unpainted review_ids, and ink_clipped_ids stay hidden.
+context.prepareClean = () => ({
+    applied: [],
+    skipped: ['B001', 'B002', 'B003', 'B004', 'B005', 'B006'],
+    review_ids: ['B001', 'B002', 'B003', 'B004', 'B005', 'B006'],
+    ink_clipped_ids: ['B006'],
+    skip_reason_codes: {
+        B001: '1107_REVIEW_FLAT_TEXT_BACKGROUND_FIELD',
+        B003: '1107_HIGHRES_PROTECTED',
+        B004: '1107_ROLE_GUARD_BANNER_BOX',
+        B005: '1107_REVIEW_NO_UNIQUE_TEXT_OWNER',
+    },
+    layer_split: 'regions',
+    region_layers: [
+        { id: 'B001', pixels: 4200, file: '/tmp/b1.png', x: 0, y: 0, w: 60, h: 70 },
+        { id: 'B002', pixels: 1800, file: '/tmp/b2.png', x: 0, y: 0, w: 30, h: 60 },
+        { id: 'B003', pixels: 120, file: '/tmp/b3.png', x: 0, y: 0, w: 12, h: 10 },
+        { id: 'B004', pixels: 50, file: '/tmp/b4.png', x: 0, y: 0, w: 10, h: 5 },
+        { id: 'B006', pixels: 900, file: '/tmp/b6.png', x: 0, y: 0, w: 30, h: 30 },
+    ],
+    experimental: true,
+    full_page: true,
+    mask_pixels: 7070,
+});
+context.MTA.addRegionOverlays = () => 5;
+context.MTA.layoutFlags = () => [];
+context.MTA.saveCopy = (doc) => {
+    const byId = Object.fromEntries(doc.text.map(l => [l.id, l]));
+    for (const id of ['B001', 'B002']) {
+        assert.strictEqual(byId[id].visible, true, `${id} should remain visible`);
+        assert.match(byId[id].name, /\[CẦN DUYỆT CLEAN\]/);
+        assert.doesNotMatch(byId[id].name, /CHỮ ẨN/);
+    }
+    for (const id of ['B003', 'B004', 'B005', 'B006']) {
+        assert.strictEqual(byId[id].visible, false, `${id} must stay hidden`);
+        assert.match(byId[id].name, /CẦN CLEAN.*CHỮ ẨN/);
+    }
+    return { fsName: '/out/1107.pdf' };
+};
+context.state = {
+    draft: true, visibleFallback: true,
+    data: { regions: ['B001', 'B002', 'B003', 'B004', 'B005', 'B006'].map(id => ({ id })) },
+    mapping: ['B001', 'B002', 'B003', 'B004', 'B005', 'B006'].map(id => ({ id, translation: `Text ${id}` })),
+    doc: { name: '1107.jpg', duplicate() {
+        return { text: [], layerSets: { add: () => ({ visible: true }) }, close() {} };
+    } },
+};
+vm.runInContext('build(state, false, true, false)', context);
+assert.deepStrictEqual(Array.from(context.state.cleanReview), ['B001', 'B002']);
+assert.deepStrictEqual(Array.from(context.state.manualText), ['B003', 'B004', 'B005', 'B006']);
+
+// Single-overlay fallback uses painted_ids rather than assuming every review_id was painted.
+context.prepareClean = () => ({
+    applied: [],
+    skipped: ['B001', 'B002'],
+    review_ids: ['B001', 'B002'],
+    painted_ids: ['B001'],
+    skip_reason_codes: { B001: '1107_REVIEW_FLAT_TEXT_BACKGROUND_FIELD', B002: '1107_REVIEW_NO_UNIQUE_TEXT_OWNER' },
+    layer_split: 'single',
+    full_page: true,
+    mask_pixels: 5000,
+    overlay: '/tmp/overlay.png',
+});
+context.MTA.saveCopy = (doc) => {
+    const byId = Object.fromEntries(doc.text.map(l => [l.id, l]));
+    assert.strictEqual(byId.B001.visible, true);
+    assert.strictEqual(byId.B002.visible, false);
+    return { fsName: '/out/single.pdf' };
+};
+context.state = {
+    draft: true, visibleFallback: true,
+    data: { regions: [{ id: 'B001' }, { id: 'B002' }] },
+    mapping: [{ id: 'B001', translation: 'A' }, { id: 'B002', translation: 'B' }],
+    doc: { name: 'single.jpg', duplicate() {
+        return { text: [], layerSets: { add: () => ({ visible: true }) }, close() {} };
+    } },
+};
+vm.runInContext('build(state, false, true, false)', context);
+assert.deepStrictEqual(Array.from(context.state.cleanReview), ['B001']);
+assert.deepStrictEqual(Array.from(context.state.manualText), ['B002']);

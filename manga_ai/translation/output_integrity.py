@@ -248,13 +248,13 @@ def _export_review(payload):
     if saved is None:
         return None
     fields = {'reading_order_review': (str, type(None)), 'clean_skipped': list, 'clean_applied': int,
-              'clean_layers': int, 'geometry_clipped': dict, 'art_inpaint_review': list,
+              'clean_layers': int, 'clean_review': list, 'geometry_clipped': dict, 'art_inpaint_review': list,
               'contrast_review': list, 'layout_review': list, 'manual_text': list, 'layout_fallback': list}
     if not isinstance(saved, dict) or any(
             (type(saved[key]) is not int if fields[key] is int else not isinstance(saved[key], fields[key]))
             for key in fields if key in saved):
         raise ValueError('Cảnh báo biên tập không hợp lệ')
-    for key in ('clean_skipped', 'art_inpaint_review', 'contrast_review', 'manual_text'):
+    for key in ('clean_skipped', 'clean_review', 'art_inpaint_review', 'contrast_review', 'manual_text'):
         if not all(isinstance(region, str) for region in saved.get(key, [])):
             raise ValueError('Mã vùng cần rà soát không hợp lệ')
     for item in saved.get('layout_fallback', []):
