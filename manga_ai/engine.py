@@ -551,7 +551,7 @@ def bubble_shape(candidate, gray=None):
                 clean_mask=mask.copy()
                 clean_mask[border_dark>0]=0
                 has_border_dark=bool(np.any(border_dark&(eroded>0)))
-    inner=cv2.erode(clean_mask,np.ones((inset*2+1,)*2,np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    inner=cv2.erode(clean_mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(inset*2+1,inset*2+1)),borderType=cv2.BORDER_CONSTANT,borderValue=0)
     sx,sy,sw,sh=candidate["safe"];cx=min(w-1,max(0,round(sx+sw/2-x)))
     rows=[]
     for yy in range(h):
@@ -701,6 +701,80 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                 if any(coverage(d['box'])>.35 for d in text_detections):continue
                 if any(coverage(p['box'])>.9 for p in proposals):item['kind']='in_bubble'
                 text_detections.append(item)
+        elif highres is not None:
+            sx_a = analysis_size[0] / max(1, original_size[0])
+            sy_a = analysis_size[1] / max(1, original_size[1])
+            def _scale_hr_box(b):
+                hx, hy, hw, hh = b
+                nx = max(0, min(analysis_size[0] - 1, round(hx * sx_a)))
+                ny = max(0, min(analysis_size[1] - 1, round(hy * sy_a)))
+                nw = max(1, min(analysis_size[0] - nx, round((hx + hw) * sx_a) - nx))
+                nh = max(1, min(analysis_size[1] - ny, round((hy + hh) * sy_a) - ny))
+                return [nx, ny, nw, nh]
+            hr_balloons = [
+                (b, _scale_hr_box(b['box']))
+                for b in highres.get('balloon', ())
+                if b.get('confidence', 0) >= .50 and b.get('polygons')
+            ]
+            # 1) Fuse 1920x1920 HighRes text detections into analysis space so splitters
+            #    and balloon recovery see crisp text anchors missed at lower scales.
+            for item in highres.get('text', ()):
+                if item.get('ambiguous_sfx') or item.get('confidence', 0) < .35:
+                    continue
+                sbox = _scale_hr_box(item['box'])
+                x, y, w, h = sbox
+                if min(w, h) < 8:
+                    continue
+                def _cov_hr(box):
+                    xx, yy, ww, hh = box
+                    return max(0, min(x + w, xx + ww) - max(x, xx)) * max(0, min(y + h, yy + hh) - max(y, yy)) / max(1, min(w * h, ww * hh))
+                if any(_cov_hr(d['box']) > .35 for d in text_detections):
+                    continue
+                in_bub = (any(_cov_hr(p['box']) > .80 for p in proposals)
+                          or any(_cov_hr(hb) > .80 for _, hb in hr_balloons))
+                text_detections.append({
+                    'box': sbox,
+                    'confidence': max(.86, float(item['confidence'])) if in_bub else float(item['confidence']),
+                    'kind': 'in_bubble' if in_bub else 'free_text',
+                })
+            # 2) Rescue genuine speech balloons detected by 1920x1920 HighRes that 640px
+            #    balloon.onnx missed, provided they enclose non-SFX text detections.
+            page_area_a = analysis_size[0] * analysis_size[1]
+            for raw_b, hbox in hr_balloons:
+                bx, by, bw, bh = hbox
+                if min(bw, bh) < 24 or bw * bh > page_area_a * .12:
+                    continue
+                already = False
+                for p in proposals:
+                    px, py, pw, ph = p['box']
+                    inter = max(0, min(bx + bw, px + pw) - max(bx, px)) * max(0, min(by + bh, py + ph) - max(by, py))
+                    iou = inter / max(1, bw * bh + pw * ph - inter)
+                    if iou >= .25 or inter / max(1, min(bw * bh, pw * ph)) >= .55:
+                        already = True
+                        break
+                if already:
+                    continue
+                has_txt = any(
+                    d.get('kind') == 'in_bubble' and d.get('confidence', 0) >= .45
+                    and (max(0, min(bx + bw, d['box'][0] + d['box'][2]) - max(bx, d['box'][0]))
+                         * max(0, min(by + bh, d['box'][1] + d['box'][3]) - max(by, d['box'][1]))
+                         / max(1, d['box'][2] * d['box'][3])) >= .65
+                    for d in text_detections
+                )
+                if not has_txt:
+                    continue
+                bmask = np.zeros((bh, bw), np.uint8)
+                for poly in raw_b['polygons']:
+                    if len(poly) >= 3:
+                        pts = np.array([[round(px * sx_a) - bx, round(py * sy_a) - by] for px, py in poly], np.int32)
+                        cv2.fillPoly(bmask, [pts], 255)
+                if cv2.countNonZero(bmask) >= 400:
+                    proposals.append({
+                        'box': hbox,
+                        'interior': bmask,
+                        'detector': 'ai_balloon',
+                        'detector_confidence': max(.91, float(raw_b['confidence'])),
+                    })
         # Replace a coarse inset AI silhouette only when an independently
         # enclosed white component agrees spatially. This restores text near
         # balloon edges without growing a rectangle into surrounding artwork.
@@ -717,7 +791,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                 proposal.update(box=closed['box'][:],interior=closed['interior'].copy())
         if _has_japanese(lang):
             from .bubble_refinement import split_closed_balloons, split_text_groups, split_vertical_text_groups, split_text_groups_watershed, split_text_groups_separator, mark_merged_suspects, recover_text_balloons
-            proposals = split_closed_balloons(rgb, proposals)
+            proposals = split_closed_balloons(rgb, proposals, text_detections) if text_detections else split_closed_balloons(rgb, proposals)
             proposals = recover_text_balloons(rgb, proposals, text_detections)
             proposals = split_text_groups(rgb, proposals, text_detections)
             proposals = split_vertical_text_groups(rgb, proposals, text_detections)
@@ -749,10 +823,39 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
     lobe_calls = 0
     regions = []
     ignored = len(words)
+    lazy_heads = None
+    def _unread_is_art_or_face(candidate):
+        nonlocal lazy_heads
+        if detector != 'ai':
+            return False
+        from .bubble_refinement import _has_text_support
+        if _has_text_support(candidate['box'], text_detections, 0.20):
+            return False
+        if candidate.get('detector') == 'hybrid_closed_balloon':
+            return True
+        if candidate.get('detector_confidence', 1.0) < .86:
+            return True
+        if lazy_heads is None:
+            try:
+                from . import head_protection
+                lazy_heads = head_protection.detect(rgb)
+            except Exception:
+                lazy_heads = []
+        cx, cy, cw, ch = candidate['box']
+        c_area = max(1, cw * ch)
+        for hx, hy, hw, hh in lazy_heads:
+            inter = max(0, min(cx + cw, hx + hw) - max(cx, hx)) * max(0, min(cy + ch, hy + hh) - max(cy, hy))
+            if inter / c_area >= .40:
+                return True
+        return False
+
     def retain_unread(candidate, group):
         # An AI balloon is useful for mapping even when OCR misses punctuation.
-        # Never invent OCR confidence or a clean mask for it.
+        # Never invent OCR confidence or a clean mask for it, and never turn an
+        # enclosed character face or unbacked white artwork pocket into a blocker.
         if candidate.get('detector') not in ('ai_balloon', 'hybrid_closed_balloon'):
+            return
+        if _unread_is_art_or_face(candidate):
             return
         outline, shape = bubble_shape(candidate, gray)
         _,_,cw,ch = candidate['box']

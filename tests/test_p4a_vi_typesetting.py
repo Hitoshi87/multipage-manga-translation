@@ -330,6 +330,74 @@ console.log(JSON.stringify(results));
         self.assertFalse(out['reflow_h']['ok'], out['reflow_h'])
         self.assertIn('đổi dòng', out['reflow_h']['error'])
 
+    def test_diamond_silhouette_tapered_caps_and_new_compounds_parity(self):
+        # 1) Newly added high-frequency Vietnamese 2-syllable compounds stay bound in Python & ES3.
+        compound_cases = [
+            (['Này ông già kia,'], [9, 9], 'Này ông'),
+            (['Gặp lão già khó tính'], [13, 13], 'lão già'),
+            (['Cơ sở trực thuộc tập đoàn'], [17, 17], 'trực thuộc'),
+            (['Thật đáng thương cho nó'], [16, 16], 'đáng thương'),
+        ]
+        js_wraps = self.run_js({'wraps': [{'paragraphs': p, 'widths': w} for p, w, _ in compound_cases]})['wraps']
+        for (p, w, expected_sub), js_res in zip(compound_cases, js_wraps):
+            py_res = wrap_scored(p, w, len)
+            self.assertIsNotNone(py_res)
+            self.assertTrue(any(expected_sub in ln for ln in py_res[1]), f'{expected_sub!r} missing in {py_res[1]}')
+            self.assertEqual(py_res[1], js_res['lines'])
+            self.assertAlmostEqual(py_res[0], js_res['cost'], places=6)
+
+        # 2) Oval balloon plan_layout avoids anti-diamond / hourglass wraps and stays 100% Py<->JS identical.
+        def make_oval(w, h):
+            cx, cy = w / 2.0, h / 2.0
+            rx, ry = w * 0.46, h * 0.46
+            rows = []
+            for y in range(h):
+                t = max(-0.999, min(0.999, (y - cy) / ry))
+                hw = max(18.0, rx * (1.0 - t * t) ** 0.5)
+                rows.append([y, round(cx - hw, 2), round(cx + hw, 2)])
+            return {'box': [int(cx - rx), int(cy - ry), int(2 * rx), int(2 * ry)], 'center': [cx, cy], 'rows': rows}
+
+        oval_small = make_oval(180, 220)
+        oval_tall = make_oval(220, 320)
+        opts = {'min': 16, 'max': 46, 'leading': 1.12, 'autoLayout': True, 'sparseFill': .18, 'sparseBoost': 1.12}
+        plan_cases = [
+            (oval_small, ['Về nhà mau lên!']),
+            (oval_small, ['Này ông già kia,']),
+            (oval_tall, ['Cứ để ta ở đây cho tới khi Akari gật đầu.']),
+        ]
+        js_plans = self.run_js({
+            'plans': [{'shape': sh, 'paragraphs': txt, 'ref': 1.15, 'options': opts} for sh, txt in plan_cases]
+        })['plans']
+        for (sh, txt), js_p in zip(plan_cases, js_plans):
+            py_p = plan_layout(sh, txt, lambda s: len(s) * 0.5, 1.15, dict(opts))
+            self.assertIsNotNone(py_p)
+            self.assertEqual(py_p['lines'], js_p['lines'])
+            self.assertAlmostEqual(py_p['size'], js_p['size'], places=6)
+            self.assertAlmostEqual(py_p['axis'], js_p['axis'], places=6)
+            self.assertAlmostEqual(py_p['baseline'], js_p['baseline'], places=6)
+            self.assertAlmostEqual(py_p['selectionScore'], js_p['score'], places=6)
+            # Never produce an hourglass 3-line block where middle line is narrower than BOTH top and bottom!
+            if len(py_p['lines']) == 3:
+                w0, w1, w2 = [len(ln) for ln in py_p['lines']]
+                self.assertFalse(w1 < w0 and w1 < w2, f'Hourglass 3-line wrap detected: {py_p["lines"]}')
+
+        # 3) scripts/core.jsxinc regionShape uses room_shape automatically when present.
+        probe = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = {};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('scripts/core.jsxinc', 'utf8'), ctx);
+const reg = {
+  safe: [10, 10, 100, 100],
+  shape: { box: [10, 10, 100, 100], center: [60, 60], rows: [[60, 10, 110]] },
+  room_shape: { box: [12, 12, 92, 94], center: [58, 59], rows: [[59, 14, 102]] },
+};
+console.log(JSON.stringify(ctx.MTA.regionShape(reg, { multiLobe: false })));
+"""
+        res = subprocess.run([NODE, '-e', probe], capture_output=True, text=True, cwd=ROOT, check=True)
+        chosen = json.loads(res.stdout)
+        self.assertEqual(chosen['box'], [12, 12, 92, 94])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -134,6 +134,14 @@ VI_COMPOUNDS = frozenset((
     'bảo đảm', 'đảm bảo', 'duy trì', 'cải thiện', 'nâng cao', 'tăng cường', 'giảm thiểu', 'hoạt động',
     'quản lý', 'nhân viên', 'đồng nghiệp', 'khách hàng', 'bữa sáng', 'bữa trưa', 'bữa tối', 'nấu ăn',
     'món ăn', 'đồ ăn', 'thức ăn', 'ăn uống', 'uống nước',
+    'lão già', 'ông già', 'bà già', 'ông nội', 'bà nội', 'ông ngoại', 'bà ngoại', 'hiệu trưởng',
+    'trực thuộc', 'đại học', 'trung học', 'tiểu học', 'mẫu giáo', 'nhà trẻ', 'phúc lợi', 'cơ sở',
+    'hội thao', 'người thân', 'gia tài', 'tài năng', 'thiên tài', 'di sản', 'thừa kế', 'thuyết phục',
+    'ép buộc', 'tận mắt', 'chứng kiến', 'nối nghiệp', 'học hành', 'đứng đầu', 'giải nhất', 'bận rộn',
+    'dụng cụ', 'thỏa thuận', 'thoả thuận', 'đồng ý', 'liên lạc', 'tự xưng', 'bữa ăn', 'nguyên liệu',
+    'chế biến', 'ẩm thực', 'bếp trưởng', 'phụ bếp', 'thực đơn', 'khẩu vị', 'hương vị', 'đạo diễn',
+    'sản xuất', 'chương trình', 'phóng viên', 'nhà báo', 'tờ báo', 'bệnh nhân', 'phẫu thuật',
+    'thuốc men', 'tội nghiệp', 'đáng thương',
 ))
 
 SMOOTHING = (.97, .94, .91, .88, .85, .82, .79, .76, .73, .70, .67, .64, .61, .58)
@@ -378,7 +386,15 @@ def wrap_scored(paragraphs, widths, measure, source_paragraphs=None):
             tail = solve(row + 1, par + 1 if nxt else par, 0 if nxt else end + 1)
             if not tail:
                 continue
-            rag = ((widths[row] - width) / widths[row]) ** 2
+            row_w = widths[row]
+            if len(widths) >= 3 and (row == 0 or row == len(widths) - 1):
+                cap_w = row_w * .84
+                if width <= cap_w:
+                    rag = ((cap_w - width) / row_w) ** 2
+                else:
+                    rag = .45 * (((width - cap_w) / row_w) ** 2)
+            else:
+                rag = ((row_w - width) / row_w) ** 2
             sem = 0.0
             raw = words[par][end]
             last = _to_vi_nfc_lower(raw).rstrip('.,!?;:…')
@@ -464,8 +480,9 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
 
     total = sum(unit_width(p.strip()) for p in paragraphs)
     step_y = max(1, bh * .01)
-    shifts = sorted((b * step_y for b in range(-3, 4)), key=abs)
+    shifts = [b * step_y for b in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5)]
     leading = o['leading']
+    single_para = len(paragraphs) == 1
 
     def try_at(size, n, dy):
         rh = ref_ratio * size
@@ -473,14 +490,15 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
         acc = o.get('accRatio', ref_ratio * .78) * size
         cap = o.get('capRatio', ref_ratio * .56) * size
         top0 = cy0 + dy - acc - (n - 1) * lead / 2 + cap / 2
+        pad = min(max(2.0, size * .12), max(2.0, max_width * .04))
         spans, widths = [], []
         total_width = 0
         for row in range(n):
             sp = span(top0 + row * lead, top0 + row * lead + rh)
-            if not sp or sp[1] - sp[0] - 4 <= 0:
+            if not sp or sp[1] - sp[0] - 2 * pad <= 0:
                 return None
             spans.append(sp)
-            widths.append(sp[1] - sp[0] - 4)
+            widths.append(sp[1] - sp[0] - 2 * pad)
             total_width += widths[-1]
         wrapped = wrap_scored(paragraphs, widths, lambda t: unit_width(t) * size if t else 0, o.get('sourceParagraphs'))
         if not wrapped:
@@ -488,19 +506,35 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
         lines = wrapped[1]
         used = 0
         lo, hi = -math.inf, math.inf
+        line_widths = []
         for row, line in enumerate(lines):
             w = unit_width(line) * size
+            line_widths.append(w)
             used += w
-            lo = max(lo, spans[row][0] + 2 + w / 2)
-            hi = min(hi, spans[row][1] - 2 - w / 2)
+            lo = max(lo, spans[row][0] + pad + w / 2)
+            hi = min(hi, spans[row][1] - pad - w / 2)
         if lo > hi:
             return None
         axis = min(hi, max(lo, cx0))
-        if abs(axis - cx0) > .05 * bw:
+        if abs(axis - cx0) > .07 * bw:
             return None
+        sil = 0.0
+        if single_para and len(line_widths) >= 3:
+            max_lw = max(1.0, max(line_widths))
+            pinch = 0.0
+            mid_max = 0.0
+            for idx in range(1, len(line_widths) - 1):
+                lw_i = line_widths[idx]
+                if lw_i > mid_max:
+                    mid_max = lw_i
+                nb = min(line_widths[idx - 1], line_widths[idx + 1])
+                if lw_i < nb:
+                    pinch += (nb - lw_i) / max_lw
+            bulge = (max(0.0, line_widths[0] - mid_max * 1.05) + max(0.0, line_widths[-1] - mid_max * 1.05)) / max_lw
+            sil = .85 * pinch + .55 * bulge
         fill = used * rh / max(1, area)
         sparse = o.get('fillWeight', 5) * max(0, o.get('fillTarget', .38) - fill)
-        quality = (wrapped[0] / 2.5 + 3 * abs(axis - cx0) / max(1, bw) + 3 * abs(dy) / max(1, bh) + sparse)
+        quality = (wrapped[0] / 2.5 + sil + 3 * abs(axis - cx0) / max(1, bw) + 3 * abs(dy) / max(1, bh) + sparse)
         return {'size': size, 'lines': lines, 'dx': axis - cx0, 'dy': dy, 'axis': axis, 'cy': cy0 + dy,
                 'top': top0, 'baseline': top0 + acc, 'rh': rh, 'lead': lead, 'usage': used / total_width,
                 'quality': quality, 'fill': fill}

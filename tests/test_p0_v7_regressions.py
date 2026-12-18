@@ -485,5 +485,79 @@ class AuditRound2RegressionTests(unittest.TestCase):
             self.assertTrue(tw_spy.call_args.kwargs['allow_unverified'])
 
 
+class BubbleDetectionAndFittingUpgradeTests(unittest.TestCase):
+    def test_split_closed_balloons_drops_unbacked_face_pocket_when_siblings_have_text(self):
+        from manga_ai.bubble_refinement import split_closed_balloons
+        # Synthetic canvas with two stacked enclosed white ovals inside one merged candidate box:
+        # top oval has real dialogue text detection; bottom oval is an enclosed white face/collar pocket.
+        rgb = np.full((520, 360, 3), 255, dtype=np.uint8)
+        interior = np.zeros((445, 250), dtype=np.uint8)
+        cv2.ellipse(rgb, (180, 140), (105, 90), 0, 0, 360, (10, 10, 10), 4)
+        cv2.ellipse(interior, (180 - 55, 140 - 30), (100, 85), 0, 0, 360, 255, -1)
+        cv2.ellipse(rgb, (180, 365), (100, 85), 0, 0, 360, (10, 10, 10), 4)
+        cv2.ellipse(interior, (180 - 55, 365 - 30), (95, 80), 0, 0, 360, 255, -1)
+        # Simulate Japanese glyph strokes inside the top oval only
+        cv2.putText(rgb, 'ABC', (155, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (10, 10, 10), 2)
+
+        merged_candidate = {
+            'box': [55, 30, 250, 445],
+            'interior': interior,
+            'detector': 'ai_balloon',
+            'detector_confidence': 0.88,
+        }
+        detections = [{'box': [150, 95, 60, 95], 'kind': 'in_bubble', 'confidence': 0.92}]
+
+        # Without detections, both closed chambers split as before (backwards compatible)
+        self.assertEqual(len(split_closed_balloons(rgb, [merged_candidate])), 2)
+        # With detections showing text only in the top balloon, the unbacked lower pocket is dropped
+        kept = split_closed_balloons(rgb, [merged_candidate], detections)
+        self.assertEqual(len(kept), 1, f'Expected only text-backed chamber, got: {kept}')
+        self.assertLess(kept[0]['box'][1] + kept[0]['box'][3] / 2.0, 250)
+
+    def test_analyse_unread_guard_filters_unbacked_face_or_ghost_and_keeps_backed_unread(self):
+        rgb = np.full((600, 600, 3), 255, dtype=np.uint8)
+        mask_a = np.zeros((160, 160), dtype=np.uint8)
+        cv2.ellipse(mask_a, (80, 80), (70, 70), 0, 0, 360, 255, -1)
+        cv2.ellipse(rgb, (120, 120), (72, 72), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(rgb, (420, 120), (72, 72), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(rgb, (120, 420), (72, 72), 0, 0, 360, (0, 0, 0), 3)
+
+        proposals = [
+            # 1) Ghost hybrid_closed_balloon without text detection -> must be dropped when unread
+            {'box': [40, 40, 160, 160], 'interior': mask_a.copy(), 'detector': 'hybrid_closed_balloon', 'detector_confidence': 0.90},
+            # 2) Unbacked unread ai_balloon overlapping a detected character head -> must be dropped
+            {'box': [340, 40, 160, 160], 'interior': mask_a.copy(), 'detector': 'ai_balloon', 'detector_confidence': 0.91},
+            # 3) Text-backed unread ai_balloon (e.g. difficult calligraphy) -> must be retained as unread
+            {'box': [40, 340, 160, 160], 'interior': mask_a.copy(), 'detector': 'ai_balloon', 'detector_confidence': 0.91},
+        ]
+        detections = [{'box': [95, 395, 50, 50], 'kind': 'in_bubble', 'confidence': 0.92}]
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.fromarray(rgb).save(root / 'input.png')
+            with (patch('manga_ai.balloon_ai.detect', return_value=proposals),
+                  patch('manga_ai.comic_text_ai.detect', return_value=detections),
+                  patch('manga_ai.head_protection.detect', return_value=[[335, 35, 170, 170]]),
+                  patch('manga_ai.model_preview.ctd_mask', side_effect=lambda im: np.zeros(im.shape[:2], np.uint8)),
+                  patch('manga_ai.engine.region_ocr', return_value=[]),
+                  patch('manga_ai.engine.tesseract_path'),
+                  patch('manga_ai.engine.pytesseract.get_languages', return_value=['jpn_vert'])):
+                res = engine.analyse(root / 'input.png', root / 'out', lang='jpn_vert', detector='ai')
+        self.assertEqual(len(res['regions']), 1)
+        self.assertGreater(res['regions'][0]['box'][1], 300)
+        self.assertEqual(res['regions'][0]['ocr_status'], 'unconfirmed')
+
+    def test_shorten_shape_prefers_room_shape_when_safe_limit_absent(self):
+        from manga_ai.translation import shorten
+        region = {
+            'safe': [10, 10, 100, 100],
+            'shape': {'box': [10, 10, 100, 100], 'center': [60, 60], 'rows': [[60, 10, 110]]},
+            'room_shape': {'box': [14, 14, 90, 92], 'center': [59, 60], 'rows': [[60, 14, 104]]},
+        }
+        self.assertEqual(shorten._shape(region, None)['box'], [14, 14, 90, 92])
+        region_with_limit = dict(region, safe=[20, 20, 60, 60], safe_limit=True)
+        self.assertEqual(shorten._shape(region_with_limit, None)['box'], [20, 20, 60, 60])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -353,7 +353,27 @@ def closed_interior(rgb, box):
     return None
 
 
-def split_closed_balloons(rgb, candidates):
+def _has_text_support(box, detections, min_overlap=0.20):
+    if not detections:
+        return False
+    x, y, w, h = box
+    box_area = max(1, w * h)
+    for d in detections:
+        if d.get('confidence', 0) < 0.35:
+            continue
+        tx, ty, tw, th = d['box']
+        inter = max(0, min(x + w, tx + tw) - max(x, tx)) * max(0, min(y + h, ty + th) - max(y, ty))
+        if inter <= 0:
+            continue
+        if inter / max(1, min(box_area, tw * th)) >= min_overlap:
+            return True
+        cx, cy = tx + tw / 2.0, ty + th / 2.0
+        if x <= cx <= x + w and y <= cy <= y + h:
+            return True
+    return False
+
+
+def split_closed_balloons(rgb, candidates, detections=None):
     _, labels, stats, _ = cv2.connectedComponentsWithStats(white_core(rgb), 8)
     result = []
     for candidate in candidates:
@@ -381,6 +401,19 @@ def split_closed_balloons(rgb, candidates):
                                 'detector_confidence': candidate['detector_confidence'],
                                 'geometry_evidence': 'closed_white_component'})
         if 2 <= len(matches) <= 4 and sum(np.count_nonzero(v['interior']) for v in matches) >= total*.7:
+            if detections:
+                supported = [m for m in matches if _has_text_support(m['box'], detections)]
+                # Drop enclosed non-text artwork pockets (e.g. a character face enclosed
+                # between or below conjoined shouting lobes) when sibling lobes hold the text.
+                if len(supported) >= 2:
+                    result.extend(supported)
+                    continue
+                if len(supported) == 1 and _has_text_support(candidate['box'], detections):
+                    # Verify all confident text inside the parent actually belongs to this 1 child.
+                    parent_texts = [d for d in detections if _has_text_support(candidate['box'], [d], 0.50)]
+                    if parent_texts and all(_has_text_support(supported[0]['box'], [d], 0.35) for d in parent_texts):
+                        result.extend(supported)
+                        continue
             result.extend(matches)
         else:
             result.append(candidate)

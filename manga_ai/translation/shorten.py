@@ -55,6 +55,10 @@ def _regions_and_gray(page):
 
 
 def _shape(region, gray):
+    if region.get('safe_limit'):
+        return rect_shape(region['safe'])
+    if region.get('room_shape'):
+        return region['room_shape']
     shape = region.get('shape')
     if shape and gray is not None and region.get('detector') == 'ai_balloon' and not region.get('parent_box') \
             and not region.get('geometry_evidence'):
