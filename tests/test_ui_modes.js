@@ -382,6 +382,32 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
     };
     streamCtx.runStreamingVolume({...cfg,resumeSavedProfile:true});
     assert.deepStrictEqual(requests,['translation_output_preflight','translation_load','translation_stream_profile'],'supervisor checks the output before resuming the saved profile');
+    // Pre-flight profile compatibility guard: incompatible fixed-field change prompts user before mutating project.json!
+    {
+      const guardCalls=[], guardBatches=[];
+      streamCtx.confirm=()=>false; // User cancels -> keep old profile, never call translation_profile!
+      streamCtx.rpc=req=>{
+        guardCalls.push(req.operation);
+        if(req.operation==='translation_load')return {runs:[{id:'old_run',streaming:true,profile_revision:'old'}],profiles:[{revision:'old',values:{thinking:'default'}}]};
+        if(req.operation==='translation_stream_profile_compat')return {has_streaming_run:true,compatible:false,changed_fields:['thinking'],completed_groups:1,total_groups:2,frozen_profile:{thinking:'default'}};
+        return {};
+      };
+      const oldRunVol=streamCtx.runVolume;
+      streamCtx.runVolume=part=>{guardBatches.push({forceNewRun:!!part.forceNewRun,profile:part.profile});return oldRunVol(part);};
+      streamCtx.runStreamingVolume({...cfg,profile:{thinking:'adaptive'}});
+      assert(!guardCalls.includes('translation_profile'),'Cancel must not overwrite project.json with incompatible profile');
+      assert.strictEqual(guardBatches[0].profile.thinking,'default','Cancel keeps frozen profile');
+      assert.strictEqual(guardBatches[0].forceNewRun,false);
+
+      guardCalls.length=0;guardBatches.length=0;
+      streamCtx.confirm=()=>true; // User confirms -> save new profile and start fresh streaming run on first batch only!
+      streamCtx.runStreamingVolume({...cfg,profile:{thinking:'adaptive'}});
+      assert(guardCalls.includes('translation_profile'),'Confirm saves new profile');
+      assert.strictEqual(guardBatches[0].forceNewRun,true,'First batch creates fresh streaming run keeping OCR');
+      assert.strictEqual(guardBatches[1].forceNewRun,false,'Subsequent batches extend the fresh run');
+      streamCtx.runVolume=oldRunVol;
+      delete streamCtx.confirm;
+    }
     streamCtx.rpc=originalRpc;
     batches.length=0;
     const picked=streamCtx.runStreamingVolume({...cfg,pageNames:['8.png','2.png','4.png']});

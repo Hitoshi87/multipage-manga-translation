@@ -145,7 +145,7 @@ def save(path, obj):
 SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_terms', 'style_examples', 'address_policy'})
 
 
-def save_profile(path, profile):
+def _normalize_profile_values(state, profile):
     allowed = ('series_name', 'general_prompt', 'style_prompt', 'style_examples', 'localization_policy', 'glossary',
                'base_url', 'model', 'review_model', 'review_thinking', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'temperature', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
@@ -153,7 +153,6 @@ def save_profile(path, profile):
                'address_policy', 'dialogue_review', 'preserve_custom_names', 'scene_context', 'forbidden_terms', 'series_memory', 'local_stream', 'local_base_url', 'local_model', 'allow_cloud_fallback')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
-    state = load(path)
     if profile and set(profile) <= SOFT_PROFILE_FIELDS and state['profiles']:
         profile = {**state['profiles'][-1]['values'], **profile}
     defaults = {'series_name':'', 'general_prompt':'', 'style_prompt':'Tự nhiên, sát nghĩa.',
@@ -257,11 +256,42 @@ def save_profile(path, profile):
         url = urlsplit(defaults['base_url'])
         if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError('Base URL phải là HTTPS không chứa credential hoặc query')
+    return defaults
+
+
+def save_profile(path, profile):
+    state = load(path)
+    defaults = _normalize_profile_values(state, profile)
     rev = digest(defaults)
     if not state['profiles'] or state['profiles'][-1]['revision'] != rev:
         state['profiles'].append({'revision':rev, 'created_at':now(), 'values':defaults})
         save(path, state)
     return envelope('profile', 'completed', state['profiles'][-1])
+
+
+def stream_profile_compat(path, profile):
+    """Read-only check whether ``profile`` can continue the latest streaming run without wedging it."""
+    state = load(path)
+    run = state['runs'][-1] if state.get('runs') else None
+    if not run or not run.get('streaming'):
+        return {'has_streaming_run': False, 'compatible': True, 'changed_fields': []}
+    frozen = next((p for p in state.get('profiles', []) if p['revision'] == run['profile_revision']), None)
+    if frozen is None:
+        return {'has_streaming_run': True, 'run_id': run['id'], 'compatible': False, 'changed_fields': ['profile_revision']}
+    normalized = _normalize_profile_values(state, profile)
+    f_fixed = {k: v for k, v in frozen['values'].items() if k not in SOFT_PROFILE_FIELDS}
+    n_fixed = {k: v for k, v in normalized.items() if k not in SOFT_PROFILE_FIELDS}
+    changed = sorted(k for k in set(f_fixed) | set(n_fixed) if f_fixed.get(k) != n_fixed.get(k))
+    groups = run.get('groups', [])
+    return {
+        'has_streaming_run': True,
+        'run_id': run['id'],
+        'compatible': not changed,
+        'changed_fields': changed,
+        'completed_groups': sum(1 for g in groups if g.get('status') == 'completed'),
+        'total_groups': len(groups),
+        'frozen_profile': frozen['values'],
+    }
 
 
 def index_page(path, manifest_path, page_id, ordinal):

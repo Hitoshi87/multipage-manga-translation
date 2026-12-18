@@ -216,8 +216,13 @@ def openai_compatible(profile, system, payload):
     mapping = None
     if profile.get('_compact_target_ids') or 'output_ids' in payload:
         if not profile.get('_vision_images') or profile.get('_compact_with_vision'):
-            from .transport_ids import compact
-            payload, mapping = compact(payload)
+            from .transport_ids import AliasCollisionError, compact
+            try:
+                payload, mapping = compact(payload)
+            except AliasCollisionError:
+                if 'output_ids' in payload:
+                    raise
+                mapping = None
     key, _source = find_key(profile['key_env'])
     if not key:
         raise ValueError('Chưa có API key trong biến môi trường ' + profile['key_env'])

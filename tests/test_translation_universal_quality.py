@@ -503,6 +503,121 @@ class UniversalTranslationQualityTests(unittest.TestCase):
             # Old run stays intact for audit/rollback.
             self.assertEqual(state['runs'][0]['groups'][0]['results'][0]['semantic_translation'], 'Cũ 001.jpg')
 
+    def test_stream_profile_compat_is_read_only_and_detects_fixed_vs_soft_changes(self):
+        from manga_ai.cli import dispatch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project.json'
+            pdir = root / 'p1'
+            pdir.mkdir()
+            Image.new('RGB', (100, 100), 'white').save(pdir / 'original.png')
+            write_json(pdir / 'manifest.json', {
+                'schema': 1, 'width': 100, 'height': 100,
+                'regions': [{'id': 'B001', 'box': [10, 10, 60, 60], 'safe': [12, 12, 56, 56],
+                             'fill': [255, 255, 255], 'auto_clean': False, 'source': 'こんにちは'}],
+            })
+            service.index_page(project, pdir / 'manifest.json', '001.jpg', 1)
+            base_prof = {'group_size': 20, 'thinking': 'default', 'model': 'jet/gemini-4-carbon', 'dialogue_review': True}
+            service.save_profile(project, base_prof)
+            service.prepare_stream(project, 1)
+            before_bytes = project.read_bytes()
+
+            # Soft-only change (glossary) is compatible with existing streaming run
+            soft = dispatch({
+                'operation': 'translation_stream_profile_compat',
+                'project': str(project),
+                'profile': {**base_prof, 'glossary': '味沢 → Ajisawa'},
+            })
+            self.assertTrue(soft['has_streaming_run'])
+            self.assertTrue(soft['compatible'])
+            self.assertEqual(soft['changed_fields'], [])
+            self.assertEqual(project.read_bytes(), before_bytes)
+
+            # Fixed-field change (thinking default -> adaptive, plus review_model) is incompatible and still read-only!
+            hard = dispatch({
+                'operation': 'translation_stream_profile_compat',
+                'project': str(project),
+                'profile': {**base_prof, 'thinking': 'adaptive', 'review_model': 'claude-sonnet-4-5'},
+            })
+            self.assertTrue(hard['has_streaming_run'])
+            self.assertFalse(hard['compatible'])
+            self.assertEqual(hard['changed_fields'], ['review_model', 'thinking'])
+            self.assertEqual(project.read_bytes(), before_bytes, 'compat check must never wedge or mutate project.json')
+
+    def test_text_only_review_after_vision_strip_protects_no_dialogue_both_ways(self):
+        image = {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,YQ=='}}
+        profile = {'_vision_images': [image], 'review_model': 'deepseek-reasoner'}
+        t1 = {'id': 's1', 'jp': 'ゴゴゴ'}
+        t2 = {'id': 's2', 'jp': 'こんにちは'}
+        payload = {'segments': [t1, t2]}
+        # Draft had vision: s1 was visually blank/SFX (no_dialogue), s2 had real dialogue.
+        draft = [
+            {'id': 's1', 'vi': '', 'flags': ['no_dialogue']},
+            {'id': 's2', 'vi': 'Xin chào.', 'flags': []},
+        ]
+
+        # Simulated text-only review model (images stripped via HTTP 400 fallback) tries to flip BOTH:
+        #   - overturn s1's visual no_dialogue by inventing text
+        #   - erase s2's real dialogue by adding no_dialogue without seeing images
+        def text_only_call(_prof, _sys, _body):
+            reply = json.dumps({'translations': [
+                {'id': 's1', 'vi': 'Ầm ầm', 'flags': []},
+                {'id': 's2', 'vi': '', 'flags': ['no_dialogue']},
+            ]}, ensure_ascii=False)
+            return reply, {'compat_stripped': ['vision_images'], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5}}
+
+        revised, meta = continuity.review(profile, 'SYS', payload, draft, [t1, t2], text_only_call, integrated=True)
+        self.assertEqual(meta['status'], 'completed')
+        # Direction A: visual no_dialogue from draft MUST NOT be overturned by text-only review
+        self.assertEqual(revised[0]['vi'], '')
+        self.assertIn('no_dialogue', revised[0]['flags'])
+        # Direction B: no_dialogue added by text-only review MUST be marked _no_dialogue_without_image
+        self.assertTrue(revised[1].get('_no_dialogue_without_image'))
+
+    def test_alias_collision_falls_back_gracefully_while_duplicates_still_fail(self):
+        sent_payloads = []
+
+        def fake_urlopen(req, timeout=30):
+            body = json.loads(req.data)
+            payload = json.loads(body['messages'][-1]['content'])
+            sent_payloads.append(payload)
+            reply = json.dumps({'translations': [
+                {'id': s['id'], 'vi': 'Xin chào.', 'flags': []} for s in payload['segments']
+            ]}, ensure_ascii=False)
+            resp = io.BytesIO(json.dumps({
+                'model': 'test-model',
+                'choices': [{'finish_reason': 'stop', 'message': {'content': reply}}],
+            }).encode())
+            resp.status = 200
+            return resp
+
+        profile = {
+            '_compact_target_ids': True, 'key_env': 'TEST_KEY', 'model': 'test-model',
+            'base_url': 'http://127.0.0.1:9999/v1', 'max_tokens': 128, 'json_mode': True,
+            'thinking': 'default', 'retries': 0, 'timeout': 10,
+        }
+        # Alias collision ('T001' already used in context_only) -> gracefully sends original IDs!
+        colliding = {
+            'task': {'target_ids': ['orig_1']},
+            'segments': [{'id': 'orig_1', 'jp': 'こんにちは'}],
+            'context_only': [{'id': 'T001', 'jp': '前のセリフ'}],
+        }
+        with patch.object(providers, 'find_key', return_value=('sk-test', 'env')), \
+                patch.object(providers, 'urlopen', side_effect=fake_urlopen):
+            raw, _ = providers.openai_compatible(profile, 'sys', colliding)
+        self.assertEqual(sent_payloads[0]['segments'][0]['id'], 'orig_1')
+        self.assertEqual(json.loads(raw)['translations'][0]['id'], 'orig_1')
+
+        # Real invalid/duplicate IDs MUST STILL raise ValueError!
+        dup = {
+            'task': {'target_ids': ['dup', 'dup']},
+            'segments': [{'id': 'dup', 'jp': 'A'}, {'id': 'dup', 'jp': 'B'}],
+            'context_only': [],
+        }
+        with patch.object(providers, 'find_key', return_value=('sk-test', 'env')):
+            with self.assertRaises(ValueError):
+                providers.openai_compatible(profile, 'sys', dup)
+
 
 if __name__ == '__main__':
     unittest.main()

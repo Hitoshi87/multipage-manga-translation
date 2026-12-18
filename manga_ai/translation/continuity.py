@@ -625,7 +625,8 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
         first_error = reason[:300]
         review_profile, review_payload = _compact_review(review_profile, review_payload)
     changed = []
-    has_images = bool(review_profile.get('_vision_images'))
+    stripped_compat = (meta or {}).get('compat_stripped') or ()
+    has_images = bool(review_profile.get('_vision_images')) and 'vision_images' not in stripped_compat
     draft_had_images = bool(profile.get('_vision_images'))
     for old, new in zip(rows, revised):
         if draft_had_images and not has_images and 'no_dialogue' in old['flags']:

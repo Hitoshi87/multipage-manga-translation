@@ -256,6 +256,14 @@ def _dispatch_inner(request):
             if not state['runs'] or not state['runs'][-1].get('streaming'):
                 raise ValueError('Không tìm thấy lượt dịch theo luồng')
             return service.effective_profile(state, state['runs'][-1])['values']
+        if action == 'stream_profile_compat':
+            prof = request.get('profile') or {}
+            if request.get('preset'):
+                from .ui_capabilities import apply_preset_to_profile
+                state = service.load(request['project'])
+                base = state['profiles'][-1]['values'] if state.get('profiles') else None
+                prof = apply_preset_to_profile(request['preset'], prof, base_profile=base)
+            return service.stream_profile_compat(request['project'], prof)
         if action == 'resume_inventory':
             state = service.load(request['project'])
             return {'pages': [{'ordinal': page['ordinal'], 'page_id': page['page_id']} for page in state['pages']],

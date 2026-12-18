@@ -212,6 +212,10 @@ def _series_key(series: str | None) -> str:
 
 def load_store(path: Path | None = None) -> dict:
     target = Path(path) if path is not None else store_path()
+    if path is None and not target.is_file():
+        shared = runtime_paths.shared_library_dir()
+        if shared is not None and (shared / STORE_FILENAME).is_file():
+            target = shared / STORE_FILENAME
     key = str(target)
     with _LOCK:
         try:

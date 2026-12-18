@@ -4,6 +4,10 @@ import re
 from copy import deepcopy
 
 
+class AliasCollisionError(ValueError):
+    """Raised only when generated T001.. aliases collide with existing segment/context IDs."""
+
+
 def _aliases(ids):
     return {key: f'T{i:03}' for i, key in enumerate(ids, 1)}
 
@@ -27,8 +31,10 @@ def compact(payload):
         raise ValueError('Invalid output IDs')
     aliases = _aliases(original)
     reserved = {s['id'] for s in payload.get('context_only', [])}
-    if reserved.intersection(original) or set(aliases.values()).intersection(reserved.union(original)):
+    if reserved.intersection(original):
         raise ValueError('Ambiguous translation IDs')
+    if set(aliases.values()).intersection(reserved.union(original)):
+        raise AliasCollisionError('Ambiguous translation IDs')
     result = deepcopy(payload)
     result['task']['target_ids'] = list(aliases.values())
     if 'output_ids' in result:

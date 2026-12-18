@@ -1091,7 +1091,7 @@
                                 autoRequest.scan_ahead=aheadPrepared.plan;
                             }
                         }
-                        if(run)autoRequest.run_id=run.id; else autoRequest.retry_parked=true;
+                        if(run)autoRequest.run_id=run.id; else {autoRequest.retry_parked=true; if(cfg.forceNewRun)autoRequest.force_new_run=true;}
                         report=rpc(autoRequest);run={id:report.run_id};
                         if(report.auto_excluded)autoExcluded=report.auto_excluded.count;
                     }while(!report.done && !report.aborted);
@@ -1253,15 +1253,45 @@
             var pending=rpc({operation:'translation_output_preflight',project:cfg.project,
                 page_ids:pageIds,render:cfg.chapterRender}).recoverable||[];
             for(var pendingIndex=0;pendingIndex<pending.length;pendingIndex++)recoverable['$'+pending[pendingIndex]]=true;
-            var state,previous;
+            var state,previous,forceNewRun=false;
+            function presetQuery(q){
+                var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';
+                if(pk)q.preset=pk;
+                return q;
+            }
             if(cfg.resumeSavedProfile){
                 state=rpc({operation:'translation_load',project:cfg.project});
                 previous=state.runs.length?state.runs[state.runs.length-1]:null;
-            }
-            if(!previous || !previous.streaming){
-                rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:cfg.project,profile:cfg.profile}));
+            }else{
                 state=rpc({operation:'translation_load',project:cfg.project});
                 previous=state.runs.length?state.runs[state.runs.length-1]:null;
+                if(previous && previous.streaming){
+                    var compat=rpc(presetQuery({operation:'translation_stream_profile_compat',project:cfg.project,profile:cfg.profile}));
+                    if(compat && compat.has_streaming_run && compat.compatible===false){
+                        var changedText=(compat.changed_fields&&compat.changed_fields.length)?compat.changed_fields.join(', '):'cấu hình dịch';
+                        var startFresh=typeof confirm==='function'&&confirm(
+                            'Thư mục này đang có lượt dịch cũ ('+(compat.completed_groups||0)+'/'+(compat.total_groups||0)+' nhóm) với cấu hình khác ('+changedText+').\n\n'+
+                            '• Bấm OK (Có) để TẠO LƯỢT DỊCH MỚI với cấu hình mới (giữ nguyên toàn bộ OCR đã quét).\n'+
+                            '• Bấm Cancel (Không) để GIỮ CẤU HÌNH CŨ và chạy tiếp các trang chưa xong.'
+                        );
+                        if(startFresh){
+                            rpc(presetQuery({operation:'translation_profile',project:cfg.project,profile:cfg.profile}));
+                            state=rpc({operation:'translation_load',project:cfg.project});
+                            previous=null;
+                            forceNewRun=true;
+                        }else{
+                            if(compat.frozen_profile)cfg.profile=compat.frozen_profile;
+                        }
+                    }else{
+                        rpc(presetQuery({operation:'translation_profile',project:cfg.project,profile:cfg.profile}));
+                        state=rpc({operation:'translation_load',project:cfg.project});
+                        previous=state.runs.length?state.runs[state.runs.length-1]:null;
+                    }
+                }else{
+                    rpc(presetQuery({operation:'translation_profile',project:cfg.project,profile:cfg.profile}));
+                    state=rpc({operation:'translation_load',project:cfg.project});
+                    previous=state.runs.length?state.runs[state.runs.length-1]:null;
+                }
             }
             if(previous && previous.streaming && state.profiles[state.profiles.length-1].revision!==previous.profile_revision)
                 rpc({operation:'translation_stream_profile',project:cfg.project});
@@ -1349,6 +1379,7 @@
                 cfg.note('Nhóm trang '+(start+1)+'–'+end+'/'+files.length+': OCR → dịch → clean → xuất PDF…');
                 var part={};for(var key in cfg)part[key]=cfg[key];
                 part.indices=indices;part.scanIndices=scanIndices;part.streamLimit=windowEnd;part.sharedLog=shared;part.sharedFailures=sharedFailures;part.sharedTimings=sharedTimings;part.openReport=false;
+                if(forceNewRun){part.forceNewRun=true;forceNewRun=false;}
                 part.ordered=true;part.nextScanIndices=[];
                 if(size>1 && windowEnd<files.length){
                     var nextEnd=memoryBatchEnd(files,windowEnd,4-windowEnd%4,cfg.heavyPages);
@@ -2170,11 +2201,21 @@
             var sceneContext=dlg.add('checkbox',undefined,'Beta · Lọc câu trước theo cảnh, giữ hỏi–đáp và lời nối trang');
             sceneContext.value=prior.scene_context===true;
             var stripJapaneseSuffixes=dlg.add('checkbox',undefined,'Tự bỏ hậu tố Nhật -san/-kun/-chan… trong bản dịch mới');stripJapaneseSuffixes.value=prior.strip_honorifics!==false;
+            var preserveCustomNames=dlg.add('checkbox',undefined,'Giữ nguyên tên nhân vật tự đặt trong từ điển (không tự ghi đè theo bộ)');preserveCustomNames.value=prior.preserve_custom_names===true;
             var connectionFields=dlg.add('group');connectionFields.alignChildren='fill';
             var hostField=connectionFields.add('group');hostField.orientation='column';hostField.alignChildren='fill';
             var modelField=connectionFields.add('group');modelField.orientation='column';modelField.alignChildren='fill';
             var url=field(hostField,'API base URL',prior.base_url || 'https://api.vilao.ai/v1',false);
             var model=field(modelField,'Model ID',prior.model || '',false);
+            var reviewFields=dlg.add('group');reviewFields.alignChildren='fill';
+            var reviewModelField=reviewFields.add('group');reviewModelField.orientation='column';reviewModelField.alignChildren='fill';
+            var reviewModel=field(reviewModelField,'Model biên tập (tuỳ chọn; trống = dùng chung Model ID)',prior.review_model || '',false);
+            var reviewThinkCol=reviewFields.add('group');reviewThinkCol.orientation='column';reviewThinkCol.alignChildren='left';
+            reviewThinkCol.add('statictext',undefined,'Thinking biên tập:');
+            var reviewThinkingModes=['','default','disabled','enabled','adaptive','adaptive_max'];
+            var reviewThinking=reviewThinkCol.add('dropdownlist',undefined,['(theo model dịch)','default','disabled','enabled','adaptive','adaptive_max']);
+            reviewThinking.selection=0;
+            for(var rti=1;rti<reviewThinkingModes.length;rti++)if(reviewThinkingModes[rti]===prior.review_thinking)reviewThinking.selection=rti;
             var opts=dlg.add('group');opts.add('statictext',undefined,'Biến API key:');
             var keyEnv=opts.add('edittext',undefined,prior.key_env || 'MANGA_TRANSLATION_API_KEY');keyEnv.characters=25;
             opts.add('statictext',undefined,'Tokens:');var tokens=opts.add('edittext',undefined,String(prior.max_tokens || 4096));tokens.characters=6;
@@ -2266,6 +2307,11 @@
             var note=dlg.add('statictext',undefined,'',{multiline:true});note.preferredSize=[700,44];
             function profile(){
                 var value={series_name:series.text,general_prompt:general.text,style_prompt:style.text,localization_policy:localization.text,glossary:glossary.text,address_policy:addressPolicy.text,dialogue_review:dialogueReview.value,base_url:url.text,model:model.text,key_env:keyEnv.text,max_tokens:Number(tokens.text),group_size:Number(groupSize.text),max_input_chars:Number(inputLimit.text),context_segments:Number(contextLimit.text),timeout:Number(timeout.text),retries:Number(retries.text),input_price_per_million:priceIn.text?Number(priceIn.text):null,output_price_per_million:priceOut.text?Number(priceOut.text):null,json_mode:jsonMode.value,thinking:thinking.selection.text,vision_mode:vision.selection.text,auto_accept:autoAccept.value,strip_honorifics:stripJapaneseSuffixes.value===true};
+                var rm=String(reviewModel.text||'').replace(/^\s+|\s+$/g,'');
+                if(rm)value.review_model=rm;
+                var rt=reviewThinking.selection?reviewThinkingModes[reviewThinking.selection.index]:'';
+                if(rt)value.review_thinking=rt;
+                if(preserveCustomNames.value===true)value.preserve_custom_names=true;
                 var terms=MTADialogue.parseTerms(forbidden.text);
                 if(terms.length||prior.forbidden_terms!==undefined)value.forbidden_terms=terms;
                 if(examples.text||prior.style_examples!==undefined)value.style_examples=examples.text;
