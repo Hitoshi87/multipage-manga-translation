@@ -141,6 +141,67 @@ def _parse(raw):
 _NEGATION = re.compile(r'\b(?:không|chẳng|chả|chưa|đừng|chớ)\b', re.I)
 _NEG_ALT = re.compile(r'\b(?:đâu|mất|thôi|ngừng|khỏi|vô|sai|hết|chẳng lẽ|nào)\b', re.I)
 
+_LOSSLESS_FILLER_RULES = (
+    (re.compile(r'\bmột cách\s+(?=[^\W\d_])', re.IGNORECASE), ''),
+    (re.compile(r'\bchúng ta hãy(?:\s+cùng)?\s+', re.IGNORECASE), lambda m: 'Hãy ' if m.group(0)[0].isupper() else 'hãy '),
+    (re.compile(r'\btất cả mọi người\b', re.IGNORECASE), lambda m: 'Mọi người' if m.group(0)[0].isupper() else 'mọi người'),
+    (re.compile(r'\bngay lúc này đây\b', re.IGNORECASE), lambda m: 'Ngay lúc này' if m.group(0)[0].isupper() else 'ngay lúc này'),
+    (re.compile(r'\bchính bản thân\b', re.IGNORECASE), lambda m: 'Bản thân' if m.group(0)[0].isupper() else 'bản thân'),
+    (re.compile(r'\bnói một cách khác\b', re.IGNORECASE), lambda m: 'Nói cách khác' if m.group(0)[0].isupper() else 'nói cách khác'),
+    (re.compile(r'\bthật sự rất\b', re.IGNORECASE), lambda m: 'Rất' if m.group(0)[0].isupper() else 'rất'),
+)
+_REPEATED_PRONOUN_RE = re.compile(
+    r'\b(Tôi|Tớ|Tao|Mình|Con|Em|Anh|Chị|Cậu|Bác|Cháu)\b([^.!?…\n]{2,60}?[,;…]\s*)\1\s+'
+    r'(?=(?:sẽ|đã|đang|không|chẳng|chả|chưa|phải|cần|muốn|biết|thấy|làm|đi|về|nói|nghĩ|hiểu|tin|hứa|sợ)\b)',
+    re.IGNORECASE,
+)
+_MICRO_LEADING_PRONOUN_RE = re.compile(
+    r'^(?:Tôi|Tớ|Mình)\s+((?:không|chẳng|chả|chưa)\s+\S.+|(?:biết|hiểu|xin lỗi|cảm ơn|đồng ý|chịu|quên|nhớ)\b.+)$'
+)
+
+
+def _fix_vietnamese_spacing_and_case(text: str) -> str:
+    cleaned = re.sub(r'\s+([,.!?…])', r'\1', re.sub(r' {2,}', ' ', text)).strip()
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
+def condense_spoken_vietnamese(text: str, *, budget: int | None = None, micro_bubble: bool = False) -> str:
+    """Apply safe, deterministic Vietnamese spoken-filler condensation without altering meaning or negation."""
+    if not isinstance(text, str) or not text.strip():
+        return text
+    placeholders = sorted(PLACEHOLDER.findall(text))
+    old_neg = bool(_NEGATION.search(text))
+    out = text
+    for pattern, repl in _LOSSLESS_FILLER_RULES:
+        candidate = pattern.sub(repl, out)
+        candidate = _fix_vietnamese_spacing_and_case(candidate)
+        if sorted(PLACEHOLDER.findall(candidate)) == placeholders and bool(_NEGATION.search(candidate)) == old_neg:
+            out = candidate
+        if budget is not None and len(out) <= budget:
+            return out
+
+    if micro_bubble or (budget is not None and len(out) > budget):
+        # Trim repeated identical 1st-person subject pronouns in compound clauses.
+        candidate = _REPEATED_PRONOUN_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}', out)
+        candidate = _fix_vietnamese_spacing_and_case(candidate)
+        if sorted(PLACEHOLDER.findall(candidate)) == placeholders and bool(_NEGATION.search(candidate)) == old_neg:
+            out = candidate
+        if budget is not None and len(out) <= budget:
+            return out
+
+    if micro_bubble and (budget is None or len(out) > budget):
+        # Micro-bubble fallback only: drop redundant leading 1st-person pronoun on clear predicates.
+        m = _MICRO_LEADING_PRONOUN_RE.match(out)
+        if m:
+            candidate = _fix_vietnamese_spacing_and_case(m.group(1))
+            if (candidate
+                    and sorted(PLACEHOLDER.findall(candidate)) == placeholders
+                    and bool(_NEGATION.search(candidate)) == old_neg):
+                out = candidate
+    return out
+
 
 def acceptable(old, new, source, budget, *, check_honorifics=True):
     """A rewrite must be clearly shorter, near the budget, clean and placeholder-safe."""
@@ -231,8 +292,13 @@ def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, bu
             check_hon = profile.get('strip_honorifics', True)
             for c in group:
                 new = answers.get(c['segment_id'])
-                if new and acceptable(c['vi'], new, c['jp'], c['budget'], check_honorifics=check_hon):
-                    accepted[c['segment_id']] = new.strip()
+                chosen = new if (new and acceptable(c['vi'], new, c['jp'], c['budget'], check_honorifics=check_hon)) else None
+                if chosen is None:
+                    fallback = condense_spoken_vietnamese(c['vi'], budget=c['budget'], micro_bubble=(c['budget'] <= 24))
+                    if fallback != c['vi'] and acceptable(c['vi'], fallback, c['jp'], c['budget'], check_honorifics=check_hon):
+                        chosen = fallback
+                if chosen:
+                    accepted[c['segment_id']] = chosen.strip()
                 else:
                     report['rejected'].append({'segment_id': c['segment_id'], 'reason': 'not shorter/clean enough'})
         state = service.load(path)

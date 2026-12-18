@@ -102,6 +102,9 @@ SEMANTIC_REVIEW_CHECKS = {
     'meaning_literal_calque': (
         'Literal or bureaucratic translation calque detected (e.g. “mùi vị của cuộc sống”, “bóng vía của”, “tôi ghi nhận”, “ba ngôi vị hợp nhất”). '
         'Rewrite into idiomatic spoken Vietnamese matching the manga context.'),
+    'false_no_dialogue_greeting': (
+        'Japanese contains a spoken greeting or shop call (e.g. チワッ, ちわっ, オッス, いらっしゃい, らっしゃい, ただいま, おかえり). '
+        'Inside a speech bubble this is spoken dialogue, not an untranslatable SFX; translate it instead of marking no_dialogue.'),
 }
 
 UNIVERSAL_REVIEW_CODES = frozenset((
@@ -112,7 +115,15 @@ UNIVERSAL_REVIEW_CODES = frozenset((
     'meaning_interjection_calque',
     'meaning_overpolite_a',
     'meaning_literal_calque',
+    'false_no_dialogue_greeting',
 ))
+
+_SPOKEN_GREETING_JP = re.compile(
+    r'^(?:[あアおオよヨやヤへヘアラッー〜~、,!！?？…]{0,6})'
+    r'(?:チワ(?:[ッー~〜]+|ース)|ちわ(?:[っー~〜]+|ーす)|オッス|おっす|ウッス|うっす|'
+    r'いらっしゃ[ー~〜]*い(?:ませ)?|らっしゃ[ー~〜]*い|ただいま[っッー~〜]*|おかえり(?:なさい)?)'
+    r'(?:[!！?？…っッー~〜、。]{0,6})$'
+)
 
 _WH_JP = re.compile(r'(?:何|なに|なん[でだの]|誰|だれ|どこ|いつ|なぜ|どうして|どう[しや]|どれ|どの|いくつ|いくら|どんな)')
 _ASSERTIVE_JP = re.compile(
@@ -216,13 +227,15 @@ def _vi_first_person_set(vi):
 
 def universal_draft_warnings(target, text, *, turns=(), index=-1, address_policy=''):
     """Model-agnostic JP→VI dialogue checks that work on any series without Series Memory."""
-    if not isinstance(text, str) or not text.strip():
-        return []
     raw_jp = _effective_jp(target)
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', raw_jp))
     if not jp:
         return []
-    vi_orig = unicodedata.normalize('NFC', text).strip()
+    vi_text = text if isinstance(text, str) else ''
+    target_flags = target.get('flags') or ()
+    if 'no_dialogue' in target_flags or not vi_text.strip():
+        return ['false_no_dialogue_greeting'] if _SPOKEN_GREETING_JP.search(jp) else []
+    vi_orig = unicodedata.normalize('NFC', vi_text).strip()
     vi = vi_orig.casefold()
     has_quotes = any(c in jp for c in '「」『』"') or any(c in vi_orig for c in '“”"')
     warnings = []
@@ -329,6 +342,18 @@ def universal_draft_warnings(target, text, *, turns=(), index=-1, address_policy
         warnings.append('meaning_literal_calque')
 
     return warnings
+
+
+def check_dialogue_segment(target, result_or_text='', *, turns=(), index=-1, address_policy=''):
+    """Run universal dialogue checks against either a raw string or a result row dict."""
+    if isinstance(result_or_text, dict):
+        vi = result_or_text.get('vi')
+        if vi is None:
+            vi = result_or_text.get('semantic_translation') or ''
+        flags = tuple(result_or_text.get('flags') or ())
+        merged_target = {**target, 'flags': tuple(dict.fromkeys([*(target.get('flags') or ()), *flags]))}
+        return universal_draft_warnings(merged_target, vi, turns=turns, index=index, address_policy=address_policy)
+    return universal_draft_warnings(target, result_or_text, turns=turns, index=index, address_policy=address_policy)
 
 
 def adds_adoption(source, translation):

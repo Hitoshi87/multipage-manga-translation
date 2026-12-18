@@ -267,6 +267,13 @@
         coverRedraw.helpTip='Trước khi mở script, dùng Rectangular Marquee khoanh sát chữ trắng hoặc chữ màu nổi trên trang đã chọn.';
         var titleRedraw=advancedTab.add('group').add('button',undefined,'Redraw tiêu đề từ vùng chọn…');
         titleRedraw.helpTip='Dùng Lasso hoặc Marquee khoanh tên chương, chừa số MENU. Có chế độ cho nền sáng, Content-Aware Fill và Remove Tool.';
+        var hardRedraw=advancedTab.add('group').add('button',undefined,'Redraw vùng khó (AI/Tone)…');
+        hardRedraw.helpTip='Dùng Rectangular Marquee khoanh vùng nền screentone, gradient hoặc nét vẽ phức tạp để xóa chữ mà vẫn bảo vệ nét tranh.';
+        var assistToolsRow=advancedTab.add('group');
+        var sfxAssist=assistToolsRow.add('button',undefined,'Quét & dịch SFX…');
+        sfxAssist.helpTip='Quét tự động tiếng động (SFX) ngoài bong bóng, tra từ điển Nhật→Việt và chèn layer SFX có thể sửa.';
+        var headerMenuAssist=assistToolsRow.add('button',undefined,'Xử lý MENU / Tiêu đề…');
+        headerMenuAssist.helpTip='Tự nhận diện tiêu đề đầu chương / bảng MENU, giữ nguyên khung số MENU.xxx và thay tiêu đề tiếng Việt.';
         var actions = win.add('group');
         var scan = actions.add('button', undefined, 'Nhận diện và xem trước');
         var clean = actions.add('button', undefined, 'Clean');
@@ -279,7 +286,7 @@
         var bottom = win.add('group'); bottom.alignment = 'right';
         var cancelButton = bottom.add('button', undefined, 'Hủy tác vụ');
         var close = bottom.add('button', undefined, 'Đóng');
-        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, workflowPresetChoice, previewEngine, coverRedraw, titleRedraw, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, multiLobe, sizePolicy, standardSize, leadingAuto,
+        var controls = [dialoguePolicyButton, easyProjectSettings, addressReviewButton, bilingualButton, dialogueChoice, seriesStyles, easySeriesStyles, manageStyles, easyManageStyles, chooseFolder, openSources, page, openText, openTranslations, aiDetector, maskChoice, useLama, detailChoice, hwChoice, workflowPresetChoice, previewEngine, coverRedraw, titleRedraw, hardRedraw, sfxAssist, headerMenuAssist, testModel, modelBatch, protectFaces, koharuOrder, magiOrder, importResult, check, rtl, lang, presets, font, boxFont, shoutFont, autoRoles, saveFonts, sampleFonts, uppercaseText, autoSize, multiLobe, sizePolicy, standardSize, leadingAuto,
                         minSize, maxSize, leading, translation, setOutput, png, jpg, savePsd, savePdf, pdfLayers, repairExisting, colorMode, alreadyClean, engineChoice, reviewAll, batchCleanOnly, skipMismatch, scan, clean, typeset, chapter, pendingButton];
         repairExisting.onClick=function(){var selection=MTABatchEditor.choose({fontNames:fontNames,fontIds:fontIds});if(!selection)return;
             var folder,files=null;
@@ -342,7 +349,7 @@
             if(busy)return;
             var p=MTA.inputPolicy(currentEngineId(),{alreadyClean:alreadyClean.value,cleanOnly:batchCleanOnly.value,modelBatch:modelBatch.value,reviewAll:reviewAll.value,aiDetector:aiDetector.value});
             var e=engineChoice.selection?engines[engineChoice.selection.index]:null;
-            coverRedraw.enabled=titleRedraw.enabled=docs.length>0;
+            coverRedraw.enabled=titleRedraw.enabled=hardRedraw.enabled=sfxAssist.enabled=headerMenuAssist.enabled=docs.length>0;
             previewEngine.enabled=p.preview && !!(e && e.ready) && docs.length>0;
             clean.enabled=p.clean && docs.length>0;typeset.enabled=p.typeset && !modelBatch.value && docs.length>0;
             scan.enabled=docs.length>0;alreadyClean.enabled=!batchCleanOnly.value && !modelBatch.value;
@@ -1262,6 +1269,11 @@
             if(cfg.resumeSavedProfile){
                 state=rpc({operation:'translation_load',project:cfg.project});
                 previous=state.runs.length?state.runs[state.runs.length-1]:null;
+                if(!previous || !previous.streaming){
+                    rpc(presetQuery({operation:'translation_profile',project:cfg.project,profile:cfg.profile}));
+                    state=rpc({operation:'translation_load',project:cfg.project});
+                    previous=state.runs.length?state.runs[state.runs.length-1]:null;
+                }
             }else{
                 state=rpc({operation:'translation_load',project:cfg.project});
                 previous=state.runs.length?state.runs[state.runs.length-1]:null;
@@ -2099,8 +2111,9 @@
         detailChoice.onChange = function () {
             state = null;
             if(detailChoice.selection.index===3 && !featureReady('koharu_highres')){
-                alert('Cần chạy scripts/setup_koharu_highres.py rồi mở lại MMT.');
                 detailChoice.selection=1;
+                if(typeof supervisedPath!=='undefined' && supervisedPath)throw Error('Cần chạy scripts/setup_koharu_highres.py rồi mở lại MMT.');
+                alert('Cần chạy scripts/setup_koharu_highres.py rồi mở lại MMT.');
             }
             koharuOrder.enabled=featureReady('koharu') || (detailChoice.selection.index===3 && featureReady('koharu_highres'));
             if(!koharuOrder.enabled)koharuOrder.value=false;
@@ -2652,7 +2665,13 @@
             showEnginePreview(result);tick('Đã xem thử '+chosen.id+MTA.cleanResultSummary(result),100);
         });};
         MTARedrawTools.install({root:root,rpc:rpc,tick:tick,run:run,selectedDoc:selectedDoc,
-            coverButton:coverRedraw,titleButton:titleRedraw,invalidate:function(){state=null;},
+            coverButton:coverRedraw,titleButton:titleRedraw,
+            hardRedrawButton:hardRedraw,sfxButton:sfxAssist,headerMenuButton:headerMenuAssist,
+            getManifestPath:function(){return state&&state.manifestPath?state.manifestPath:null;},
+            getAvailableFonts:function(){return fontIds;},
+            getStyleProfile:function(){return selectedStyleProfile()?MTAStyles.copy(selectedStyleProfile()):null;},
+            getTitleFont:function(){return boxFont&&boxFont.selection?fontIds[boxFont.selection.index]:'000SamaritanTB';},
+            invalidate:function(){state=null;},
             closeWindow:function(){win.close();}});
         testModel.onClick = function () { run(function () {
             if(currentEngineId()!=='baseline' || alreadyClean.value || !modelExperimentReady())throw Error('Công cụ thử model chỉ dùng với Baseline và đủ model/dependency.');

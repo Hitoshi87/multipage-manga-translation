@@ -62,6 +62,7 @@ docs/validation/1109_worker_liveness.md
 docs/validation/photoshop-smoke.example.json
 docs/validation/photoshop-smoke.md
 manga_ai/__init__.py
+manga_ai/advanced_redraw.py
 manga_ai/alignment_assist.py
 manga_ai/aot_inpaint.py
 manga_ai/baberu_ocr.py
@@ -72,6 +73,7 @@ manga_ai/clean_layers.py
 manga_ai/clean_refinement.py
 manga_ai/cli.py
 manga_ai/comic_text_ai.py
+manga_ai/context_font_selector.py
 manga_ai/coordinates.py
 manga_ai/cover_redraw.py
 manga_ai/daemon_client.py
@@ -106,12 +108,14 @@ manga_ai/flat_ink.py
 manga_ai/font_assist.py
 manga_ai/hardware.py
 manga_ai/head_protection.py
+manga_ai/header_menu_assist.py
 manga_ai/held_out.py
 manga_ai/input_memory.py
 manga_ai/io.py
 manga_ai/koharu_highres.py
 manga_ai/koharu_worker.py
 manga_ai/layout_plan.py
+manga_ai/lettering_styles.py
 manga_ai/magi_layout.py
 manga_ai/model_preview.py
 manga_ai/model_registry.py
@@ -131,6 +135,7 @@ manga_ai/report.py
 manga_ai/runtime/__init__.py
 manga_ai/runtime/paths.py
 manga_ai/runtime/resources.py
+manga_ai/sfx_engine.py
 manga_ai/shadow_color_audit.py
 manga_ai/shape_completion.py
 manga_ai/shape_refine.py
@@ -247,6 +252,7 @@ tests/test_backend.py
 tests/test_balloon_zoom.py
 tests/test_batch_editor.js
 tests/test_bridge_heartbeat.js
+tests/test_bubble_learning_and_small_fit.py
 tests/test_bubble_refinement.py
 tests/test_bubble_shape.py
 tests/test_cast.py
@@ -259,6 +265,7 @@ tests/test_clean_upgrade.py
 tests/test_clean_visibility.js
 tests/test_comic_text_ai.py
 tests/test_compact_png_cache.py
+tests/test_context_fonts_and_translation_polish.py
 tests/test_context_repair.py
 tests/test_coordinates.py
 tests/test_cover_redraw.py
@@ -347,6 +354,7 @@ tests/test_series_context.py
 tests/test_series_memory.py
 tests/test_series_memory_ui.js
 tests/test_series_styles.js
+tests/test_sfx_redraw_and_headers.py
 tests/test_shadow_color_audit.py
 tests/test_shape_completion.py
 tests/test_shape_refine.py
@@ -355,6 +363,7 @@ tests/test_slip_repair.py
 tests/test_snapshot_compression.js
 tests/test_source_bundle.py
 tests/test_source_rename_resume.js
+tests/test_speed_and_memory_optimizations.py
 tests/test_story_memory.py
 tests/test_style_manager_ui.js
 tests/test_symbol_fallback.js
@@ -393,6 +402,7 @@ tests/test_vol33_missed_bubbles.py
 tests/test_volume_scan.py
 tests/test_volume_timings.js
 tests/test_watershed_split.py
+tests/test_wave_b_fullstack_integration.py
 tests/test_windows_launcher.js
 tests/test_worker_daemon.py
 tests/test_worker_heartbeat.py

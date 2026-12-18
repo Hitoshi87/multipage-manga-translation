@@ -166,7 +166,36 @@ def _settings_digest(settings):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _source(path):
+def _copy_and_sha256(src, dst, chunk_size=1024 * 1024, label='Tệp nguồn'):
+    """Stream-copy src to dst while computing SHA-256 in a single disk read pass,
+    with fstat/lstat TOCTOU guard against concurrent modification or replacement."""
+    import os
+    import stat as stat_mod
+    src_path = Path(src)
+    digest = hashlib.sha256()
+    copied_bytes = 0
+    with src_path.open('rb') as source:
+        st_before = os.fstat(source.fileno())
+        before_sig = (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns)
+        with Path(dst).open('wb') as target:
+            while True:
+                chunk = source.read(chunk_size)
+                if not chunk:
+                    break
+                copied_bytes += len(chunk)
+                digest.update(chunk)
+                target.write(chunk)
+        st_fd_after = os.fstat(source.fileno())
+    st_path_after = os.lstat(src_path)
+    if (stat_mod.S_ISLNK(st_path_after.st_mode)
+            or copied_bytes != st_before.st_size
+            or (st_fd_after.st_dev, st_fd_after.st_ino, st_fd_after.st_size, st_fd_after.st_mtime_ns) != before_sig
+            or (st_path_after.st_dev, st_path_after.st_ino, st_path_after.st_size, st_path_after.st_mtime_ns) != before_sig):
+        raise ValueError(f'{label} đổi trong khi sao chép')
+    return digest.hexdigest()
+
+
+def _source(path, *, compute_sha256=True):
     source = Path(path).resolve(strict=True)
     size = _native_jpeg_size(source)
     if size is None:
@@ -174,10 +203,11 @@ def _source(path):
     width, height = size
     if min(width, height) < 1:
         raise ValueError('Kích thước JPEG không hợp lệ')
-    return {'path':str(source), 'sha256':sha256_file(source), 'size':[width, height]}
+    digest = sha256_file(source) if compute_sha256 else None
+    return {'path':str(source), 'sha256':digest, 'size':[width, height]}
 
 
-def _snapshot_provenance(entry, settings):
+def _snapshot_provenance(entry, settings, *, hash_snapshot=True):
     source_path = Path(entry['input']).resolve(strict=True)
     jpeg = _jpeg_header(source_path)
     if jpeg is None:
@@ -199,8 +229,8 @@ def _snapshot_provenance(entry, settings):
     if [snap_w, snap_h] != expected_size:
         raise ValueError('Kích thước snapshot không khớp JPEG nguồn theo định hướng EXIF')
 
-    snapshot_sha256 = sha256_file(snapshot_path)
-    if entry.get('snapshot_sha256') and entry['snapshot_sha256'] != snapshot_sha256:
+    snapshot_sha256 = sha256_file(snapshot_path) if hash_snapshot else entry.get('snapshot_sha256')
+    if hash_snapshot and entry.get('snapshot_sha256') and entry['snapshot_sha256'] != snapshot_sha256:
         raise ValueError('Snapshot đã thay đổi trước khi xử lý')
 
     return {
@@ -257,15 +287,18 @@ def stage(entries, settings, scratch, cancel):
         replies.append(reply)
         try:
             if input_kind == 'snapshot':
-                provenance = _snapshot_provenance(entry, settings)
+                provenance = _snapshot_provenance(entry, settings, hash_snapshot=False)
                 local = scratch / str(ordinal)
                 local.mkdir()
                 copied = local / 'input.png'
-                shutil.copyfile(entry['snapshot'], copied)
-                if sha256_file(copied) != provenance['snapshot_sha256']:
+                copied_sha256 = _copy_and_sha256(entry['snapshot'], copied, label='Snapshot')
+                if provenance['snapshot_sha256'] and copied_sha256 != provenance['snapshot_sha256']:
                     raise ValueError('Snapshot đổi trong khi sao chép')
+                provenance['snapshot_sha256'] = copied_sha256
                 try:
                     with Image.open(copied) as decoded:
+                        if list(decoded.size) != provenance['size']:
+                            raise ValueError('Kích thước snapshot đổi trong khi sao chép')
                         decoded.load()
                 except (OSError, ValueError, SyntaxError) as decode_err:
                     raise ValueError(f'Snapshot PNG bị hỏng: {decode_err}') from decode_err
@@ -298,14 +331,15 @@ def stage(entries, settings, scratch, cancel):
                              layout=manifest.get('layout_model', 'opencv'), timings=timing)
                 continue
 
-            source = _source(entry['input'])
+            source = _source(entry['input'], compute_sha256=False)
             if source is None:
                 continue
             local = scratch / str(ordinal)
             local.mkdir()
             copied = local / 'input.jpg'
-            shutil.copyfile(source['path'], copied)
-            if sha256_file(copied) != source['sha256']:
+            source['sha256'] = _copy_and_sha256(source['path'], copied, label='JPEG nguồn')
+            copied_size = _native_jpeg_size(copied)
+            if copied_size is None or list(copied_size) != source['size']:
                 raise ValueError('JPEG nguồn đổi trong khi sao chép')
             start = time.monotonic()
             scan = analyse(copied, local, settings['lang'], settings['rtl'], settings['psm'], cancel,

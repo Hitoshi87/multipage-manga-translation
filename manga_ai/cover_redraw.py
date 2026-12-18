@@ -50,8 +50,31 @@ def _lettering_mask(crop):
     return mask if np.count_nonzero(mask) <= mask.size * limit else np.zeros_like(mask)
 
 
-def redraw_cover(input_path, bounds, out_dir, cancel=None):
-    """Render a page-sized transparent patch and a before/after marquee preview."""
+def redraw_cover(
+    input_path,
+    bounds,
+    out_dir,
+    cancel=None,
+    *,
+    mode="legacy",
+    protect_line_art=True,
+    allow_ai_lama=True,
+):
+    """Render a page-sized transparent patch and a before/after marquee preview.
+
+    When mode='legacy' (default), runs the classic conservative cover lettering cleanup.
+    Pass mode='auto'/'screentone'/'lama'/'patch'/'flat' to use advanced_redraw.
+    """
+    if mode != "legacy":
+        return redraw_cover_hard(
+            input_path,
+            bounds,
+            out_dir,
+            mode=mode,
+            protect_line_art=protect_line_art,
+            allow_ai_lama=allow_ai_lama,
+            cancel=cancel,
+        )
     check_cancel(cancel)
     rgb = read_image(input_path)
     height, width = rgb.shape[:2]
@@ -99,3 +122,43 @@ def redraw_cover(input_path, bounds, out_dir, cancel=None):
     preview.save(out / "cover_preview.png")
     return {"overlay": str(out / "cover_overlay.png"), "preview": str(out / "cover_preview.png"),
             "changed_pixels": int(active.sum())}
+
+
+def redraw_cover_hard(
+    input_path,
+    bounds,
+    out_dir,
+    *,
+    mode="auto",
+    protect_line_art=True,
+    allow_ai_lama=True,
+    cancel=None,
+):
+    """Backward-compatible helper delegating hard/textured cover regions to advanced_redraw."""
+    import shutil
+    from .advanced_redraw import redraw_hard_region
+
+    result = redraw_hard_region(
+        input_path,
+        bounds,
+        out_dir,
+        mode=mode,
+        protect_line_art=protect_line_art,
+        allow_ai_lama=allow_ai_lama,
+        cancel=cancel,
+    )
+    if not result["changed_pixels"]:
+        return {"changed_pixels": 0, "bg_type": result["bg_type"], "method_used": result["method_used"]}
+    out = Path(out_dir).resolve()
+    cover_overlay = out / "cover_overlay.png"
+    cover_preview = out / "cover_preview.png"
+    shutil.copyfile(result["overlay"], cover_overlay)
+    shutil.copyfile(result["preview"], cover_preview)
+    return {
+        "overlay": str(cover_overlay),
+        "preview": str(cover_preview),
+        "changed_pixels": result["changed_pixels"],
+        "bg_type": result["bg_type"],
+        "method_used": result["method_used"],
+        "quality_score": result["quality_score"],
+    }

@@ -69,3 +69,77 @@ def title_contours(input_path, bounds, cancel=None):
             and np.quantile(np.ptp(crop[nearby], axis=1), .96) <= 8):
         result["paper"] = paper
     return result
+
+
+def title_contours_advanced(input_path, bounds, *, protect_line_art=True, cancel=None):
+    """Extract title contours on clean paper first, falling back to hard-region mask extraction
+    for screentone, dark-banner, or outlined chapter titles.
+    """
+    base = title_contours(input_path, bounds, cancel=cancel)
+    if base.get("contours"):
+        out = dict(base)
+        out["mode"] = "clean_paper"
+        return out
+
+    if base.get("reason") == "selection_size":
+        return base
+
+    from .advanced_redraw import extract_hard_glyph_mask
+
+    check_cancel(cancel)
+    rgb = read_image(input_path)
+    height, width = rgb.shape[:2]
+    x0, y0, x1, y1 = bounds
+    bw, bh = x1 - x0, y1 - y0
+    pad = max(24, min(64, max(bw, bh) // 2))
+    left, top = max(0, x0 - pad), max(0, y0 - pad)
+    right, bottom = min(width, x1 + pad), min(height, y1 + pad)
+    padded = rgb[top:bottom, left:right]
+    local_roi = np.s_[y0 - top:y1 - top, x0 - left:x1 - left]
+
+    mask, _, basis = extract_hard_glyph_mask(
+        rgb[y0:y1, x0:x1],
+        protect_line_art=protect_line_art,
+        padded=padded,
+        local_roi=local_roi,
+    )
+    if not np.any(mask):
+        return {"contours": [], "reason": base.get("reason", "uncertain_glyphs"), "mode": "advanced"}
+
+    check_cancel(cancel)
+    outlines, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    paths = []
+    for outline in outlines:
+        points = cv2.approxPolyDP(outline, 0.75, True).reshape(-1, 2)
+        if len(points) >= 3:
+            paths.append((points + [x0, y0]).tolist())
+    if not paths or len(paths) > 200 or sum(map(len, paths)) > 14000:
+        return {"contours": [], "reason": "uncertain_glyphs", "mode": "advanced"}
+    return {
+        "contours": paths,
+        "mode": "screentone" if basis is not None else "advanced",
+    }
+
+
+def redraw_title_region(
+    input_path,
+    bounds,
+    out_dir,
+    *,
+    mode="auto",
+    protect_line_art=True,
+    allow_ai_lama=True,
+    cancel=None,
+):
+    """Redraw a chapter title or banner subtitle region via advanced_redraw."""
+    from .advanced_redraw import redraw_hard_region
+
+    return redraw_hard_region(
+        input_path,
+        bounds,
+        out_dir,
+        mode=mode,
+        protect_line_art=protect_line_art,
+        allow_ai_lama=allow_ai_lama,
+        cancel=cancel,
+    )

@@ -54,7 +54,8 @@ VIETNAMESE_DIALOGUE = '''SPOKEN DIALOGUE & PRECISION:
 
 LETTERING_FIT = '''LETTERING FIT:
 - Vietnamese runs 2–3× longer than Japanese: pick the shortest natural phrasing that keeps every detail, nuance and deliberate repetition.
-- Always keep explicit Japanese pronouns (俺, 私, 僕, お前, あんた) in stance and include a natural subject when a full Vietnamese sentence would sound clipped; omit only in short reactions, same-speaker continuations, or genuinely unknown speaker/addressee. Do not pad words just to complete grammar, and add no explanations or parenthetical translator notes.'''
+- Always keep explicit Japanese pronouns (俺, 私, 僕, お前, あんた) in stance and include a natural subject when a full Vietnamese sentence would sound clipped; omit only in short reactions, same-speaker continuations, or genuinely unknown speaker/addressee. Do not pad words just to complete grammar, and add no explanations or parenthetical translator notes.
+- Translate MENU.xxx, chapter titles & dish boards crisply, no filler.'''
 
 NATURAL_VIETNAMESE = '''NATURAL VIETNAMESE, NAMES & OCR:
 - Avoid reflexive đã/sẽ/đang, calqued passives (bị/được), unnecessary nominalising (“Việc … là”, “sự …”), and bookish words (tuy nhiên, do đó, hơn nữa, đối với, liên quan đến, tiến hành, thực hiện, sở hữu). Never default to robotic tôi/bạn/anh ấy/cô ấy templates. Add particles (nhé, nha, đấy, mà, ạ, dạ, thưa) only when JP tone calls for them; never write awkward “đấy ạ”/“chứ ạ?”/“nhỉ ạ”, and do not put “ạ” on every polite line.
@@ -65,7 +66,7 @@ NATURAL_VIETNAMESE = '''NATURAL VIETNAMESE, NAMES & OCR:
 - Capitalise each bubble's first letter; omit full stops on short exclamations, vocatives, fragments, and unfinished continuations (mirror trailing … or comma).'''
 
 MANGA_CONVENTIONS = '''MANGA CONVENTIONS:
-- Only bubble dialogue is in scope. Sound effects and lettering outside bubbles are not translated: without an image, return source unchanged + needs_review; if an image clearly shows blank/art/SFX, return empty vi + no_dialogue (keep visible ... and !?). Never infer no_dialogue without an image.
+- Only bubble dialogue is in scope. Sound effects and lettering outside bubbles are not translated: without an image, return source unchanged + needs_review; if an image clearly shows blank/art/SFX, return empty vi + no_dialogue (keep visible ... and !?). Never infer no_dialogue without an image. Spoken greetings in bubbles (チワッ/ちわっ/オッス/ウッス/らっしゃい/へい → Chào!/Mời vào!/Vâng!) are dialogue, never no_dialogue.
 - Keep punctuation patterns (!, ?, !?, …; ！？ → !?, full-width digits → ASCII; use … or 3 dots, never 4+). Do not use an em dash or en dash (— –) except where JP has ― or ──; trailing ー is lengthening (ơi~), hyphen is only for stutters/joins.
 - No kana/kanji in finished Vietnamese. Native Japanese proper nouns and terms kept untranslated (person names, place names, titles, set phrases) must use Hepburn romaji without macrons, spelled identically everywhere. For foreign names, loanwords, dishes, shops or specialist terms in katakana, restore their authentic source-language spelling or natural Vietnamese—never transliterate katakana loanwords into Japanese romaji.
 - Plain lettering only: no markdown, HTML, emoji, arrows, bullets, numbering, “Note:”, stage directions like (cười), or / | alternatives; parentheses only if in source. Keep ♡, ♪, ★ only when in source. Quote with “ ” (nested ‘ ’). No ALL-CAPS emphasis.'''

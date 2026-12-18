@@ -470,3 +470,251 @@ def lobe_candidates(rgb, candidate):
         if len(children) == 2:
             return children
     return []
+
+
+def _extract_local_mask(box, mask):
+    """Align a local (h, w) or full-page (H, W) binary mask to ``box``."""
+    x, y, w, h = int(round(box[0])), int(round(box[1])), max(1, int(round(box[2]))), max(1, int(round(box[3])))
+    arr = np.asarray(mask)
+    if arr.ndim == 3:
+        arr = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    if arr.ndim != 2 or arr.size == 0:
+        return None
+    mh, mw = arr.shape[:2]
+    if (mh, mw) == (h, w):
+        return (arr > 0).astype(np.uint8)
+    if x >= 0 and y >= 0 and y + h <= mh and x + w <= mw:
+        return (arr[y:y + h, x:x + w] > 0).astype(np.uint8)
+    resized = cv2.resize((arr > 0).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+    return (resized > 0).astype(np.uint8)
+
+
+def _contiguous_span(values, anchor, threshold):
+    """Return contiguous [lo, hi) around ``anchor`` where ``values >= threshold``."""
+    n = len(values)
+    if n == 0:
+        return 0, 0
+    idx = max(0, min(n - 1, int(anchor)))
+    if values[idx] < threshold:
+        above = np.flatnonzero(values >= threshold)
+        if not above.size:
+            return 0, n
+        idx = int(above[np.argmin(np.abs(above - idx))])
+    lo = idx
+    while lo > 0 and values[lo - 1] >= threshold:
+        lo -= 1
+    hi = idx + 1
+    while hi < n and values[hi] >= threshold:
+        hi += 1
+    return int(lo), int(hi)
+
+
+def trim_protrusion_mask(mask, *, open_radius=None):
+    """Strip narrow speech tails, pointers, and sharp starburst tips from a bubble mask.
+
+    Uses a distance-transform-calibrated elliptical opening and keeps the dominant
+    belly component containing the maximum inscribed disk center. Falls back safely
+    to the original mask if opening would erase a tiny or ultra-thin balloon.
+    """
+    inside = (np.asarray(mask) > 0).astype(np.uint8)
+    if inside.ndim != 2 or inside.size == 0:
+        return inside
+    total_px = int(cv2.countNonZero(inside))
+    h, w = inside.shape
+    if total_px < 16 or min(h, w) < 8:
+        return inside
+
+    dist = cv2.distanceTransform(inside, cv2.DIST_L2, 5)
+    r_max = float(dist.max())
+    if r_max < 2.5:
+        return inside
+
+    peak_ys, peak_xs = np.nonzero(dist >= r_max * 0.92)
+    cy_peak = int(round(float(np.mean(peak_ys)))) if peak_ys.size else h // 2
+    cx_peak = int(round(float(np.mean(peak_xs)))) if peak_xs.size else w // 2
+
+    if open_radius is None:
+        r_open = int(round(max(2.0, min(r_max * 0.42, min(w, h) * 0.22))))
+    else:
+        r_open = max(1, int(round(open_radius)))
+
+    if r_open < 2 or 2 * r_open + 1 >= min(h, w):
+        return inside
+
+    ksize = 2 * r_open + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    opened = cv2.morphologyEx(inside, cv2.MORPH_OPEN, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(opened, 8)
+    if count <= 1:
+        return inside
+
+    peak_label = int(labels[max(0, min(h - 1, cy_peak)), max(0, min(w - 1, cx_peak))])
+    if peak_label == 0:
+        peak_label = int(1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    core = (labels == peak_label).astype(np.uint8)
+    core_px = int(cv2.countNonZero(core))
+    if core_px < max(32, int(total_px * 0.18)):
+        return inside
+    return core
+
+
+def compute_usable_inner_box(
+    box,
+    mask=None,
+    *,
+    min_width_frac=0.45,
+    min_height_frac=0.45,
+    inset_ratio=None,
+):
+    """Compute the usable inner belly box ``[ux, uy, uw, uh]`` excluding tails and spikes.
+
+    Prevents narrow speech tails/pointers, neck connectors, and jagged starburst tips
+    from inflating the apparent text box width/height or pulling the optical center
+    away from the readable balloon belly.
+    """
+    x = int(round(float(box[0])))
+    y = int(round(float(box[1])))
+    w = max(1, int(round(float(box[2]))))
+    h = max(1, int(round(float(box[3]))))
+
+    def _fallback_inset():
+        ir = 0.08 if inset_ratio is None else max(0.0, min(0.30, float(inset_ratio)))
+        dx = min((w - 1) // 2, int(round(w * ir)))
+        dy = min((h - 1) // 2, int(round(h * ir)))
+        return [x + dx, y + dy, max(1, w - 2 * dx), max(1, h - 2 * dy)]
+
+    if mask is None:
+        return _fallback_inset()
+
+    inside = _extract_local_mask([x, y, w, h], mask)
+    if inside is None or int(cv2.countNonZero(inside)) < 16:
+        return _fallback_inset()
+
+    dist = cv2.distanceTransform(inside, cv2.DIST_L2, 5)
+    r_max = float(dist.max())
+    if r_max < 2.0:
+        return _fallback_inset()
+
+    peak_ys, peak_xs = np.nonzero(dist >= r_max * 0.92)
+    cy_peak = int(round(float(np.mean(peak_ys)))) if peak_ys.size else h // 2
+    cx_peak = int(round(float(np.mean(peak_xs)))) if peak_xs.size else w // 2
+
+    core = trim_protrusion_mask(inside)
+
+    row_w = np.count_nonzero(core, axis=1)
+    col_h = np.count_nonzero(core, axis=0)
+    peak_w = int(row_w.max()) if row_w.size else 0
+    peak_h = int(col_h.max()) if col_h.size else 0
+    if peak_w <= 0 or peak_h <= 0:
+        return _fallback_inset()
+
+    w_frac = max(0.20, min(0.85, float(min_width_frac)))
+    h_frac = max(0.20, min(0.85, float(min_height_frac)))
+
+    top, bottom = _contiguous_span(row_w, cy_peak, max(1.0, peak_w * w_frac))
+    left, right = _contiguous_span(col_h, cx_peak, max(1.0, peak_h * h_frac))
+
+    # Second pass restricted to the belly rows/cols to eliminate any orthogonal tail bias.
+    belly_col_h = np.count_nonzero(core[top:bottom, :], axis=0)
+    if belly_col_h.size and int(belly_col_h.max()) > 0:
+        left, right = _contiguous_span(belly_col_h, cx_peak, max(1.0, int(belly_col_h.max()) * h_frac))
+    belly_row_w = np.count_nonzero(core[:, left:right], axis=1)
+    if belly_row_w.size and int(belly_row_w.max()) > 0:
+        top, bottom = _contiguous_span(belly_row_w, cy_peak, max(1.0, int(belly_row_w.max()) * w_frac))
+
+    # Gently tighten if jagged starburst notches still intrude into the corners of the box.
+    min_dim_floor = max(4, int(round(r_max * 0.90)))
+    for _ in range(6):
+        uw, uh = right - left, bottom - top
+        if uw <= min_dim_floor or uh <= min_dim_floor:
+            break
+        box_fill = float(np.mean(inside[top:bottom, left:right]))
+        if box_fill >= 0.84:
+            break
+        sx = max(1, int(round(uw * 0.04)))
+        sy = max(1, int(round(uh * 0.04)))
+        if uw - 2 * sx < min_dim_floor or uh - 2 * sy < min_dim_floor:
+            break
+        left += sx
+        right -= sx
+        top += sy
+        bottom -= sy
+
+    if inset_ratio is not None:
+        ir = max(0.0, min(0.25, float(inset_ratio)))
+        if ir > 0.0:
+            uw, uh = right - left, bottom - top
+            dx = min(max(0, (uw - 4) // 2), int(round(uw * ir)))
+            dy = min(max(0, (uh - 4) // 2), int(round(uh * ir)))
+            left += dx
+            right -= dx
+            top += dy
+            bottom -= dy
+
+    left = max(0, min(w - 1, int(left)))
+    top = max(0, min(h - 1, int(top)))
+    right = max(left + 1, min(w, int(right)))
+    bottom = max(top + 1, min(h, int(bottom)))
+    return [x + left, y + top, right - left, bottom - top]
+
+
+def analyze_bubble_geometry(
+    box,
+    mask=None,
+    *,
+    has_border=True,
+    lobe_count=1,
+    text_len=0,
+):
+    """Compute safe-belly inner box, contour metrics, and bubble archetype classification."""
+    from . import engine_learning
+
+    x = int(round(float(box[0])))
+    y = int(round(float(box[1])))
+    w = max(1, int(round(float(box[2]))))
+    h = max(1, int(round(float(box[3]))))
+    usable = compute_usable_inner_box([x, y, w, h], mask)
+
+    mask_fill_ratio = None
+    circularity = None
+    jaggedness = None
+    tail_trimmed_ratio = round(1.0 - (usable[2] * usable[3]) / max(1.0, float(w * h)), 4)
+
+    if mask is not None:
+        inside = _extract_local_mask([x, y, w, h], mask)
+        if inside is not None and int(cv2.countNonZero(inside)) >= 16:
+            area = float(cv2.countNonZero(inside))
+            mask_fill_ratio = round(area / max(1.0, float(w * h)), 4)
+            contours, _ = cv2.findContours(inside, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                cnt = max(contours, key=cv2.contourArea)
+                perim = float(cv2.arcLength(cnt, True))
+                if perim > 1e-6:
+                    circularity = round(min(1.0, (4.0 * np.pi * area) / (perim * perim)), 4)
+                    hull = cv2.convexHull(cnt)
+                    hull_perim = float(cv2.arcLength(hull, True))
+                    hull_area = abs(float(cv2.contourArea(hull)))
+                    perim_excess = max(0.0, (perim / max(1e-6, hull_perim)) - 1.0)
+                    solidity_loss = max(0.0, 1.0 - (area / max(1e-6, hull_area)))
+                    jaggedness = round(min(1.0, 0.7 * perim_excess + 0.6 * solidity_loss), 4)
+
+    archetype = engine_learning.classify_bubble_archetype(
+        [x, y, w, h],
+        mask_fill_ratio=mask_fill_ratio,
+        aspect_ratio=h / float(w),
+        circularity=circularity,
+        jaggedness=jaggedness,
+        lobe_count=lobe_count,
+        has_border=has_border,
+        text_len=text_len,
+    )
+    return {
+        'box': [x, y, w, h],
+        'usable_box': usable,
+        'belly_center': [round(usable[0] + usable[2] / 2.0, 2), round(usable[1] + usable[3] / 2.0, 2)],
+        'tail_trimmed_ratio': tail_trimmed_ratio,
+        'mask_fill_ratio': mask_fill_ratio,
+        'circularity': circularity,
+        'jaggedness': jaggedness,
+        'archetype': archetype,
+    }

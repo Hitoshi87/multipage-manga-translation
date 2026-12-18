@@ -159,10 +159,12 @@ def _pick(base, alternatives, review):
     return best
 
 
-def _call_read(read, image, *, cancel=None, token_costs=None, stats=None):
+def _call_read(read, image, *, cancel=None, token_costs=None, stats=None, skip_blank=False):
     kwargs = {'cancel': cancel}
     if token_costs is not None:
         kwargs['token_costs'] = token_costs
+    if skip_blank and getattr(read, '__module__', '') == 'manga_ai.baberu_ocr':
+        kwargs['skip_blank'] = True
     if stats is not None:
         import inspect
         try:
@@ -174,12 +176,12 @@ def _call_read(read, image, *, cancel=None, token_costs=None, stats=None):
     return read(image, **kwargs)
 
 
-def read_region(raw, manifest, region, read, cancel=None, *, names=(), stats_out=None):
+def read_region(raw, manifest, region, read, cancel=None, *, names=(), stats_out=None, skip_blank=False):
     crop = ocr_input(raw, manifest, region)
     target = _target(manifest, region)
     body = target or _target(manifest, region, include_body=True)
     if not body:
-        value = _call_read(read, crop, cancel=cancel, stats=stats_out).strip()
+        value = _call_read(read, crop, cancel=cancel, stats=stats_out, skip_blank=skip_blank).strip()
         if (manifest.get('koharu_highres') and region.get('ocr_status')=='unconfirmed'
                 and 'jpn' in manifest.get('lang','') and not region.get('auto_clean')):
             sign = ocr_print.check_roman_sign(crop, value, cancel)
@@ -191,7 +193,7 @@ def read_region(raw, manifest, region, read, cancel=None, *, names=(), stats_out
 
     def score(image, kind):
         costs = []
-        value = _call_read(read, image, token_costs=costs, cancel=cancel, stats=stats_out if kind == 'base' else None).strip()
+        value = _call_read(read, image, token_costs=costs, cancel=cancel, stats=stats_out if kind == 'base' else None, skip_blank=skip_blank).strip()
         if kind == 'base':
             base_costs.extend(costs)
         return value, float(np.mean(costs)) if costs else 100., kind

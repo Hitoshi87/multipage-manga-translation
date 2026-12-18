@@ -63,6 +63,374 @@ def _call_read(read_fn, image, *, cancel=None, stats=None) -> str:
     return (read_fn(image, **kwargs) or '').strip()
 
 
+def strip_border_stroke_intrusions(
+    rgb: np.ndarray,
+    *,
+    paper_level: int = 200,
+    dark_threshold: int = 175,
+    return_meta: bool = False,
+):
+    """Remove dark bubble-outline rings, arcs, frames, or spikes touching crop edges.
+
+    Preserves 100% of interior connected components (including small katakana/punctuation
+    like ``チワッ``, ``？！``, ``…``, dakuten/handakuten) and protects interior-aligned
+    single characters that merely graze a crop edge. Never alters dark/inverted crops.
+    """
+    meta = {
+        'changed': False,
+        'removed_components': 0,
+        'removed_pixels': 0,
+        'preserved_interior_components': 0,
+    }
+    if rgb is None or rgb.ndim != 3:
+        return (rgb, meta) if return_meta else rgb
+    h, w = rgb.shape[:2]
+    if min(h, w) < 16:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    paper_mask = gray >= paper_level
+    if float(np.median(gray)) < 145.0 or float(np.mean(paper_mask)) < 0.30:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    dark = (gray < dark_threshold).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if num_labels <= 1:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    interior_labels: list[int] = []
+    border_labels: list[int] = []
+    interior_px = 0
+    for lbl in range(1, num_labels):
+        cx0 = int(stats[lbl, cv2.CC_STAT_LEFT])
+        cy0 = int(stats[lbl, cv2.CC_STAT_TOP])
+        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if cx0 > 0 and cy0 > 0 and cx0 + cw < w and cy0 + ch < h:
+            interior_labels.append(lbl)
+            interior_px += area
+        else:
+            border_labels.append(lbl)
+
+    meta['preserved_interior_components'] = len(interior_labels)
+    if not border_labels or interior_px < 6:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    interior_mask = np.isin(labels, interior_labels)
+    iy, ix = np.nonzero(interior_mask)
+    ix0, ix1 = int(ix.min()), int(ix.max()) + 1
+    iy0, iy1 = int(iy.min()), int(iy.max()) + 1
+
+    rim_w = max(3, min(18, int(round(0.16 * min(w, h)))))
+    rim_mask = np.zeros((h, w), dtype=bool)
+    rim_mask[:rim_w, :] = True
+    rim_mask[h - rim_w:, :] = True
+    rim_mask[:, :rim_w] = True
+    rim_mask[:, w - rim_w:] = True
+
+    edge_mask = np.zeros((h, w), dtype=bool)
+    edge_mask[0, :] = True
+    edge_mask[-1, :] = True
+    edge_mask[:, 0] = True
+    edge_mask[:, -1] = True
+
+    remove_mask = np.zeros((h, w), dtype=bool)
+    removed_comps = 0
+    for lbl in border_labels:
+        cx0 = int(stats[lbl, cv2.CC_STAT_LEFT])
+        cy0 = int(stats[lbl, cv2.CC_STAT_TOP])
+        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+
+        touches_l = cx0 == 0
+        touches_r = (cx0 + cw) == w
+        touches_t = cy0 == 0
+        touches_b = (cy0 + ch) == h
+        edges_touched = int(touches_l) + int(touches_r) + int(touches_t) + int(touches_b)
+
+        comp = labels == lbl
+        edge_px = int(np.count_nonzero(comp & edge_mask))
+        rim_frac = float(np.count_nonzero(comp & rim_mask)) / max(1, area)
+        fill_density = float(area) / max(1, cw * ch)
+
+        is_enclosing_ring = edges_touched >= 2 and fill_density < 0.42 and max(cw, ch) >= 0.55 * min(w, h)
+        is_corner_arc = edges_touched >= 2 and rim_frac >= 0.65
+        is_edge_frame = (
+            (cw >= 0.50 * w and ch <= max(10, int(0.16 * h)))
+            or (ch >= 0.50 * h and cw <= max(10, int(0.16 * w)))
+        )
+        is_side_arc = (
+            edges_touched == 1
+            and rim_frac >= 0.72
+            and (
+                ((touches_l or touches_r) and ch >= 0.38 * h and cw <= max(14, int(0.25 * w)))
+                or ((touches_t or touches_b) and cw >= 0.38 * w and ch <= max(14, int(0.25 * h)))
+            )
+        )
+
+        # Protect compact interior-aligned glyphs that lightly graze a single crop edge.
+        aligned_glyph_grazing = False
+        if edges_touched == 1 and cw < 0.42 * w and ch < 0.42 * h and edge_px < 0.45 * max(cw, ch):
+            if (touches_t or touches_b) and cx0 < ix1 and (cx0 + cw) > ix0:
+                aligned_glyph_grazing = True
+            elif (touches_l or touches_r) and cy0 < iy1 and (cy0 + ch) > iy0:
+                aligned_glyph_grazing = True
+
+        is_edge_tooth = (
+            edges_touched == 1
+            and not aligned_glyph_grazing
+            and rim_frac >= 0.72
+            and edge_px >= 3
+            and area <= 0.25 * w * h
+        )
+
+        if is_enclosing_ring or is_corner_arc or is_edge_frame or is_side_arc or is_edge_tooth:
+            remove_mask |= comp
+            removed_comps += 1
+
+    removed_px = int(np.count_nonzero(remove_mask))
+    if removed_px == 0:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    # Also erase the 1px anti-aliased fringe of stripped border strokes without touching interior ink.
+    halo = (cv2.dilate(remove_mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (gray < paper_level) & (~interior_mask)
+    paint_mask = remove_mask | halo
+    paper_rgb = np.median(rgb[paper_mask], axis=0).astype(np.uint8) if np.any(paper_mask) else np.array([255, 255, 255], np.uint8)
+    cleaned = rgb.copy()
+    cleaned[paint_mask] = paper_rgb
+
+    meta['changed'] = True
+    meta['removed_components'] = removed_comps
+    meta['removed_pixels'] = int(np.count_nonzero(paint_mask))
+    return (cleaned, meta) if return_meta else cleaned
+
+
+def make_border_stripped(rgb: np.ndarray, *, paper_level: int = 200) -> np.ndarray | None:
+    """Return a border-stroke-stripped crop only when dark edge intrusions were removed."""
+    cleaned, meta = strip_border_stroke_intrusions(rgb, paper_level=paper_level, return_meta=True)
+    if not meta['changed'] or meta['removed_pixels'] < 12:
+        return None
+    return cleaned
+
+
+def suppress_vertical_furigana_noise(
+    rgb: np.ndarray,
+    *,
+    paper_level: int = 200,
+    dark_threshold: int = 175,
+    return_meta: bool = False,
+):
+    """Suppress narrow high-frequency vertical furigana (ruby) side-columns beside main kanji.
+
+    Only masks narrow ruby bands immediately to the right of a dominant vertical main text
+    column when width ratio, vertical overlap, ink share, and stacked small-glyph cluster
+    structure all confirm ruby noise. Falls back safely (returns unchanged copy) whenever
+    uncertain or when ellipsis/punctuation/regular multi-column text could be affected.
+    """
+    meta = {
+        'changed': False,
+        'suppressed_columns': [],
+        'main_columns': [],
+        'removed_pixels': 0,
+    }
+    if rgb is None or rgb.ndim != 3:
+        return (rgb, meta) if return_meta else rgb
+    h, w = rgb.shape[:2]
+    if min(h, w) < 24:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    paper_mask = gray >= paper_level
+    if float(np.median(gray)) < 145.0 or float(np.mean(paper_mask)) < 0.30:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    # Use border-stripped view solely for clean column projection so outer rings do not skew bands.
+    proj_rgb = strip_border_stroke_intrusions(rgb, paper_level=paper_level, dark_threshold=dark_threshold)
+    proj_gray = cv2.cvtColor(proj_rgb, cv2.COLOR_RGB2GRAY)
+    if not _is_likely_vertical_text(proj_gray):
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    ink = proj_gray < dark_threshold
+    total_ink = int(np.count_nonzero(ink))
+    if total_ink < 80:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    col_ink = np.count_nonzero(ink, axis=0)
+    nz_cols = np.flatnonzero(col_ink > 0)
+    if not nz_cols.size:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    # Split into contiguous x-runs
+    splits = np.flatnonzero(np.diff(nz_cols) > 1) + 1
+    raw_runs = np.split(nz_cols, splits)
+
+    def _band_info(x0: int, x1: int) -> dict:
+        sub = ink[:, x0:x1]
+        ys = np.flatnonzero(np.any(sub, axis=1))
+        y0 = int(ys[0]) if ys.size else 0
+        y1 = int(ys[-1]) + 1 if ys.size else 0
+        return {
+            'x0': int(x0),
+            'x1': int(x1),
+            'w': int(x1 - x0),
+            'y0': y0,
+            'y1': y1,
+            'h': int(max(0, y1 - y0)),
+            'ink': int(np.count_nonzero(sub)),
+        }
+
+    bands = [_band_info(int(r[0]), int(r[-1]) + 1) for r in raw_runs if len(r) > 0]
+    if len(bands) < 2:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    # Merge tiny 1-2px intra-kanji radical splits ONLY when both halves are comparable width
+    # (never merging a narrow ruby column into its adjacent wide main column).
+    merged: list[dict] = [bands[0]]
+    for b in bands[1:]:
+        prev = merged[-1]
+        gap = b['x0'] - prev['x1']
+        if gap <= 2 and min(prev['w'], b['w']) > 0.55 * max(prev['w'], b['w']):
+            merged[-1] = _band_info(prev['x0'], b['x1'])
+        else:
+            merged.append(b)
+    bands = merged
+    if len(bands) < 2:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    max_bw = max(b['w'] for b in bands)
+    max_bink = max(b['ink'] for b in bands)
+    if max_bw < 12:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    main_indices = [
+        idx for idx, b in enumerate(bands)
+        if b['w'] >= max(12, int(round(0.55 * max_bw)))
+        and b['ink'] >= max(50, int(round(0.22 * max_bink)))
+        and b['h'] >= max(16, int(round(0.22 * h)))
+    ]
+    if not main_indices:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    meta['main_columns'] = [[bands[i]['x0'], bands[i]['x1']] for i in main_indices]
+    main_set = set(main_indices)
+    ruby_bands: list[dict] = []
+
+    for idx in main_indices:
+        host = bands[idx]
+        cand_idx = idx + 1
+        if cand_idx >= len(bands) or cand_idx in main_set:
+            continue
+        cand = bands[cand_idx]
+        gap = cand['x0'] - host['x1']
+        if gap < 1 or gap > max(14, int(round(0.65 * host['w']))):
+            continue
+        if cand['w'] < 3 or cand['w'] > max(15, int(round(0.52 * host['w']))) or (cand['w'] / float(host['w'])) > 0.52:
+            continue
+        if cand['ink'] < 12 or cand['ink'] > int(round(0.45 * host['ink'])):
+            continue
+
+        # Must sit alongside the host main column vertically
+        ov = max(0, min(cand['y1'], host['y1']) - max(cand['y0'], host['y0']))
+        if ov / float(max(1, cand['h'])) < 0.55:
+            continue
+
+        # If another main column exists to the right, ruby should hug the left host
+        next_mains = [m for m in main_indices if m > cand_idx]
+        if next_mains:
+            right_gap = bands[next_mains[0]]['x0'] - cand['x1']
+            if gap > right_gap * 1.25:
+                continue
+
+        # Verify stacked high-frequency small ruby glyph clusters (never a single bar or ellipsis dots)
+        sub = ink[cand['y0']:cand['y1'], cand['x0']:cand['x1']]
+        row_has = np.flatnonzero(np.any(sub, axis=1))
+        if not row_has.size:
+            continue
+        c_splits = np.flatnonzero(np.diff(row_has) > 1) + 1
+        clusters = np.split(row_has, c_splits)
+        if len(clusters) < 2:
+            continue
+
+        chs = [int(c[-1] - c[0] + 1) for c in clusters]
+        med_ch = sorted(chs)[len(chs) // 2]
+        max_ch = max(chs)
+        if med_ch > max(14.0, 0.65 * host['w']) or max_ch > max(20.0, 0.95 * host['w']):
+            continue
+
+        # Protect uniform tiny ellipsis dots ('…')
+        if cand['w'] <= 5 and max_ch <= 5:
+            gaps_y = [int(clusters[k + 1][0] - clusters[k][-1] - 1) for k in range(len(clusters) - 1)]
+            if gaps_y and min(gaps_y) >= max(2, int(round(1.6 * max(1, med_ch)))):
+                continue
+
+        if len(clusters) == 2 and (max_ch > 0.60 * host['w'] or cand['w'] > 0.48 * host['w']):
+            continue
+
+        ruby_bands.append(cand)
+
+    if not ruby_bands:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    total_ruby_ink = sum(b['ink'] for b in ruby_bands)
+    if total_ruby_ink > int(round(0.35 * total_ink)):
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    # Mask only pixels inside the ruby band bboxes (strictly excluding main columns)
+    main_col_mask = np.zeros((h, w), dtype=bool)
+    for i in main_indices:
+        mb = bands[i]
+        main_col_mask[mb['y0']:mb['y1'], mb['x0']:mb['x1']] = True
+
+    ruby_mask = np.zeros((h, w), dtype=bool)
+    for rb in ruby_bands:
+        x0 = max(0, rb['x0'] - 1)
+        x1 = min(w, rb['x1'] + 1)
+        y0 = max(0, rb['y0'] - 1)
+        y1 = min(h, rb['y1'] + 1)
+        box_mask = np.zeros((h, w), dtype=bool)
+        box_mask[y0:y1, x0:x1] = True
+        ruby_mask |= box_mask & (gray < paper_level) & (~main_col_mask)
+
+    removed_px = int(np.count_nonzero(ruby_mask))
+    if removed_px == 0:
+        out = rgb.copy()
+        return (out, meta) if return_meta else out
+
+    paper_rgb = np.median(rgb[paper_mask], axis=0).astype(np.uint8) if np.any(paper_mask) else np.array([255, 255, 255], np.uint8)
+    cleaned = rgb.copy()
+    cleaned[ruby_mask] = paper_rgb
+    meta['changed'] = True
+    meta['suppressed_columns'] = [[rb['x0'], rb['x1'], rb['y0'], rb['y1']] for rb in ruby_bands]
+    meta['removed_pixels'] = removed_px
+    return (cleaned, meta) if return_meta else cleaned
+
+
+def make_furigana_suppressed(rgb: np.ndarray, *, paper_level: int = 200) -> np.ndarray | None:
+    """Return a furigana-suppressed crop only when a confident vertical ruby column was removed."""
+    cleaned, meta = suppress_vertical_furigana_noise(rgb, paper_level=paper_level, return_meta=True)
+    if not meta['changed'] or meta['removed_pixels'] < 12:
+        return None
+    return cleaned
+
+
 def make_inner_paper_trim(rgb: np.ndarray, region: dict | None = None, *, paper_level: int = 200) -> np.ndarray | None:
     """Mask out pixels outside the balloon's white paper and tightly trim around enclosed text ink.
 
@@ -440,8 +808,29 @@ def read_adaptive(
         sc_t = _score_candidate(txt_t, st_t, lexicon=lexicon, confusions=confusions, names=names)
         candidates.append(('inner_trim', txt_t, st_t, sc_t))
 
-    # Best clean image for splitting strategies
+    # Best clean image for splitting & furigana strategies
     work_img = trimmed if trimmed is not None else crop
+
+    # 1b) Tight-crop border-stroke intrusion stripping when inner_trim didn't apply or uncertainty remains
+    best_after_trim_cost = min(float(c[2].get('max_cost', 9.9)) for c in candidates)
+    if trimmed is None or raw_bad or best_after_trim_cost >= max(0.55, retry_thr):
+        b_stripped = make_border_stripped(crop, paper_level=paper_level)
+        if b_stripped is not None:
+            st_b: dict = {}
+            txt_b = _call_read(read_fn, b_stripped, cancel=cancel, stats=st_b)
+            sc_b = _score_candidate(txt_b, st_b, lexicon=lexicon, confusions=confusions, names=names)
+            candidates.append(('border_strip', txt_b, st_b, sc_b))
+            if trimmed is None:
+                work_img = b_stripped
+
+    # 1c) Vertical furigana side-column suppression when a confident ruby column sits beside main kanji
+    if vertical:
+        f_clean = make_furigana_suppressed(work_img, paper_level=paper_level)
+        if f_clean is not None:
+            st_f: dict = {}
+            txt_f = _call_read(read_fn, f_clean, cancel=cancel, stats=st_f)
+            sc_f = _score_candidate(txt_f, st_f, lexicon=lexicon, confusions=confusions, names=names)
+            candidates.append(('furigana_suppress', txt_f, st_f, sc_f))
 
     # 2) Column split for dense vertical balloons (require >=18 chars unless raw was broken
     #    to avoid reordering short horizontal/2-word lines)
@@ -485,17 +874,30 @@ def read_adaptive(
             continue
         # Never allow a non-bad raw reading to lose >30% of characters or diverge wildly unless raw was broken
         if not raw_bad and raw_letters:
-            if clen < len(raw_letters) * 0.72:
+            cand_letters = _letters(ctxt)
+            min_len_ratio = 0.72
+            if cname == 'furigana_suppress' and float(cst.get('mean_cost', 1.0)) < mean_cost * 0.75:
+                # Suppressing interleaved vertical furigana legitimately drops spurious ruby kana
+                # while preserving the dominant kanji tokens and sharply lowering decoder cost.
+                raw_kanji = set(_KANJI_RE.findall(raw_letters))
+                cand_kanji = set(_KANJI_RE.findall(cand_letters))
+                if (not raw_kanji) or len(raw_kanji & cand_kanji) >= max(1, int(len(raw_kanji) * 0.75)):
+                    min_len_ratio = 0.45
+            if clen < len(raw_letters) * min_len_ratio:
                 continue
             if clen > len(raw_letters) * 1.45 and max_cost < 1.0:
                 continue
-            sim = SequenceMatcher(None, raw_letters, _letters(ctxt), autojunk=False).ratio()
+            sim = SequenceMatcher(None, raw_letters, cand_letters, autojunk=False).ratio()
             # inner_trim can legitimately drop invented border prefixes or fix 1-2 short chars
             min_sim = 0.45 if (max_cost >= 1.2 or len(raw_letters) <= 6) else 0.62
             if sim < min_sim:
                 continue
             # split_cols must improve clearly to guard against column-order errors
-            margin = 0.05 if cname in ('split_cols', 'split_cols3') else (0.015 if cname == 'inner_trim' else 0.03)
+            margin = (
+                0.05 if cname in ('split_cols', 'split_cols3')
+                else (0.015 if cname == 'inner_trim'
+                      else (0.02 if cname in ('border_strip', 'furigana_suppress') else 0.03))
+            )
         else:
             margin = 0.0
         if cscore + margin < best[3]:

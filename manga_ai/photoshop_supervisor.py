@@ -321,6 +321,17 @@ def wait_for_auth_repair(job, directory, state, status_path, before, *, sleep=ti
     raise RuntimeError('Chờ xử lý lỗi API quá 12 giờ; checkpoint vẫn được giữ.')
 
 
+def _next_batches_per_attempt(batch_size, peak, recycle_rss_limit, min_free, swap_pressure):
+    """Allow 2 consecutive batches per Photoshop launch when memory has clear headroom."""
+    if swap_pressure or peak <= 0 or min_free is None:
+        return 1
+    if batch_size == 4 and peak < recycle_rss_limit and min_free >= RECYCLE_FREE_PERCENT:
+        return 2
+    if batch_size == 2 and peak < int(recycle_rss_limit * 0.60) and min_free >= 40:
+        return 2
+    return 1
+
+
 def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
     job_path = Path(job_path).resolve()
     job = read_json(job_path)
@@ -493,9 +504,9 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             else:
                 low_memory_batches = 0
             # A live pressure marker can still stop a longer attempt at a page checkpoint.
-            state['batches_per_attempt'] = (2 if not swap_pressure and state['batch_size'] == 4 and
-                                            0 < peak < recycle_rss_limit and
-                                            min_free is not None and min_free >= RECYCLE_FREE_PERCENT else 1)
+            state['batches_per_attempt'] = _next_batches_per_attempt(
+                state['batch_size'], peak, recycle_rss_limit, min_free, swap_pressure
+            )
             state.update(state='restarting')
             write_json(status_path, state)
             recycle_started = time.monotonic()

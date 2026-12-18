@@ -552,7 +552,7 @@ var MTA = (function () {
         // Text stays optically centred: shrink the size before moving it far.
         for(b=0;b<shiftOrder.length;b++)shifts.push(shiftOrder[b]*stepY);
         var singlePara=paragraphs.length===1;
-        var wrapPrep=o._wrapPrep||prepareWrapContext(paragraphs,o.sourceParagraphs);
+        var wrapPrep=o._wrapPrep||prepareWrapContext(paragraphs,o.sourceParagraphs,!!o.emergencySplit);
         // One text layer has one centre axis. Lines are wrapped to each row's free
         // width, then the axis is the point nearest the shape centre that keeps
         // every line inside its own row (notched/offset bubbles may need it moved).
@@ -560,13 +560,15 @@ var MTA = (function () {
             // Optical centring: centre the cap-height core (x-height..baseline of
             // the first and last line), not the full ink box with accents/descenders.
             var rh=refRatio*size, lead=size*o.leading, acc=(o.accRatio!==undefined?o.accRatio:refRatio*.78)*size, cap=(o.capRatio!==undefined?o.capRatio:refRatio*.56)*size;
-            var top0=cy0+dy-acc-(n-1)*lead/2+cap/2, pad=Math.min(Math.max(2,size*.12),Math.max(2,maxWidth*.04)), spans=[], widths=[], sum=0, row;
+            var top0=cy0+dy-acc-(n-1)*lead/2+cap/2;
+            var pad=o.compactPad?Math.min(Math.max(1,size*.05),Math.max(1,maxWidth*.02)):Math.min(Math.max(2,size*.12),Math.max(2,maxWidth*.04));
+            var spans=[], widths=[], sum=0, row;
             for(row=0;row<n;row++){
                 var sp=span(top0+row*lead,top0+row*lead+rh);
                 if(!sp||sp[1]-sp[0]-2*pad<=0)return null;
                 spans.push(sp);widths.push(sp[1]-sp[0]-2*pad);sum+=widths[row];
             }
-            var wrapped=wrapScored(paragraphs,widths,function(t){return t?unitWidth(t)*size:0;},o.sourceParagraphs,wrapPrep);
+            var wrapped=wrapScored(paragraphs,widths,function(t){return t?unitWidth(t)*size:0;},o.sourceParagraphs,wrapPrep,!!o.emergencySplit);
             if(!wrapped)return null;
             var lines=wrapped.lines;
             var used=0,lo=-Infinity,hi=Infinity,lineWidths=[];
@@ -582,15 +584,28 @@ var MTA = (function () {
             if(singlePara && lineWidths.length>=3){
                 var maxLw=1,li2;
                 for(li2=0;li2<lineWidths.length;li2++)if(lineWidths[li2]>maxLw)maxLw=lineWidths[li2];
-                var pinch=0,midMax=0;
+                var pinch=0,midMax=0,midSum=0,midBandMax=0;
                 for(li2=1;li2<lineWidths.length-1;li2++){
                     var lwI=lineWidths[li2];
+                    midSum+=lwI;
                     if(lwI>midMax)midMax=lwI;
+                    if(widths[li2]>midBandMax)midBandMax=widths[li2];
                     var nb=Math.min(lineWidths[li2-1],lineWidths[li2+1]);
                     if(lwI<nb)pinch+=(nb-lwI)/maxLw;
                 }
                 var bulge=(Math.max(0,lineWidths[0]-midMax*1.05)+Math.max(0,lineWidths[lineWidths.length-1]-midMax*1.05))/maxLw;
                 sil=.85*pinch+.55*bulge;
+                var capBandAvg=0.5*(widths[0]+widths[widths.length-1]);
+                if(pinch===0 && bulge===0 && midBandMax>capBandAvg*1.04){
+                    var midAvg=midSum/(lineWidths.length-2);
+                    var capAvg=0.5*(lineWidths[0]+lineWidths[lineWidths.length-1]);
+                    if(midAvg>capAvg && lineWidths[0]<=midMax && lineWidths[lineWidths.length-1]<=midMax &&
+                       lineWidths[0]>=midMax*0.42 && lineWidths[lineWidths.length-1]>=midMax*0.42){
+                        var bellyDiff=Math.min(0.30,(midAvg-capAvg)/maxLw);
+                        var capSym=1.0-Math.min(0.5,Math.abs(lineWidths[0]-lineWidths[lineWidths.length-1])/maxLw);
+                        sil-=0.22*bellyDiff*capSym;
+                    }
+                }
             }
             var fillValue=used*rh/Math.max(1,area);
             // Prefer more lines (and so a fuller balloon) when the text would otherwise swim in white.
@@ -615,7 +630,13 @@ var MTA = (function () {
             }
             return null;
         }
-        var best=feasible(o.min);if(!best)return null;
+        var best=feasible(o.min);
+        if(!best){
+            if(!o._microTried && o.microRescue!==false && o.sizePolicy!=='fixed' && isMicroBubbleEligible(shape,paragraphs)){
+                return planMicroBubbleFit(shape,paragraphs,unitWidth,refRatio,o);
+            }
+            return null;
+        }
         var top=feasible(o.max);
         if(top)best=top;
         else{
@@ -639,12 +660,71 @@ var MTA = (function () {
         }
         return best;
     }
+    var SAFE_MICRO_LEADING_FLOOR=1.12;
+    function isMicroBubbleEligible(shape,paragraphs){
+        var bw=shape.box[2],bh=shape.box[3],minor=Math.min(bw,bh);
+        if(minor<75)return true;
+        if(minor>=100)return false;
+        var wordCount=0,maxWlen=0,i,j,trimmed,ws;
+        for(i=0;i<paragraphs.length;i++){
+            trimmed=String(paragraphs[i]||'').replace(/^\s+|\s+$/g,'');
+            if(!trimmed)continue;
+            ws=trimmed.split(/\s+/);
+            for(j=0;j<ws.length;j++){
+                wordCount++;
+                if(ws[j].length>maxWlen)maxWlen=ws[j].length;
+            }
+        }
+        return wordCount>=1 && wordCount<=3 && maxWlen<=16;
+    }
+    function hasEmergencySplittableTokens(paragraphs){
+        for(var i=0;i<paragraphs.length;i++){
+            var nTok=tokenizeParagraph(paragraphs[i],false);
+            var eTok=tokenizeParagraph(paragraphs[i],true);
+            if(eTok.ws.length>nTok.ws.length)return true;
+        }
+        return false;
+    }
+    function planMicroBubbleFit(shape,paragraphs,unitWidth,refRatio,o){
+        var baseCfg={},k;for(k in o)baseCfg[k]=o[k];baseCfg._microTried=true;
+        var normal=planLayout(shape,paragraphs,unitWidth,refRatio,baseCfg);
+        if(normal)return normal;
+        if(o.sizePolicy==='fixed')return null;
+        var origLead=Number(o.leading);
+        var safeBaseLead=Math.max(SAFE_MICRO_LEADING_FLOOR,origLead);
+        var leadSteps=[safeBaseLead];
+        if(safeBaseLead>1.18)leadSteps.push(1.18);
+        if(safeBaseLead>SAFE_MICRO_LEADING_FLOOR)leadSteps.push(SAFE_MICRO_LEADING_FLOOR);
+        var canSplit=hasEmergencySplittableTokens(paragraphs),attempts=[],idx,ld,name;
+        for(idx=0;idx<leadSteps.length;idx++){
+            ld=leadSteps[idx];
+            name=idx===0?'compact_pad':(ld>SAFE_MICRO_LEADING_FLOOR?'compact_pad_leading_mid':'compact_pad_leading');
+            attempts.push({strategy:name,leading:ld,useSplit:false});
+        }
+        if(canSplit){
+            attempts.push({strategy:'emergency_split',leading:safeBaseLead,useSplit:true});
+            if(safeBaseLead>SAFE_MICRO_LEADING_FLOOR)attempts.push({strategy:'compact_full',leading:SAFE_MICRO_LEADING_FLOOR,useSplit:true});
+        }
+        for(idx=0;idx<attempts.length;idx++){
+            var att=attempts[idx],rcfg={};
+            for(k in o)rcfg[k]=o[k];
+            rcfg.leading=att.leading;rcfg.compactPad=true;rcfg.emergencySplit=att.useSplit;rcfg._microTried=true;
+            delete rcfg._wrapPrep;delete rcfg._candidateMemo;
+            var res=planLayout(shape,paragraphs,unitWidth,refRatio,rcfg);
+            if(res){
+                var out={};for(k in res)out[k]=res[k];
+                out.microRescue=true;out.rescueStrategy=att.strategy;out.leadingRatio=att.leading;
+                return out;
+            }
+        }
+        return null;
+    }
     // Shared ranking for automatic placement and the review proposal list.
     // Lower is better: readable breaks, ink fill and optical centring from the
     // planner, plus a size-loss penalty so shrinking is not a free improvement.
     function layoutCandidates(shape,paragraphs,unitWidth,refRatio,o){
         var cfg={},k,i;for(k in o)cfg[k]=o[k];cfg.autoLayout=false;
-        cfg._wrapPrep=o._wrapPrep||prepareWrapContext(paragraphs,o.sourceParagraphs);
+        cfg._wrapPrep=o._wrapPrep||prepareWrapContext(paragraphs,o.sourceParagraphs,!!o.emergencySplit);
         cfg._candidateMemo={};
         var base=planLayout(shape,paragraphs,unitWidth,refRatio,cfg);
         if(!base)return [];
@@ -1438,7 +1518,7 @@ var MTA = (function () {
         });
         return files;
     }
-    // The user's automatic roles follow balloon geometry, not punctuation.
+    // Automatic roles prioritize explicit bubble geometry and fall back to text cues when shape is ambiguous.
     function suggestTextRole(region, translation) {
         if (region.bubble_font_style === 'dialogue' || region.bubble_font_style === 'box' || region.bubble_font_style === 'shout') return region.bubble_font_style;
         if (region.detector === 'comic_text_ai') return 'dialogue';
@@ -1449,6 +1529,11 @@ var MTA = (function () {
                 area += p[i][0] * next[1] - next[0] * p[i][1];
             }
             if (Math.abs(area) / 2 / (b[2] * b[3]) >= 0.90) return 'box';
+        }
+        var t = typeof translation === 'string' ? translation.replace(/^\s+|\s+$/g, '') : '';
+        if (t) {
+            if (/^(?:MENU\b\.?\s*\d*|\[.+\]|\u3010.+\u3011)/i.test(t)) return 'box';
+            if (/(?:!!+|\?!|!\?|\uff01\uff1f|\uff1f\uff01|\uff01\uff01)/.test(t)) return 'shout';
         }
         return 'dialogue';
     }
@@ -1482,6 +1567,8 @@ var MTA = (function () {
     // (app/core/vi_words.py, commit 3f75b9b), Copyright (c) 2026 surinatheworld.
     var SEMANTIC_WEIGHTS={clause:0.15,func:0.50,compound:0.60,name:0.60,numUnit:0.60,particle:0.65,qualityScale:0.80};
     var HYPHEN_SPLIT=/^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[\u2013\u2014-])([A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[^\s\u2013\u2014-]*)$|^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,})([\u2013\u2014-]{2,}[.!?\u2026\u201d\u2019)]*)$/;
+    var EMERGENCY_SEP_SPLIT=/^([^\s\u2013\u2014\/-]*[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]+[\u2013\u2014\/-])([A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff].*)$/;
+    var EMERGENCY_PUNCT_SPLIT=/^([^\s]*[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff](?:[,;:\u2026]+|\.{2,}|[!?]{2,}))([\u201c\u2018"(]?[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,}.*)$/;
     function makeWordSet(arr){var m={},k;for(k=0;k<arr.length;k++)m[arr[k]]=true;return m;}
     var VI_FUNCTION_WORDS=makeWordSet([
         'và','của','với','cho','từ','để','về','là','một','các','những','tự',
@@ -1689,20 +1776,39 @@ var MTA = (function () {
         if(VI_TITLE_WORDS[viBare(lSrc)])return true;
         return false;
     }
-    function tokenizeParagraph(p){
+    function emergencySplitToken(word){
+        var parts=[],cur=word,iter,m;
+        for(iter=0;iter<6;iter++){
+            m=EMERGENCY_SEP_SPLIT.exec(cur);
+            if(m){parts.push(m[1]);cur=m[2];continue;}
+            m=EMERGENCY_PUNCT_SPLIT.exec(cur);
+            if(m){parts.push(m[1]);cur=m[2];continue;}
+            m=HYPHEN_SPLIT.exec(cur);
+            if(m){parts.push(m[1]||m[3]);cur=m[2]||m[4];continue;}
+            break;
+        }
+        parts.push(cur);
+        return parts;
+    }
+    function tokenizeParagraph(p,emergencySplit){
         var trimmed=String(p||'').replace(/^\s+|\s+$/g,'');
-        var rawWords=trimmed?trimmed.split(/\s+/):[''],ws=[],gs=[],j,m;
+        var rawWords=trimmed?trimmed.split(/\s+/):[''],ws=[],gs=[],j,m,parts,pi;
         for(j=0;j<rawWords.length;j++){
+            if(emergencySplit){
+                parts=emergencySplitToken(rawWords[j]);
+                for(pi=0;pi<parts.length;pi++){ws.push(parts[pi]);gs.push(pi+1<parts.length);}
+                continue;
+            }
             m=HYPHEN_SPLIT.exec(rawWords[j]);
             if(m){ws.push(m[1]||m[3]);gs.push(true);ws.push(m[2]||m[4]);gs.push(false);}
             else{ws.push(rawWords[j]);gs.push(false);}
         }
         return {ws:ws,gs:gs};
     }
-    function prepareWrapContext(paragraphs,sourceParagraphs){
+    function prepareWrapContext(paragraphs,sourceParagraphs,emergencySplit){
         var words=[],glues=[],opened=[],i,j,tok;
         for(i=0;i<paragraphs.length;i++){
-            tok=tokenizeParagraph(paragraphs[i]);
+            tok=tokenizeParagraph(paragraphs[i],emergencySplit);
             words.push(tok.ws);glues.push(tok.gs);
             var depth=0,row=[0];
             for(j=0;j<words[i].length;j++){
@@ -1715,7 +1821,7 @@ var MTA = (function () {
         if(sourceParagraphs && sourceParagraphs.length===paragraphs.length){
             var candSrc=[],okSrc=true;
             for(i=0;i<sourceParagraphs.length;i++){
-                var stok=tokenizeParagraph(sourceParagraphs[i]);
+                var stok=tokenizeParagraph(sourceParagraphs[i],emergencySplit);
                 if(stok.ws.length!==words[i].length){okSrc=false;break;}
                 candSrc.push(stok.ws);
             }
@@ -1761,8 +1867,8 @@ var MTA = (function () {
         }
         return {words:words,glues:glues,clause:clause,baseSem:baseSem,funcStart:funcStart,funcAfter:funcAfter,singlePen:singlePen,wClause:wClause,qScale:SEMANTIC_WEIGHTS.qualityScale};
     }
-    function wrapScored(paragraphs,widths,measure,sourceParagraphs,prep) {
-        var ctx=prep||prepareWrapContext(paragraphs,sourceParagraphs);
+    function wrapScored(paragraphs,widths,measure,sourceParagraphs,prep,emergencySplit) {
+        var ctx=prep||prepareWrapContext(paragraphs,sourceParagraphs,emergencySplit);
         var words=ctx.words,glues=ctx.glues,clause=ctx.clause,baseSem=ctx.baseSem,
             funcStart=ctx.funcStart,funcAfter=ctx.funcAfter,singlePen=ctx.singlePen,
             wClause=ctx.wClause,qScale=ctx.qScale;
@@ -2117,5 +2223,5 @@ var MTA = (function () {
         return savePsd ? psd : pdf;
     }
     return {perf: perf, letteringSizeOptions:letteringSizeOptions, uiVersion:uiVersion, inputPolicy:inputPolicy, enginePreviewMapping:enginePreviewMapping, cleanSelection:cleanSelection, cleanControlEnabled:cleanControlEnabled, cleanRegionStatus:cleanRegionStatus, savedEngine:savedEngine, cleanResultSummary:cleanResultSummary, read: text, write: write, writeCheckpoint:writeCheckpoint, validOutput:validOutput, verifyChapterOutput:verifyChapterOutput, mkdir: mkdir, unique: unique, sourceProjectKey:sourceProjectKey, sourceRenameCandidate:sourceRenameCandidate, automaticClickAllowed:automaticClickAllowed, confirmChapter: confirmChapter, shell: shell, request: request,
-            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, planStackedLobes:planStackedLobes, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, regionShape: regionShape, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, paragraphText: paragraphText, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, addArtInpaintStroke:addArtInpaintStroke, artInpaintStrokeGroup:artInpaintStrokeGroup, artStrokeActive:artStrokeActive, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
+            snapshot: snapshot, translationKey: translationKey, sourceNameAllowed: sourceNameAllowed, volumeSourceFiles:volumeSourceFiles, suggestTextRole: suggestTextRole, resolveTextRole: resolveTextRole, mergeNextTranslation: mergeNextTranslation, wrapToWidths: wrapToWidths, wrapScored: wrapScored, planLayout: planLayout, planMicroBubbleFit: planMicroBubbleFit, suggestLayouts:suggestLayouts, layoutCandidates:layoutCandidates, planStackedLobes:planStackedLobes, normalizeQuotes: normalizeQuotes, normalizeText: normalizeText, pageSizeCap: pageSizeCap, layoutFlags: layoutFlags, finishedPages: finishedPages, lastLayout: function(){return lastLayoutInfo;}, unmappedTranslations: unmappedTranslations, regionShape: regionShape, shapeWidth: shapeWidth, shapeRectFits: shapeRectFits, placedLinesFit: placedLinesFit, hitRegion: hitRegion, editSafe: editSafe, validateManifest: validateManifest, bounds: bounds, paragraphText: paragraphText, addText: addText, addBubbleText:addBubbleText, addWhiteStroke:addWhiteStroke, addArtInpaintStroke:addArtInpaintStroke, artInpaintStrokeGroup:artInpaintStrokeGroup, artStrokeActive:artStrokeActive, findSymbolRuns:findSymbolRuns, applySymbolFallback:applySymbolFallback, addFallbackText: addFallbackText, addOverlay: addOverlay, duplicateOverlay: duplicateOverlay, redrawTitleSelection: redrawTitleSelection, prepareTitleRemove: prepareTitleRemove, addRegionOverlays: addRegionOverlays, findRegionLayers: findRegionLayers, saveCopy: saveCopy, hideUncleanedText: hideUncleanedText, pdfSaveOptions: pdfSaveOptions, configureLeading: configureLeading};
 })();

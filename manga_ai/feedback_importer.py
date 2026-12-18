@@ -894,6 +894,30 @@ def apply_decision(
             'note': decision.get('note'),
         }
         service.save(project_path, state)
+        if not is_held_out:
+            try:
+                from . import engine_learning
+                learn_region = None
+                mpath_str = page_obj.get('manifest')
+                if isinstance(mpath_str, str) and mpath_str.strip() and Path(mpath_str).is_file():
+                    mdata = read_json(mpath_str)
+                    learn_region = next(
+                        (r for r in (mdata.get('regions') or ()) if isinstance(r, dict) and r.get('id') == region_id),
+                        None,
+                    )
+                if learn_region is None:
+                    learn_region = {
+                        'id': region_id,
+                        'box': segment.get('box') or [0, 0, 100, 100],
+                        'source': segment.get('jp') or '',
+                    }
+                fb_outcome = 'rescue' if intent == 'approve_lettering' else 'ok'
+                engine_learning.learn_from_page_regions(
+                    [learn_region],
+                    feedback_events=[{'region_id': region_id, 'outcome': fb_outcome}],
+                )
+            except Exception:
+                pass
         return {
             'applied': True,
             'idempotent': False,

@@ -161,15 +161,65 @@ def default_volume_batch_size():
     return 2 if total and total < 16 * 1024**3 else 4
 
 
+def bounded_cpu_thread_count(max_threads=4):
+    """Return a P-core-friendly bounded CPU thread count (avoids E-core contention)."""
+    return min(max_threads, max(1, (os.cpu_count() or 4) // 2))
+
+
+def _apply_ort_memory_and_cpu_tuning(options, *, shrink_arena=False):
+    """Apply safe optional ONNX Runtime config entries without breaking mock options."""
+    add_entry = getattr(options, 'add_session_config_entry', None)
+    if not callable(add_entry):
+        return
+    entries = [
+        ('session.set_denormal_as_zero', '1'),
+        ('session.intra_op.allow_spinning', '0'),
+    ]
+    if shrink_arena:
+        entries.append(('memory.enable_memory_arena_shrinkage', 'cpu:0'))
+    for key, value in entries:
+        try:
+            add_entry(key, value)
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+
+def _safe_set_option(options, name, value):
+    try:
+        setattr(options, name, value)
+    except (AttributeError, TypeError):
+        pass
+
+
 def configure_low_memory_session_options(options, max_threads=2):
     if options is None:
         return options
-    options.enable_cpu_mem_arena = False
-    options.enable_mem_pattern = False
+    _safe_set_option(options, 'enable_cpu_mem_arena', False)
+    _safe_set_option(options, 'enable_mem_pattern', False)
     current_intra = getattr(options, 'intra_op_num_threads', 0) or 0
     if current_intra <= 0 or current_intra > max_threads:
-        options.intra_op_num_threads = max_threads
-    options.inter_op_num_threads = 1
+        _safe_set_option(options, 'intra_op_num_threads', max_threads)
+    _safe_set_option(options, 'inter_op_num_threads', 1)
+    _apply_ort_memory_and_cpu_tuning(options, shrink_arena=False)
+    return options
+
+
+def configure_bounded_session_options(options, max_threads=4, ram_threshold_gib=24):
+    """Configure small/autoregressive ONNX models with mem-pattern reuse and bounded P-core threads."""
+    if options is None:
+        return options
+    _safe_set_option(options, 'enable_mem_pattern', True)
+    if is_low_memory_machine(ram_threshold_gib):
+        threads = bounded_cpu_thread_count(max_threads)
+        _safe_set_option(options, 'intra_op_num_threads', threads)
+        _safe_set_option(options, 'inter_op_num_threads', 1)
+        _safe_set_option(options, 'enable_cpu_mem_arena', False)
+        _apply_ort_memory_and_cpu_tuning(options, shrink_arena=False)
+    else:
+        _apply_ort_memory_and_cpu_tuning(
+            options,
+            shrink_arena=bool(getattr(options, 'enable_cpu_mem_arena', False)),
+        )
     return options
 
 
@@ -199,14 +249,22 @@ def performance_thread_count():
 
 
 def configure_worker_session_options(options):
+    if options is None:
+        return options
     threads = performance_thread_count()
     if threads is not None:
-        options.intra_op_num_threads = threads
-        options.inter_op_num_threads = 1
-        options.enable_cpu_mem_arena = True
-        options.enable_mem_pattern = True
+        _safe_set_option(options, 'intra_op_num_threads', threads)
+        _safe_set_option(options, 'inter_op_num_threads', 1)
+        _safe_set_option(options, 'enable_cpu_mem_arena', True)
+        _safe_set_option(options, 'enable_mem_pattern', True)
+        _apply_ort_memory_and_cpu_tuning(options, shrink_arena=is_low_memory_machine(24))
     elif is_low_memory_machine(20):
         configure_low_memory_session_options(options)
+    else:
+        _apply_ort_memory_and_cpu_tuning(
+            options,
+            shrink_arena=bool(getattr(options, 'enable_cpu_mem_arena', False)) and is_low_memory_machine(24),
+        )
     return options
 
 

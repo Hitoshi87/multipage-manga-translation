@@ -1112,8 +1112,23 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         koharu_highres.annotate(highres, regions, original_rgb)
     masks = out / "masks"
     masks.mkdir(exist_ok=True)
+    from . import engine_learning
     for region in regions:
         region['bubble_font_style'] = bubble_font_style(region)
+        try:
+            geom = engine_learning._extract_region_geometry(region)
+            region['archetype'] = engine_learning.classify_bubble_archetype(
+                geom['box'],
+                mask_fill_ratio=geom['mask_fill_ratio'],
+                aspect_ratio=geom['aspect_ratio'],
+                circularity=geom['circularity'],
+                jaggedness=geom['jaggedness'],
+                lobe_count=geom['lobe_count'],
+                has_border=geom['has_border'],
+                text_len=geom['text_len'],
+            )
+        except Exception:
+            region['archetype'] = 'oval_standard'
         raw_mask = region.pop("_mask")
         if region.get('clean_method') == 'model_supported_text':
             region['proof_sha256'] = hashlib.sha256(np.ascontiguousarray(raw_mask, dtype=np.uint8).tobytes()).hexdigest()

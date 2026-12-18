@@ -6,6 +6,46 @@ import unicodedata
 import cv2
 import numpy as np
 
+from .ocr_adaptive import strip_border_stroke_intrusions, suppress_vertical_furigana_noise
+
+
+def refine_tight_crop(
+    crop: np.ndarray,
+    *,
+    vertical: bool = True,
+    paper_level: int = 200,
+    dark_threshold: int = 175,
+    strip_borders: bool = True,
+    suppress_furigana: bool = True,
+    return_meta: bool = False,
+):
+    """Clean a tight bubble crop by stripping border-stroke intrusions and vertical furigana noise.
+
+    Always falls back safely when uncertain and preserves interior glyphs/punctuation.
+    """
+    out = crop.copy() if isinstance(crop, np.ndarray) else crop
+    border_meta = {'changed': False, 'removed_components': 0, 'removed_pixels': 0, 'preserved_interior_components': 0}
+    furi_meta = {'changed': False, 'suppressed_columns': [], 'main_columns': [], 'removed_pixels': 0}
+
+    if isinstance(out, np.ndarray) and out.ndim == 3:
+        if strip_borders:
+            out, border_meta = strip_border_stroke_intrusions(
+                out, paper_level=paper_level, dark_threshold=dark_threshold, return_meta=True
+            )
+        if suppress_furigana and vertical:
+            out, furi_meta = suppress_vertical_furigana_noise(
+                out, paper_level=paper_level, dark_threshold=dark_threshold, return_meta=True
+            )
+
+    meta = {
+        'changed': bool(border_meta['changed'] or furi_meta['changed']),
+        'border_stripped': bool(border_meta['changed']),
+        'furigana_suppressed': bool(furi_meta['changed']),
+        'border': border_meta,
+        'furigana': furi_meta,
+    }
+    return (out, meta) if return_meta else out
+
 
 def weak_transcription(region):
     confidence = region.get('confidence')
@@ -267,7 +307,7 @@ def refine(value, region, crop, evidence, read, *, vertical=False):
         return value, None
 
     window = _text_window(supported)
-    tight = crop[window]
+    tight = refine_tight_crop(crop[window], vertical=vertical, strip_borders=True, suppress_furigana=vertical)
     if w >= 4*h and len(_letters(value)) >= 10:
         return _read_wide_line(value, tight, ink[window], read), None
     if vertical and h >= 4*w and len(_letters(value)) >= 10:

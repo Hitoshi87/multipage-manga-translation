@@ -545,7 +545,7 @@ def _ocr_crop_item(state, page, segment, candidate=False, cancel=None, *, cache=
         from ..ocr_print import glossary_names
         names = cache['names'] if cache is not None else glossary_names(state)
         _, suggestion, _ = read_region(np.asarray(crop), manifest, region, read, cancel,
-                                       names=names)
+                                       names=names, skip_blank=True)
         if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
     crop.thumbnail((400, 300))
     directory = manifest_path.parent / 'translation_crops'
@@ -652,7 +652,7 @@ def auto_ocr_page(path, page_id, cancel=None):
             _s, _r = item
             x, y, w, h = _r['box']
             st = {}
-            val = read(pixels[y:y+h, x:x+w], cancel=cancel, stats=st).strip()
+            val = read(pixels[y:y+h, x:x+w], cancel=cancel, stats=st, skip_blank=True).strip()
             return _s['id'], pixels[y:y+h, x:x+w], val, None, st
         with ThreadPoolExecutor(max_workers=min(4, len(todo_items))) as pool:
             pre_map = {sid: (c, v, tr, st) for sid, c, v, tr, st in pool.map(_pre, todo_items)}
@@ -665,7 +665,7 @@ def auto_ocr_page(path, page_id, cancel=None):
             crop, value, trace, st = pre_map[s['id']]
         else:
             x,y,w,h=region['box']
-            crop, value, trace = read_region(pixels[y:y+h, x:x+w], manifest, region, read, cancel, names=names, stats_out=st)
+            crop, value, trace = read_region(pixels[y:y+h, x:x+w], manifest, region, read, cancel, names=names, stats_out=st, skip_blank=True)
         if use_adaptive and trace is None and isinstance(st, dict) and 'max_cost' in st:
             value, st, ad_trace = ocr_adaptive.read_adaptive(
                 crop, region, read,
@@ -685,8 +685,12 @@ def auto_ocr_page(path, page_id, cancel=None):
                 evidence = ocr_refinement.page_evidence(pixels)
                 evidence_checked = True
             check_cancel(cancel)
-            value, finding = ocr_refinement.refine(value, region, crop, evidence,
-                                                   lambda image: read(image, cancel=cancel), vertical=vertical_japanese)
+            _read_is_baberu = getattr(read, '__module__', '') == 'manga_ai.baberu_ocr'
+            value, finding = ocr_refinement.refine(
+                value, region, crop, evidence,
+                (lambda image: read(image, cancel=cancel, skip_blank=True)) if _read_is_baberu else (lambda image: read(image, cancel=cancel)),
+                vertical=vertical_japanese,
+            )
             if finding:
                 review[s['id']] = finding
                 continue
@@ -2522,7 +2526,7 @@ def approve_lettering(path, run_id, segment_id, text):
     return envelope('review','completed',{'id':segment_id,'lettering_status':'human_approved'},job_id=run_id)
 
 
-def export_mapping(path, run_id, draft=False, page_ids=None):
+def export_mapping(path, run_id, draft=False, page_ids=None, *, include_context_fonts=False):
     state = load(path)
     run = next((item for item in state['runs'] if item['id'] == run_id), None)
     if run is None:
@@ -2543,6 +2547,8 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             rows = [row for row in rows if row['id'] in selected_ids]
         if rows and all(same_source(c, current.get(c['id']), allow_model_exclusion=True) for c in group['context']):
             results.update((row['id'], row) for row in rows if draft or row['status'] in ('human_approved', 'auto_accepted'))
+    style_profile = state.get('style_profile') if isinstance(state.get('style_profile'), dict) else None
+    from .. import context_font_selector
     pages=[]
     for page in selected_pages:
         mapping=[];review=[];held=[];held_ids=set()
@@ -2552,6 +2558,9 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             raise ValueError('Ảnh gốc của manifest đã thay đổi; cần index lại')
         manifest=validate_manifest(read_json(manifest_path))
         regions={r['id']:r for r in manifest['regions']}
+        page_height = manifest.get('height') or 1440
+        seg_by_region = {s['region_id']: s for s in page['segments']}
+        row_by_region = {}
         for segment in page['segments']:
             if segment.get('source_status') == 'excluded':
                 continue
@@ -2559,7 +2568,9 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             if row and same_source(row,segment):
                 if segment['region_id'] not in regions or regions[segment['region_id']]['box'] != segment['box']:
                     raise ValueError('Vùng trong manifest đã thay đổi; cần index lại')
+                row_by_region[segment['region_id']] = row
                 no_dialogue = 'no_dialogue' in row.get('flags', [])
+                text = None
                 if no_dialogue:
                     # Drafts keep the original art for a bubble the model judged silent
                     # (no clean, no text, high-priority review) instead of failing the
@@ -2569,16 +2580,26 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
                 else:
                     text = row.get('lettering_translation') if row.get('lettering_status')=='human_approved' else None
                     mapping.append({'id':segment['region_id'],'translation':text or row['semantic_translation'],'clean':True})
-                if draft:(held if no_dialogue else review).append({'region_id':segment['region_id'],'segment_id':segment['id'],
-                    'flags':row.get('flags',[]),'translation_status':row['status'],'source_status':segment.get('source_status','unreviewed'),
-                    'qa_warnings':row.get('qa_warnings',[]),
-                    'merged_suspect':regions[segment['region_id']].get('merged_suspect'),
-                    'priority':'high' if row.get('flags') or row.get('source_evidence_error') or row.get('qa_warnings') or regions[segment['region_id']].get('merged_suspect') else 'normal'})
+                if draft:
+                    review_entry = {'region_id':segment['region_id'],'segment_id':segment['id'],
+                        'flags':row.get('flags',[]),'translation_status':row['status'],'source_status':segment.get('source_status','unreviewed'),
+                        'qa_warnings':row.get('qa_warnings',[]),
+                        'merged_suspect':regions[segment['region_id']].get('merged_suspect'),
+                        'priority':'high' if row.get('flags') or row.get('source_evidence_error') or row.get('qa_warnings') or regions[segment['region_id']].get('merged_suspect') else 'normal'}
+                    if not no_dialogue:
+                        review_entry['context_font'] = context_font_selector.recommend_dialogue_font(
+                            regions[segment['region_id']],
+                            text_vi=text or row['semantic_translation'],
+                            text_jp=segment.get('jp') or '',
+                            flags=row.get('flags') or (),
+                            style_profile=style_profile,
+                            page_height=page_height,
+                        )
+                    (held if no_dialogue else review).append(review_entry)
         if draft and len(mapping) > 1:
             # Older scans may hold two detections of one balloon; lettering both stacks two
             # copies of the same line. Keep the first, hold the twin for review.
             from ..engine import duplicate_boxes
-            seg_by_region = {s['region_id']: s for s in page['segments']}
             compact = lambda rid: re.sub(r'\s', '', seg_by_region[rid].get('jp') or '')
             kept = []
             for row in mapping:
@@ -2599,6 +2620,22 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
         from .textnorm import normalize_page
         for row,shown in zip(mapping,normalize_page([m['translation'] for m in mapping],'keep')):
             row['display']=shown
+        canonical_mapping = list(mapping)
+        if include_context_fonts:
+            mapping = []
+            for mrow in canonical_mapping:
+                rid = mrow['id']
+                seg = seg_by_region.get(rid) or {}
+                r_res = row_by_region.get(rid) or {}
+                cf = context_font_selector.recommend_dialogue_font(
+                    regions[rid],
+                    text_vi=mrow['display'],
+                    text_jp=seg.get('jp') or '',
+                    flags=r_res.get('flags') or (),
+                    style_profile=style_profile,
+                    page_height=page_height,
+                )
+                mapping.append({**mrow, 'context_font': cf})
         excluded=[s['region_id'] for s in page['segments'] if s.get('source_status') == 'excluded']
         required=[s['region_id'] for s in page['segments']
                   if s.get('source_status') != 'excluded' and s['region_id'] not in held_ids]
@@ -2612,7 +2649,7 @@ def export_mapping(path, run_id, draft=False, page_ids=None):
             'page': page['page_id'], 'image': page['image_digest'], 'manifest': digest(manifest),
             'profile': run['profile_revision'], 'prompt': run.get('compiled_system_revision'),
             'sources': [segment_version(s) for s in page['segments']],
-            'required': required, 'excluded': excluded, 'mapping': mapping,
+            'required': required, 'excluded': excluded, 'mapping': canonical_mapping,
             **({'held': held_regions} if held_regions else {}),
         }) if geometry_current else None
         pages.append({'page_id':page['page_id'],'manifest':page['manifest'],'mapping':mapping,

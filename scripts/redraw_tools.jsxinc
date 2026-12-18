@@ -1,9 +1,133 @@
-/* Redraw tools operate on the active document and its Photoshop selection. */
+/* Redraw, SFX and Header/Menu tools operate on the active document and its Photoshop selection. */
 var MTARedrawTools = (function () {
+    function trimText(s) {
+        return String(s || '').replace(/^\s+|\s+$/g, '');
+    }
+    function selectionBoxPx(doc, missingMessage) {
+        var bounds;
+        try { bounds = doc.selection.bounds; }
+        catch (_) { throw Error(missingMessage); }
+        var box = [
+            Math.max(0, Math.floor(bounds[0].as('px'))),
+            Math.max(0, Math.floor(bounds[1].as('px'))),
+            Math.min(Math.round(doc.width.as('px')), Math.ceil(bounds[2].as('px'))),
+            Math.min(Math.round(doc.height.as('px')), Math.ceil(bounds[3].as('px')))
+        ];
+        if (Math.min(box[2] - box[0], box[3] - box[1]) < 9) {
+            throw Error('Vùng chọn phải rộng và cao ít nhất 9 px.');
+        }
+        return box;
+    }
+    function ensureLayerSet(doc, name) {
+        var i;
+        if (doc.layerSets) {
+            for (i = 0; i < doc.layerSets.length; i++) {
+                if (doc.layerSets[i].name === name) return doc.layerSets[i];
+            }
+            var created = doc.layerSets.add();
+            created.name = name;
+            return created;
+        }
+        return doc;
+    }
+    function applyTextLayer(doc, parentSet, layerName, content, opts) {
+        var target = parentSet && parentSet.artLayers ? parentSet : doc;
+        var layer = target.artLayers.add();
+        layer.kind = LayerKind.TEXT;
+        layer.name = layerName;
+        var t = layer.textItem;
+        if (typeof TextType !== 'undefined') t.kind = TextType.POINTTEXT;
+        if (typeof Direction !== 'undefined') t.direction = Direction.HORIZONTAL;
+        var wantedFont = opts.font || 'ArialMT';
+        try { t.font = wantedFont; }
+        catch (_) { try { t.font = 'ArialMT'; } catch (__) {} }
+        var res = (doc.resolution && doc.resolution > 0) ? doc.resolution : 72;
+        var sizePx = Math.max(10, Math.min(180, Number(opts.sizePx) || 24));
+        t.size = typeof UnitValue !== 'undefined' ? UnitValue(sizePx * 72 / res, 'pt') : sizePx;
+        if (typeof Justification !== 'undefined') {
+            if (opts.align === 'left') t.justification = Justification.LEFT;
+            else if (opts.align === 'right') t.justification = Justification.RIGHT;
+            else t.justification = Justification.CENTER;
+        }
+        if (opts.tracking !== undefined) t.tracking = opts.tracking;
+        if (opts.bold !== undefined) t.fauxBold = opts.bold === true;
+        if (opts.italic !== undefined) t.fauxItalic = opts.italic === true;
+        if (typeof SolidColor !== 'undefined') {
+            var rgb = opts.fillRgb || [20, 20, 20];
+            var color = new SolidColor();
+            color.rgb.red = rgb[0];
+            color.rgb.green = rgb[1];
+            color.rgb.blue = rgb[2];
+            t.color = color;
+        }
+        var ax = Number(opts.anchorX) || 0, ay = Number(opts.anchorY) || 0;
+        t.position = typeof UnitValue !== 'undefined'
+            ? [UnitValue(ax, 'px'), UnitValue(ay, 'px')]
+            : [ax, ay];
+        t.contents = String(content).replace(/\r\n|\n/g, '\r');
+        var angle = Number(opts.angleDeg) || 0;
+        if (Math.abs(angle) >= 1 && typeof layer.rotate === 'function') {
+            try {
+                if (typeof AnchorPosition !== 'undefined') layer.rotate(angle, AnchorPosition.MIDDLECENTER);
+                else layer.rotate(angle);
+            } catch (_) {}
+        }
+        if (opts.strokePx && opts.strokePx > 0 && typeof MTA !== 'undefined' && typeof MTA.addWhiteStroke === 'function') {
+            try { MTA.addWhiteStroke(doc, layer, opts.strokePx, opts.strokeRgb || [255, 255, 255]); } catch (_) {}
+        }
+        return layer;
+    }
+    function cleanupFiles(folderPath, fileNames) {
+        var i;
+        for (i = 0; i < fileNames.length; i++) {
+            try { (new File(folderPath + '/' + fileNames[i])).remove(); } catch (_) {}
+        }
+    }
+    function runSuspended(doc, historyLabel, globalKey, fn) {
+        var before = doc.activeHistoryState;
+        var previous = $.global[globalKey], applied = false, callbackError = null;
+        try {
+            app.activeDocument = doc;
+            $.global[globalKey] = function () {
+                try { fn(); applied = true; }
+                catch (e) { callbackError = e; }
+            };
+            doc.suspendHistory(historyLabel, '$.global.' + globalKey + '()');
+            if (callbackError) throw callbackError;
+            if (!applied) throw Error('Photoshop chưa thực hiện được thao tác: ' + historyLabel);
+        } catch (e) {
+            try { app.activeDocument = doc; doc.activeHistoryState = before; } catch (_) {}
+            throw e;
+        } finally {
+            $.global[globalKey] = previous;
+            app.activeDocument = doc;
+        }
+    }
     function install(options) {
         var root=options.root, rpc=options.rpc, tick=options.tick, run=options.run,
             selectedDoc=options.selectedDoc, coverRedraw=options.coverButton, titleRedraw=options.titleButton,
+            hardRedraw=options.hardRedrawButton, sfxButton=options.sfxButton, headerMenuButton=options.headerMenuButton,
+            getManifestPath=options.getManifestPath, getAvailableFonts=options.getAvailableFonts,
+            getStyleProfile=options.getStyleProfile, getTitleFont=options.getTitleFont,
             invalidate=options.invalidate, closeWindow=options.closeWindow;
+        function safeFonts() {
+            if (typeof getAvailableFonts === 'function') {
+                try { var f = getAvailableFonts(); if (f && f.length) return f; } catch (_) {}
+            }
+            return [];
+        }
+        function safeStyleProfile() {
+            if (typeof getStyleProfile === 'function') {
+                try { return getStyleProfile() || null; } catch (_) {}
+            }
+            return null;
+        }
+        function safeManifestPath() {
+            if (typeof getManifestPath === 'function') {
+                try { return getManifestPath() || null; } catch (_) {}
+            }
+            return null;
+        }
         function redrawCover(doc) {
             app.activeDocument=doc;
             var bounds;
@@ -54,6 +178,375 @@ var MTARedrawTools = (function () {
                 try{folder.remove();}catch(_){}
             }
         }
+        function redrawHardRegion(doc) {
+            app.activeDocument = doc;
+            var box = selectionBoxPx(doc, 'Dùng Rectangular Marquee khoanh vùng khó (screentone, gradient, nét vẽ) trước khi mở script.');
+            var folder = MTA.mkdir(root.fsName + '/work/hard_redraw/' + MTA.unique());
+            try {
+                tick('Đang phục hồi nền vùng khó (AI/Screentone + bảo vệ nét vẽ)…', 20);
+                var input = MTA.snapshot(doc, folder);
+                var result = rpc({
+                    operation: 'advanced_redraw',
+                    input: input.fsName,
+                    out: folder.fsName,
+                    bounds: box,
+                    mode: 'auto',
+                    protect_line_art: true,
+                    allow_ai_lama: true
+                });
+                if (!result || !result.changed_pixels || !result.overlay) {
+                    tick('Chưa tách được nét chữ để redraw trong vùng chọn. Hãy khoanh sát cụm chữ hơn.', 100);
+                    return false;
+                }
+                var dialog = new Window('dialog', 'Xem thử redraw vùng khó');
+                dialog.add('statictext', undefined,
+                    'Nền: ' + (result.bg_type || 'auto') + ' · Phương pháp: ' + (result.method_used || 'auto') +
+                    ' · Điểm seam: ' + (result.quality_score !== undefined ? result.quality_score : '?'));
+                if (result.preview) dialog.add('image', undefined, new File(result.preview));
+                var buttons = dialog.add('group');
+                buttons.add('button', undefined, 'Hủy', {name: 'cancel'});
+                buttons.add('button', undefined, 'Thêm layer redraw', {name: 'ok'});
+                if (dialog.show() !== 1) return false;
+                var patchDoc = null;
+                try {
+                    patchDoc = app.open(new File(result.overlay));
+                    runSuspended(doc, 'Redraw vùng khó', 'MTAApplyHardRedraw', function () {
+                        MTA.duplicateOverlay(doc, patchDoc, 'REDRAW — Vùng khó');
+                    });
+                } finally {
+                    if (patchDoc) patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    app.activeDocument = doc;
+                }
+                tick('Đã thêm layer REDRAW — Vùng khó.', 100);
+                return true;
+            } finally {
+                cleanupFiles(folder.fsName, ['input.png', 'redraw_overlay.png', 'redraw_preview.png']);
+                try { folder.remove(); } catch (_) {}
+            }
+        }
+        function formatSfxRow(item) {
+            var b = item.box || [0, 0, 0, 0];
+            var jp = item.jp || item.raw_ocr || '(chưa OCR)';
+            var vi = item.vi_sfx || (item.translation && item.translation.vi_sfx) || '(chưa dịch)';
+            var fontName = (item.font_recommendation && item.font_recommendation.postscript_font) || 'auto';
+            return (item.id || 'SFX') + ' · [' + b[0] + ',' + b[1] + ',' + b[2] + ',' + b[3] + '] · ' + jp + ' → ' + vi + ' · ' + fontName;
+        }
+        function runSfxAssist(doc) {
+            app.activeDocument = doc;
+            var folder = MTA.mkdir(root.fsName + '/work/sfx_assist/' + MTA.unique());
+            var cleanDir = null;
+            try {
+                tick('Đang quét SFX (tiếng động) ngoài bong bóng…', 15);
+                var input = MTA.snapshot(doc, folder);
+                var availFonts = safeFonts();
+                var styleProf = safeStyleProfile();
+                var manifestPath = safeManifestPath();
+                var scanPayload = {
+                    operation: 'sfx_scan_page',
+                    input: input.fsName,
+                    available_fonts: availFonts
+                };
+                if (manifestPath) scanPayload.manifest = manifestPath;
+                if (styleProf) scanPayload.style_profile = styleProf;
+                var scanned = rpc(scanPayload);
+                var items = (scanned && scanned.sfx_regions && scanned.sfx_regions.length) ? scanned.sfx_regions : [];
+                if (!items.length) {
+                    var selBox = null;
+                    try {
+                        var sb = selectionBoxPx(doc, '');
+                        selBox = [sb[0], sb[1], sb[2] - sb[0], sb[3] - sb[1]];
+                    } catch (_) {}
+                    if (!selBox) {
+                        tick('Không tìm thấy SFX rõ ngoài bong bóng (có thể khoanh Marquee vùng SFX rồi thử lại).', 100);
+                        return false;
+                    }
+                    items = [{
+                        id: 'SFX001',
+                        box: selBox,
+                        angle_deg: 0,
+                        orientation: 'horizontal',
+                        visual_style: 'impact_heavy',
+                        redraw_difficulty: 'medium',
+                        raw_ocr: '',
+                        vi_sfx: '',
+                        mode: 'replace'
+                    }];
+                }
+                var dialog = new Window('dialog', 'Quét & dịch SFX (Tiếng động)');
+                dialog.orientation = 'column';
+                dialog.alignChildren = 'fill';
+                dialog.add('statictext', undefined, 'Chọn cụm SFX, tra từ điển Nhật→Việt hoặc sửa trực tiếp rồi áp dụng lên tài liệu.');
+                var list = dialog.add('listbox', undefined, []);
+                list.preferredSize = [620, 150];
+                var i;
+                for (i = 0; i < items.length; i++) list.add('item', formatSfxRow(items[i]));
+                var jpRow = dialog.add('group');
+                jpRow.add('statictext', undefined, 'SFX Nhật:');
+                var jpEdit = jpRow.add('edittext', undefined, '');
+                jpEdit.characters = 26;
+                var lookupBtn = jpRow.add('button', undefined, 'Tra từ điển SFX');
+                var viRow = dialog.add('group');
+                viRow.add('statictext', undefined, 'SFX Việt:');
+                var viEdit = viRow.add('edittext', undefined, '');
+                viEdit.characters = 30;
+                var modeRow = dialog.add('group');
+                modeRow.add('statictext', undefined, 'Chế độ:');
+                var modeChoice = modeRow.add('dropdownlist', undefined, ['Thay chữ + Redraw nền', 'Chú thích nhỏ cạnh SFX']);
+                modeChoice.selection = 0;
+                var fontLabel = dialog.add('statictext', undefined, 'Font gợi ý: —');
+                var selectedIdx = 0;
+                function syncFromItem(idx) {
+                    if (idx < 0 || idx >= items.length) return;
+                    selectedIdx = idx;
+                    var cur = items[idx];
+                    jpEdit.text = cur.jp || cur.raw_ocr || '';
+                    viEdit.text = cur.vi_sfx || (cur.translation && cur.translation.vi_sfx) || '';
+                    var m = cur.mode || (cur.redraw_difficulty === 'hard' ? 'gloss_beside' : 'replace');
+                    modeChoice.selection = (m === 'gloss_beside') ? 1 : 0;
+                    var fr = cur.font_recommendation;
+                    fontLabel.text = fr
+                        ? ('Font gợi ý: ' + fr.postscript_font + ' (' + fr.role + ') · cỡ ~' + fr.size_px + ' px')
+                        : 'Font gợi ý: mặc định';
+                }
+                list.onChange = function () {
+                    if (list.selection) syncFromItem(list.selection.index);
+                };
+                if (list.items && list.items.length) {
+                    list.selection = 0;
+                    syncFromItem(0);
+                }
+                lookupBtn.onClick = function () {
+                    var cur = items[selectedIdx];
+                    var trPayload = {
+                        operation: 'sfx_translate',
+                        jp: jpEdit.text,
+                        context_hint: cur.bg_complexity || '',
+                        box: cur.box,
+                        visual_style: cur.visual_style || '',
+                        available_fonts: availFonts
+                    };
+                    if (styleProf) trPayload.style_profile = styleProf;
+                    var tr = rpc(trPayload);
+                    cur.jp = jpEdit.text;
+                    cur.raw_ocr = jpEdit.text;
+                    cur.translation = tr;
+                    if (tr && tr.vi_sfx) {
+                        cur.vi_sfx = tr.vi_sfx;
+                        viEdit.text = tr.vi_sfx;
+                    }
+                    if (tr && tr.font_recommendation) cur.font_recommendation = tr.font_recommendation;
+                    if (tr && tr.recommended_mode === 'gloss_beside') modeChoice.selection = 1;
+                    else if (tr && tr.recommended_mode === 'replace') modeChoice.selection = 0;
+                    syncFromItem(selectedIdx);
+                    if (list.items && list.items[selectedIdx]) list.items[selectedIdx].text = formatSfxRow(cur);
+                };
+                var btns = dialog.add('group');
+                btns.add('button', undefined, 'Đóng', {name: 'cancel'});
+                btns.add('button', undefined, 'Áp dụng SFX đang chọn', {name: 'ok'});
+                if (dialog.show() !== 1) return false;
+
+                var chosen = items[selectedIdx];
+                var finalVi = trimText(viEdit.text);
+                if (!finalVi) throw Error('Hãy nhập hoặc tra từ điển bản dịch SFX tiếng Việt trước khi áp dụng.');
+                var mode = (modeChoice.selection && modeChoice.selection.index === 1) ? 'gloss_beside' : 'replace';
+                var box = chosen.box || [0, 0, 120, 60];
+                var redrawRes = null;
+                if (mode === 'replace') {
+                    tick('Đang redraw nền SFX ' + (chosen.id || '') + '…', 55);
+                    cleanDir = MTA.mkdir(folder.fsName + '/sfx_clean');
+                    var rBounds = [
+                        Math.max(0, Math.floor(box[0])),
+                        Math.max(0, Math.floor(box[1])),
+                        Math.min(Math.round(doc.width.as('px')), Math.ceil(box[0] + box[2])),
+                        Math.min(Math.round(doc.height.as('px')), Math.ceil(box[1] + box[3]))
+                    ];
+                    if (Math.min(rBounds[2] - rBounds[0], rBounds[3] - rBounds[1]) >= 9) {
+                        redrawRes = rpc({
+                            operation: 'advanced_redraw',
+                            input: input.fsName,
+                            out: cleanDir.fsName,
+                            bounds: rBounds,
+                            mode: 'auto',
+                            protect_line_art: true,
+                            allow_ai_lama: true
+                        });
+                    }
+                }
+                var frec = chosen.font_recommendation || {};
+                var textToPlace = mode === 'gloss_beside' ? ('*' + finalVi.toLowerCase() + '*') : finalVi;
+                var anchorX = mode === 'gloss_beside'
+                    ? Math.min(Math.round(doc.width.as('px')) - 20, box[0] + box[2] + 36)
+                    : (box[0] + box[2] / 2);
+                var anchorY = box[1] + box[3] / 2;
+                var fontSizePx = mode === 'gloss_beside'
+                    ? Math.max(14, Math.min(26, Math.round(Math.min(doc.width.as('px'), doc.height.as('px')) * 0.018)))
+                    : (frec.size_px || Math.max(18, Math.min(96, Math.round(Math.min(box[2], box[3]) * 0.48))));
+                var patchDoc = null;
+                try {
+                    if (redrawRes && redrawRes.overlay && redrawRes.changed_pixels) {
+                        patchDoc = app.open(new File(redrawRes.overlay));
+                    }
+                    runSuspended(doc, 'Chèn SFX tiếng Việt', 'MTAApplySfx', function () {
+                        if (patchDoc) MTA.duplicateOverlay(doc, patchDoc, 'REDRAW — ' + (chosen.id || 'SFX'));
+                        var sfxGroup = ensureLayerSet(doc, 'SFX — Tiếng động');
+                        applyTextLayer(doc, sfxGroup, (chosen.id || 'SFX') + ' | ' + finalVi.substr(0, 32), textToPlace, {
+                            font: frec.postscript_font || 'MTOJamai',
+                            sizePx: fontSizePx,
+                            align: 'center',
+                            tracking: frec.tracking !== undefined ? frec.tracking : 0,
+                            bold: mode === 'replace' && frec.bold === true,
+                            italic: mode === 'gloss_beside' || frec.italic === true,
+                            fillRgb: frec.fill_rgb || [20, 20, 20],
+                            strokePx: frec.stroke_px || 3,
+                            strokeRgb: frec.stroke_rgb || [255, 255, 255],
+                            anchorX: anchorX,
+                            anchorY: anchorY,
+                            angleDeg: mode === 'replace' ? (chosen.angle_deg || 0) : 0
+                        });
+                    });
+                } finally {
+                    if (patchDoc) patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    app.activeDocument = doc;
+                }
+                tick('Đã áp dụng SFX ' + (chosen.id || '') + ' vào nhóm SFX — Tiếng động.', 100);
+                return true;
+            } finally {
+                if (cleanDir) {
+                    cleanupFiles(cleanDir.fsName, ['redraw_overlay.png', 'redraw_preview.png']);
+                    try { cleanDir.remove(); } catch (_) {}
+                }
+                cleanupFiles(folder.fsName, ['input.png']);
+                try { folder.remove(); } catch (_) {}
+            }
+        }
+        function runHeaderMenuAssist(doc) {
+            app.activeDocument = doc;
+            var folder = MTA.mkdir(root.fsName + '/work/header_menu/' + MTA.unique());
+            var cleanDir = null;
+            try {
+                tick('Đang nhận diện tiêu đề đầu chương / bảng MENU…', 15);
+                var input = MTA.snapshot(doc, folder);
+                var manifestPath = safeManifestPath();
+                var req = {operation: 'header_menu_detect', input: input.fsName};
+                if (manifestPath) req.manifest = manifestPath;
+                var detected = rpc(req);
+                var regions = (detected && detected.header_regions && detected.header_regions.length) ? detected.header_regions : [];
+                if (!regions.length) {
+                    var selBounds = selectionBoxPx(doc, 'Không tự nhận diện được thanh MENU/tiêu đề ở đầu trang. Hãy dùng Marquee khoanh vùng tiêu đề rồi thử lại.');
+                    regions = [{
+                        id: 'HDR001',
+                        kind: 'chapter_banner',
+                        box: [selBounds[0], selBounds[1], selBounds[2] - selBounds[0], selBounds[3] - selBounds[1]],
+                        clean_bounds: selBounds,
+                        keep_badge_bounds: null,
+                        suggested_alignment: 'center',
+                        recommended_font_role: 'title_menu',
+                        ocr_badge: '',
+                        ocr_title: ''
+                    }];
+                }
+                var dialog = new Window('dialog', 'Xử lý MENU / Tiêu đề chương');
+                dialog.orientation = 'column';
+                dialog.alignChildren = 'fill';
+                dialog.add('statictext', undefined, 'Giữ nguyên khung số MENU.xxx (nếu có), chỉ xóa và thay chữ Việt vào vùng tiêu đề.');
+                var list = dialog.add('listbox', undefined, []);
+                list.preferredSize = [560, 110];
+                var i;
+                for (i = 0; i < regions.length; i++) {
+                    var r = regions[i];
+                    var cb = r.clean_bounds || [0, 0, 0, 0];
+                    var badgeNote = r.keep_badge_bounds ? (' · giữ badge [' + r.keep_badge_bounds.join(',') + ']') : '';
+                    list.add('item', (r.id || ('HDR' + (i + 1))) + ' · ' + (r.kind || 'header') + ' · clean [' + cb.join(',') + ']' + badgeNote);
+                }
+                var titleRow = dialog.add('group');
+                titleRow.add('statictext', undefined, 'Tiêu đề tiếng Việt:');
+                var titleInput = titleRow.add('edittext', undefined, regions[0].ocr_title || '');
+                titleInput.characters = 38;
+                var cleanChk = dialog.add('checkbox', undefined, 'Xóa chữ gốc vùng tiêu đề bằng AI/Tone (giữ nguyên số MENU)');
+                cleanChk.value = true;
+                var selectedIdx = 0;
+                list.onChange = function () {
+                    if (list.selection) {
+                        selectedIdx = list.selection.index;
+                        if (regions[selectedIdx] && regions[selectedIdx].ocr_title && !trimText(titleInput.text)) {
+                            titleInput.text = regions[selectedIdx].ocr_title;
+                        }
+                    }
+                };
+                if (list.items && list.items.length) list.selection = 0;
+                var btns = dialog.add('group');
+                btns.add('button', undefined, 'Hủy', {name: 'cancel'});
+                btns.add('button', undefined, 'Áp dụng tiêu đề / MENU', {name: 'ok'});
+                if (dialog.show() !== 1) return false;
+
+                var chosen = regions[selectedIdx];
+                var cleanBounds = chosen.clean_bounds;
+                if (!cleanBounds || cleanBounds.length !== 4) {
+                    var bx = chosen.box || [0, 0, 100, 40];
+                    cleanBounds = [bx[0], bx[1], bx[0] + bx[2], bx[1] + bx[3]];
+                }
+                var redrawRes = null;
+                if (cleanChk.value) {
+                    tick('Đang xóa chữ gốc trong vùng tiêu đề (bảo vệ badge MENU)…', 50);
+                    cleanDir = MTA.mkdir(folder.fsName + '/clean');
+                    redrawRes = rpc({
+                        operation: 'advanced_redraw',
+                        input: input.fsName,
+                        out: cleanDir.fsName,
+                        bounds: cleanBounds,
+                        mode: 'auto',
+                        protect_line_art: true,
+                        allow_ai_lama: true
+                    });
+                }
+                var titleText = trimText(titleInput.text);
+                var titleFont = (typeof getTitleFont === 'function' ? getTitleFont() : null) || '000SamaritanTB';
+                var styleProf = safeStyleProfile();
+                if (styleProf && typeof MTAStyles !== 'undefined' && typeof MTAStyles.resolveContextRole === 'function') {
+                    var resolvedStyle = MTAStyles.resolveContextRole(styleProf, 'title_menu');
+                    if (resolvedStyle && resolvedStyle.font) titleFont = resolvedStyle.font;
+                }
+                var cw = Math.max(20, cleanBounds[2] - cleanBounds[0]);
+                var ch = Math.max(16, cleanBounds[3] - cleanBounds[1]);
+                var titleSize = Math.max(18, Math.min(72, Math.round(ch * 0.58)));
+                var patchDoc = null;
+                try {
+                    if (redrawRes && redrawRes.overlay && redrawRes.changed_pixels) {
+                        patchDoc = app.open(new File(redrawRes.overlay));
+                    }
+                    runSuspended(doc, 'Xử lý MENU / Tiêu đề', 'MTAApplyHeaderMenu', function () {
+                        if (patchDoc) MTA.duplicateOverlay(doc, patchDoc, 'REDRAW — Tiêu đề / MENU');
+                        if (titleText) {
+                            applyTextLayer(doc, doc, 'TIÊU ĐỀ / MENU', titleText, {
+                                font: titleFont,
+                                sizePx: titleSize,
+                                align: chosen.suggested_alignment === 'left' || chosen.suggested_alignment === 'right' ? chosen.suggested_alignment : 'center',
+                                tracking: 20,
+                                bold: true,
+                                italic: false,
+                                fillRgb: [18, 18, 18],
+                                strokePx: 0,
+                                anchorX: cleanBounds[0] + cw / 2,
+                                anchorY: cleanBounds[1] + ch * 0.68,
+                                angleDeg: 0
+                            });
+                        }
+                    });
+                } finally {
+                    if (patchDoc) patchDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    app.activeDocument = doc;
+                }
+                tick('Đã xử lý vùng tiêu đề / MENU.', 100);
+                return true;
+            } finally {
+                if (cleanDir) {
+                    cleanupFiles(cleanDir.fsName, ['redraw_overlay.png', 'redraw_preview.png']);
+                    try { cleanDir.remove(); } catch (_) {}
+                }
+                cleanupFiles(folder.fsName, ['input.png']);
+                try { folder.remove(); } catch (_) {}
+            }
+        }
         coverRedraw.onClick=function(){run(function(){if(redrawCover(selectedDoc()))invalidate();});};
         titleRedraw.onClick=function(){run(function(){
             var doc=selectedDoc(), bounds;
@@ -100,6 +593,15 @@ var MTARedrawTools = (function () {
             invalidate();
             tick('Đã tạo layer REDRAW — Tiêu đề.',100);
         });};
+        if (hardRedraw) {
+            hardRedraw.onClick = function () { run(function () { if (redrawHardRegion(selectedDoc())) invalidate(); }); };
+        }
+        if (sfxButton) {
+            sfxButton.onClick = function () { run(function () { if (runSfxAssist(selectedDoc())) invalidate(); }); };
+        }
+        if (headerMenuButton) {
+            headerMenuButton.onClick = function () { run(function () { if (runHeaderMenuAssist(selectedDoc())) invalidate(); }); };
+        }
     }
     return {install:install};
 }());

@@ -388,7 +388,10 @@ def _dispatch_inner(request):
         if action == 'approve_lettering':
             return service.approve_lettering(request['project'],request['run_id'],request['segment_id'],request['text'])
         if action == 'mapping':
-            return service.export_mapping(request['project'], request['run_id'])
+            return service.export_mapping(
+                request['project'], request['run_id'],
+                include_context_fonts=request.get('include_context_fonts') is True,
+            )
         if action in ('output_preflight', 'output_inspect', 'output_publish', 'output_checkpoint',
                       'output_bind', 'output_desktop_project', 'output_saved_draft'):
             from .translation import output_integrity
@@ -402,7 +405,11 @@ def _dispatch_inner(request):
                 'output_saved_draft': output_integrity.saved_draft,
             }[action](request)
         if action == 'draft_mapping':
-            return service.export_mapping(request['project'], request['run_id'], draft=True, page_ids=request.get('page_ids'))
+            return service.export_mapping(
+                request['project'], request['run_id'], draft=True,
+                page_ids=request.get('page_ids'),
+                include_context_fonts=request.get('include_context_fonts') is True,
+            )
         raise ValueError('Thao tác dịch không được hỗ trợ: ' + action)
     if operation == "doctor":
         return doctor()
@@ -422,6 +429,223 @@ def _dispatch_inner(request):
     if operation == "cover_redraw":
         from .cover_redraw import redraw_cover
         return redraw_cover(request["input"], request["bounds"], request["out"], request.get("cancel"))
+    if operation == "advanced_redraw":
+        from .advanced_redraw import redraw_hard_region
+        if not isinstance(request.get("input"), str) or not request["input"].strip():
+            raise ValueError("Thiếu đường dẫn ảnh input cho advanced_redraw")
+        if not isinstance(request.get("out"), str) or not request["out"].strip():
+            raise ValueError("Thiếu thư mục đầu ra out cho advanced_redraw")
+        if "bounds" not in request:
+            raise ValueError("Thiếu tọa độ vùng bounds cho advanced_redraw")
+        mode = request.get("mode", "auto")
+        if not isinstance(mode, str):
+            raise ValueError("mode phải là chuỗi hợp lệ")
+        return redraw_hard_region(
+            request["input"],
+            request["bounds"],
+            request["out"],
+            mode=mode,
+            protect_line_art=request.get("protect_line_art", True) is not False,
+            allow_ai_lama=request.get("allow_ai_lama", True) is not False,
+            cancel=request.get("cancel"),
+        )
+    if operation == "sfx_scan_page":
+        from . import context_font_selector, sfx_engine
+        image_path, manifest_path, manifest, bubble_boxes = _resolve_image_and_manifest(request)
+        save_manifest = bool(request.get("save_manifest", False))
+        if save_manifest and manifest_path is None:
+            raise ValueError("save_manifest=True yêu cầu truyền manifest")
+        raw_min_area = request.get("min_area", 180)
+        if raw_min_area is None:
+            raw_min_area = 180
+        if isinstance(raw_min_area, bool) or not isinstance(raw_min_area, (int, float)):
+            raise ValueError("min_area phải là số nguyên >= 1")
+        min_area = int(raw_min_area)
+        if min_area < 1:
+            raise ValueError("min_area phải >= 1")
+        available_fonts = request.get("available_fonts") or ()
+        style_profile = request.get("style_profile")
+        items = sfx_engine.scan_page_sfx(image_path, bubble_boxes=bubble_boxes, min_area=min_area)
+        for item in items:
+            trans = item.get("translation") if isinstance(item.get("translation"), dict) else {}
+            vi_text = str(item.get("vi") or item.get("vi_sfx") or trans.get("vi_sfx") or "")
+            jp_text = str(item.get("jp") or item.get("raw_ocr") or "")
+            item["font_recommendation"] = context_font_selector.recommend_sfx_font(
+                item,
+                text_vi=vi_text,
+                text_jp=jp_text,
+                available_fonts=available_fonts,
+                style_profile=style_profile,
+            )
+        if save_manifest:
+            manifest["sfx_regions"] = []
+            for item in items:
+                sfx_engine.upsert_sfx_region(manifest, item)
+            write_json(manifest_path, manifest)
+            items = manifest["sfx_regions"]
+            return {"sfx_regions": items, "manifest": str(manifest_path), "saved": True}
+        return {"sfx_regions": items}
+    if operation == "sfx_translate":
+        from . import context_font_selector, sfx_engine
+        jp = request.get("jp")
+        if not isinstance(jp, str):
+            raise ValueError("Thiếu chuỗi tiếng Nhật jp cho sfx_translate")
+        context_hint = str(request.get("context_hint") or "")
+        box = request.get("box")
+        if box is not None:
+            if not isinstance(box, (list, tuple)) or len(box) != 4 or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) for v in box
+            ):
+                raise ValueError("box phải có 4 số [x, y, w, h]")
+            box = [int(round(v)) for v in box]
+        visual_style = str(request.get("visual_style") or "")
+        available_fonts = request.get("available_fonts") or ()
+        style_profile = request.get("style_profile")
+        translated = sfx_engine.translate_sfx_jp(jp, context_hint=context_hint)
+        sfx_meta = {
+            "recommended_font_role": translated.get("recommended_font_role"),
+            "visual_style": visual_style,
+            "fill_color": translated.get("fill_color"),
+            "stroke_color": translated.get("stroke_color"),
+        }
+        if box is not None:
+            sfx_meta["box"] = box
+        font_rec = context_font_selector.recommend_sfx_font(
+            sfx_meta,
+            text_vi=translated.get("vi_sfx", ""),
+            text_jp=jp,
+            visual_style=visual_style,
+            available_fonts=available_fonts,
+            style_profile=style_profile,
+        )
+        return {**translated, "font_recommendation": font_rec}
+    if operation == "sfx_upsert_region":
+        from . import context_font_selector, sfx_engine
+        from .io import validate_manifest
+        raw_manifest = request.get("manifest")
+        if not isinstance(raw_manifest, str) or not raw_manifest.strip():
+            raise ValueError("Thiếu đường dẫn manifest cho sfx_upsert_region")
+        manifest_path = Path(raw_manifest).expanduser().resolve()
+        if not manifest_path.is_file():
+            raise ValueError(f"Không tìm thấy manifest: {manifest_path}")
+        manifest = validate_manifest(read_json(manifest_path))
+        sfx_region = request.get("sfx_region")
+        if not isinstance(sfx_region, dict):
+            raise ValueError("sfx_region phải là dict hợp lệ")
+        entry = dict(sfx_region)
+        jp_text = str(entry.get("jp") or entry.get("raw_ocr") or "")
+        trans = entry.get("translation") if isinstance(entry.get("translation"), dict) else None
+        if jp_text and trans is None and "vi_sfx" not in entry and "vi" not in entry:
+            trans = sfx_engine.translate_sfx_jp(jp_text, context_hint=str(entry.get("redraw_difficulty") or ""))
+            entry["translation"] = trans
+            if trans.get("vi_sfx"):
+                entry["vi_sfx"] = trans["vi_sfx"]
+        vi_text = str(entry.get("vi") or entry.get("vi_sfx") or (trans.get("vi_sfx") if isinstance(trans, dict) else "") or "")
+        if request.get("available_fonts") is not None or request.get("style_profile") is not None or "font_recommendation" not in entry:
+            entry["font_recommendation"] = context_font_selector.recommend_sfx_font(
+                entry,
+                text_vi=vi_text,
+                text_jp=jp_text,
+                available_fonts=request.get("available_fonts") or (),
+                style_profile=request.get("style_profile"),
+            )
+        updated = sfx_engine.upsert_sfx_region(manifest, entry)
+        bubble_boxes = request.get("bubble_boxes")
+        if bubble_boxes is None:
+            bubble_boxes = [
+                r["box"] for r in manifest.get("regions", [])
+                if isinstance(r, dict) and isinstance(r.get("box"), list) and len(r["box"]) == 4
+            ]
+        page_size = request.get("page_size")
+        if page_size is not None:
+            if (isinstance(page_size, dict) and "width" in page_size and "height" in page_size
+                    and not isinstance(page_size["width"], bool) and not isinstance(page_size["height"], bool)):
+                pw, ph = int(page_size["width"]), int(page_size["height"])
+            elif (isinstance(page_size, (list, tuple)) and len(page_size) == 2
+                    and not isinstance(page_size[0], bool) and not isinstance(page_size[1], bool)):
+                pw, ph = int(page_size[0]), int(page_size[1])
+            else:
+                raise ValueError("page_size phải là [width, height] hoặc {width, height}")
+            if pw < 1 or ph < 1:
+                raise ValueError("page_size phải có kích thước dương")
+            shape_or_img = (ph, pw)
+        else:
+            orig_img = manifest_path.parent / "original.png"
+            shape_or_img = orig_img if orig_img.is_file() else (int(manifest["height"]), int(manifest["width"]))
+        placement = sfx_engine.plan_sfx_placement(
+            updated,
+            shape_or_img,
+            bubble_boxes=bubble_boxes,
+            mode=request.get("mode"),
+        )
+        write_json(manifest_path, manifest)
+        return {
+            "sfx_region": updated,
+            "placement": placement,
+            "sfx_regions": manifest["sfx_regions"],
+            "manifest": str(manifest_path),
+        }
+    if operation == "header_menu_detect":
+        from . import header_menu_assist
+        image_path, manifest_path, manifest, bubble_boxes = _resolve_image_and_manifest(request)
+        save_manifest = bool(request.get("save_manifest", False))
+        if save_manifest and manifest_path is None:
+            raise ValueError("save_manifest=True yêu cầu truyền manifest")
+        detected = header_menu_assist.detect_header_menu_regions(image_path, bubble_boxes=bubble_boxes)
+        if save_manifest:
+            header_menu_assist.upsert_header_regions(manifest, detected["header_regions"])
+            write_json(manifest_path, manifest)
+            return {**detected, "manifest": str(manifest_path), "saved": True}
+        return detected
+    if operation == "context_font_recommend":
+        from . import context_font_selector
+        kind = str(request.get("kind") or "dialogue").strip().lower()
+        if kind not in ("dialogue", "sfx"):
+            raise ValueError("kind chỉ hỗ trợ 'dialogue' hoặc 'sfx'")
+        region = request.get("region")
+        if region is not None and not isinstance(region, dict):
+            raise ValueError("region phải là dict hoặc null")
+        text_vi = str(request.get("text_vi") or "")
+        text_jp = str(request.get("text_jp") or "")
+        available_fonts = request.get("available_fonts") or ()
+        style_profile = request.get("style_profile")
+        if kind == "sfx":
+            return context_font_selector.recommend_sfx_font(
+                region,
+                text_vi=text_vi,
+                text_jp=text_jp,
+                visual_style=str(request.get("visual_style") or ""),
+                available_fonts=available_fonts,
+                style_profile=style_profile,
+            )
+        page_height = request.get("page_height", 1440)
+        try:
+            page_height = float(page_height)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("page_height phải là số hợp lệ") from exc
+        if page_height <= 0:
+            raise ValueError("page_height phải lớn hơn 0")
+        return context_font_selector.recommend_dialogue_font(
+            region,
+            text_vi=text_vi,
+            text_jp=text_jp,
+            flags=request.get("flags") or (),
+            available_fonts=available_fonts,
+            style_profile=style_profile,
+            page_height=page_height,
+        )
+    if operation == "bubble_learning_summary":
+        from . import engine_learning
+        raw_store = request.get("store_path")
+        store_p = Path(raw_store).expanduser().resolve() if isinstance(raw_store, str) and raw_store.strip() else None
+        store = engine_learning.load_store(store_p)
+        info = engine_learning.summary(store_p)
+        info["archetypes"] = list(engine_learning.BUBBLE_ARCHETYPES)
+        info["archetype_priors"] = {
+            arch: engine_learning.recommend_archetype_priors(store, arch)
+            for arch in engine_learning.BUBBLE_ARCHETYPES
+        }
+        return info
     if operation == "model_preview":
         from .model_preview import preview
         return preview(request['input'], request['out'], request['method'], bool(request.get('lama')), request.get('cancel'), bool(request.get('protect_faces')), request.get('inpaint'))
@@ -487,6 +711,51 @@ def _dispatch_inner(request):
         from .engine_1107 import render
         return render(request['manifest'], request['mapping'], request.get('cancel'), request.get('preview', False))
     raise ValueError("Thao tác không được hỗ trợ: " + str(operation))
+
+
+def _resolve_image_and_manifest(request):
+    """Resolve (image_path, manifest_path, manifest, bubble_boxes) for page-level tools."""
+    from .io import validate_manifest
+    manifest_path = None
+    manifest = None
+    raw_manifest = request.get("manifest")
+    if isinstance(raw_manifest, str) and raw_manifest.strip():
+        manifest_path = Path(raw_manifest).expanduser().resolve()
+        if not manifest_path.is_file():
+            raise ValueError(f"Không tìm thấy manifest: {manifest_path}")
+        manifest = validate_manifest(read_json(manifest_path))
+    elif raw_manifest is not None:
+        raise ValueError("manifest phải là đường dẫn file hợp lệ")
+
+    raw_input = request.get("input")
+    if isinstance(raw_input, str) and raw_input.strip():
+        image_path = Path(raw_input).expanduser().resolve()
+    elif manifest is not None and manifest_path is not None:
+        orig = manifest_path.parent / "original.png"
+        if orig.is_file():
+            image_path = orig
+        elif isinstance(manifest.get("input"), str) and manifest["input"].strip():
+            image_path = Path(manifest["input"]).expanduser().resolve()
+        else:
+            raise ValueError("Thiếu đường dẫn ảnh input")
+    else:
+        raise ValueError("Cần đường dẫn ảnh input hoặc manifest")
+
+    if not image_path.is_file():
+        raise ValueError(f"Không tìm thấy ảnh đầu vào: {image_path}")
+
+    bubble_boxes = request.get("bubble_boxes")
+    if bubble_boxes is None:
+        if manifest is not None:
+            bubble_boxes = [
+                r["box"] for r in manifest.get("regions", [])
+                if isinstance(r, dict) and isinstance(r.get("box"), list) and len(r["box"]) == 4
+            ]
+        else:
+            bubble_boxes = ()
+    elif not isinstance(bubble_boxes, (list, tuple)):
+        raise ValueError("bubble_boxes phải là danh sách tọa độ")
+    return image_path, manifest_path, manifest, bubble_boxes
 
 
 def _norm_font_key(name):

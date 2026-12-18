@@ -1,6 +1,20 @@
 /* Series lettering profiles. ES3-compatible; no Photoshop or TypeR runtime dependency. */
 var MTAStyles = (function () {
     var roles=['dialogue','box','shout'];
+    var extendedRoles=['dialogue','box','shout','thought','whisper','title_menu','sfx_impact','sfx_slash','sfx_soft','sfx_tremble','sfx_sizzle'];
+    var contextFallbacks={
+        dialogue:['dialogue'],
+        box:['box','dialogue'],
+        shout:['shout'],
+        thought:['thought','box','dialogue'],
+        whisper:['whisper','dialogue'],
+        title_menu:['title_menu','box'],
+        sfx_impact:['sfx_impact','shout'],
+        sfx_slash:['sfx_slash','sfx_impact','shout'],
+        sfx_tremble:['sfx_tremble','shout'],
+        sfx_soft:['sfx_soft','shout'],
+        sfx_sizzle:['sfx_sizzle','sfx_soft','sfx_impact','shout']
+    };
     function copy(o){return MJSON.parse(MJSON.stringify(o));}
     function trim(s){return String(s||'').replace(/^\s+|\s+$/g,'');}
     function number(v,low,high,label){
@@ -30,7 +44,7 @@ var MTAStyles = (function () {
         if(!p || !trim(p.id) || !trim(p.name) || !(p.styles instanceof Array) || p.styles.length>500)throw Error('Bộ style không hợp lệ (tối đa 500 style).');
         var out={id:trim(p.id),name:trim(p.name),styles:[],roles:{}},ids={},i,s;
         for(i=0;i<p.styles.length;i++){s=style(p.styles[i]);if(ids['$'+s.id])throw Error('ID style bị lặp: '+s.id);ids['$'+s.id]=true;out.styles.push(s);}
-        for(i=0;i<roles.length;i++){var id=p.roles&&p.roles[roles[i]];if(id){if(!ids['$'+id])throw Error('Vai trò tham chiếu style không tồn tại.');out.roles[roles[i]]=id;}}
+        for(i=0;i<extendedRoles.length;i++){var id=p.roles&&p.roles[extendedRoles[i]];if(id){if(!ids['$'+id])throw Error('Vai trò tham chiếu style không tồn tại.');out.roles[extendedRoles[i]]=id;}}
         return out;
     }
     function library(data){
@@ -76,6 +90,14 @@ var MTAStyles = (function () {
         warnings.push('Nhập font, cỡ, RGB, giãn dòng, tracking, đậm/nghiêng giả, tiền tố và viền ngoài. Căn giữa và khung chữ ngang do bộ dàn chữ quản lý; các thuộc tính TypeR khác không được nhập.');
         return {styles:out,warnings:warnings};
     }
+    function isCoreRole(role){for(var i=0;i<roles.length;i++)if(roles[i]===role)return true;return false;}
+    function resolveContextRole(p,contextRole){
+        if(!p || !p.roles || !contextRole)return null;
+        var role=trim(contextRole),candidates=contextFallbacks[role],i,st;
+        if(!candidates)candidates=role.indexOf('sfx_')===0?[role,'shout']:[role,'dialogue'];
+        for(i=0;i<candidates.length;i++){st=find(p,p.roles[candidates[i]]);if(st)return st;}
+        return null;
+    }
     function resolve(p,text,role,explicit){
         var selected=explicit?find(p,explicit):null,prefix='',i,j;
         if(explicit&&!selected)throw Error('Style đã chọn không còn tồn tại.');
@@ -83,7 +105,10 @@ var MTAStyles = (function () {
             var candidate=p.styles[i].prefixes[j];
             if(text.substr(0,candidate.length)===candidate && candidate.length>prefix.length){if(!explicit)selected=p.styles[i];prefix=candidate;}
         }
-        if(!selected)selected=find(p,p&&p.roles[role]);
+        if(!selected){
+            selected=find(p,p&&p.roles[role]);
+            if(!selected && role && !isCoreRole(role))selected=resolveContextRole(p,role);
+        }
         return {style:selected,text:prefix?trim(text.substr(prefix.length)):text};
     }
     function prepare(options,region,text,resolution){
@@ -100,5 +125,5 @@ var MTAStyles = (function () {
         }
         return {options:out,text:result.text};
     }
-    return {copy:copy,style:style,profile:profile,library:library,find:find,defaults:defaults,missingFonts:missingFonts,importTypeR:importTypeR,resolve:resolve,prepare:prepare};
+    return {copy:copy,style:style,profile:profile,library:library,find:find,defaults:defaults,missingFonts:missingFonts,importTypeR:importTypeR,resolveContextRole:resolveContextRole,resolve:resolve,prepare:prepare};
 })();

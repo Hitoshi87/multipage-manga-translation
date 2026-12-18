@@ -145,6 +145,7 @@ VI_COMPOUNDS = frozenset((
 ))
 
 SMOOTHING = (.97, .94, .91, .88, .85, .82, .79, .76, .73, .70, .67, .64, .61, .58)
+SAFE_MICRO_LEADING_FLOOR = 1.12
 _OPEN = re.compile('[“‘(]')
 _CLOSE = re.compile('[”’)]')
 _OPEN_END = re.compile('[“‘(]$')
@@ -153,6 +154,12 @@ _CLAUSE_END = frozenset(',.!?;:…')
 _HYPHEN_SPLIT = re.compile(
     r'^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[\u2013\u2014-])([A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,}[^\s\u2013\u2014-]*)$'
     r'|^([^\s\u2013\u2014-]*[A-Za-z\u00c0-\u024f\u1e00-\u1eff]{2,})([\u2013\u2014-]{2,}[.!?\u2026\u201d\u2019)]*)$'
+)
+_EMERGENCY_SEP_SPLIT = re.compile(
+    r'^([^\s\u2013\u2014/-]*[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]+[\u2013\u2014/-])([A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff].*)$'
+)
+_EMERGENCY_PUNCT_SPLIT = re.compile(
+    r'^([^\s]*[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff](?:[,;:\u2026]+|\.{2,}|[!?]{2,}))([\u201c\u2018"(]?[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff]{2,}.*)$'
 )
 _ONSET_RE = re.compile(r'^(ngh|ng|gh|gi|kh|nh|ph|th|tr|ch|qu|[bcdđghklmnpqrstvx])?')
 _VOWEL_RE = re.compile(r'[aăâeêioôơuưy]')
@@ -307,10 +314,41 @@ def _is_proper_pair(left_src, right_src, is_first_tok):
     return False
 
 
-def _tokenize_paragraph(p):
+def _emergency_split_token(word):
+    """Split a token at internal hyphens/dashes/slashes/punctuation without stranding trailing marks."""
+    parts = []
+    cur = word
+    for _ in range(6):
+        m = _EMERGENCY_SEP_SPLIT.match(cur)
+        if m:
+            parts.append(m.group(1))
+            cur = m.group(2)
+            continue
+        m = _EMERGENCY_PUNCT_SPLIT.match(cur)
+        if m:
+            parts.append(m.group(1))
+            cur = m.group(2)
+            continue
+        m = _HYPHEN_SPLIT.match(cur)
+        if m:
+            parts.append(m.group(1) or m.group(3))
+            cur = m.group(2) or m.group(4)
+            continue
+        break
+    parts.append(cur)
+    return parts
+
+
+def _tokenize_paragraph(p, emergency_split=False):
     raw = p.strip().split() or ['']
     tokens, glue = [], []
     for w in raw:
+        if emergency_split:
+            parts = _emergency_split_token(w)
+            for idx, part in enumerate(parts):
+                tokens.append(part)
+                glue.append(idx + 1 < len(parts))
+            continue
         m = _HYPHEN_SPLIT.match(w)
         if m:
             tokens.append(m.group(1) or m.group(3))
@@ -323,7 +361,7 @@ def _tokenize_paragraph(p):
     return tokens, glue
 
 
-def wrap_scored(paragraphs, widths, measure, source_paragraphs=None):
+def wrap_scored(paragraphs, widths, measure, source_paragraphs=None, emergency_split=False):
     """Three-tier line breaking: hard width fit + semantic cost + visual raggedness.
 
     Returns (quality_cost, lines) or None. When `source_paragraphs` is given
@@ -332,7 +370,7 @@ def wrap_scored(paragraphs, widths, measure, source_paragraphs=None):
     """
     words, glues = [], []
     for p in paragraphs:
-        ws, gs = _tokenize_paragraph(p)
+        ws, gs = _tokenize_paragraph(p, emergency_split=emergency_split)
         words.append(ws)
         glues.append(gs)
     src_words = None
@@ -340,7 +378,7 @@ def wrap_scored(paragraphs, widths, measure, source_paragraphs=None):
         candidate_src = []
         ok_src = True
         for i, sp in enumerate(source_paragraphs):
-            sws, _ = _tokenize_paragraph(sp)
+            sws, _ = _tokenize_paragraph(sp, emergency_split=emergency_split)
             if len(sws) != len(words[i]):
                 ok_src = False
                 break
@@ -490,7 +528,10 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
         acc = o.get('accRatio', ref_ratio * .78) * size
         cap = o.get('capRatio', ref_ratio * .56) * size
         top0 = cy0 + dy - acc - (n - 1) * lead / 2 + cap / 2
-        pad = min(max(2.0, size * .12), max(2.0, max_width * .04))
+        if o.get('compactPad'):
+            pad = min(max(1.0, size * .05), max(1.0, max_width * .02))
+        else:
+            pad = min(max(2.0, size * .12), max(2.0, max_width * .04))
         spans, widths = [], []
         total_width = 0
         for row in range(n):
@@ -500,7 +541,13 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
             spans.append(sp)
             widths.append(sp[1] - sp[0] - 2 * pad)
             total_width += widths[-1]
-        wrapped = wrap_scored(paragraphs, widths, lambda t: unit_width(t) * size if t else 0, o.get('sourceParagraphs'))
+        wrapped = wrap_scored(
+            paragraphs,
+            widths,
+            lambda t: unit_width(t) * size if t else 0,
+            o.get('sourceParagraphs'),
+            emergency_split=bool(o.get('emergencySplit')),
+        )
         if not wrapped:
             return None
         lines = wrapped[1]
@@ -523,15 +570,32 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
             max_lw = max(1.0, max(line_widths))
             pinch = 0.0
             mid_max = 0.0
+            mid_sum = 0.0
+            mid_band_max = 0.0
             for idx in range(1, len(line_widths) - 1):
                 lw_i = line_widths[idx]
+                mid_sum += lw_i
                 if lw_i > mid_max:
                     mid_max = lw_i
+                if widths[idx] > mid_band_max:
+                    mid_band_max = widths[idx]
                 nb = min(line_widths[idx - 1], line_widths[idx + 1])
                 if lw_i < nb:
                     pinch += (nb - lw_i) / max_lw
             bulge = (max(0.0, line_widths[0] - mid_max * 1.05) + max(0.0, line_widths[-1] - mid_max * 1.05)) / max_lw
             sil = .85 * pinch + .55 * bulge
+            # Oval diamond / belly balance bonus: gently reward wider middle lines in
+            # tapered oval balloons when silhouette has no pinch or cap bulge.
+            cap_band_avg = 0.5 * (widths[0] + widths[-1])
+            if pinch == 0.0 and bulge == 0.0 and mid_band_max > cap_band_avg * 1.04:
+                mid_avg = mid_sum / (len(line_widths) - 2)
+                cap_avg = 0.5 * (line_widths[0] + line_widths[-1])
+                if (mid_avg > cap_avg
+                        and line_widths[0] <= mid_max and line_widths[-1] <= mid_max
+                        and line_widths[0] >= mid_max * 0.42 and line_widths[-1] >= mid_max * 0.42):
+                    belly_diff = min(0.30, (mid_avg - cap_avg) / max_lw)
+                    cap_sym = 1.0 - min(0.5, abs(line_widths[0] - line_widths[-1]) / max_lw)
+                    sil -= 0.22 * belly_diff * cap_sym
         fill = used * rh / max(1, area)
         sparse = o.get('fillWeight', 5) * max(0, o.get('fillTarget', .38) - fill)
         quality = (wrapped[0] / 2.5 + sil + 3 * abs(axis - cx0) / max(1, bw) + 3 * abs(dy) / max(1, bh) + sparse)
@@ -557,6 +621,11 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
 
     best = feasible(o['min'])
     if not best:
+        if (not o.get('_microTried')
+                and o.get('microRescue', True) is not False
+                and o.get('sizePolicy') != 'fixed'
+                and _is_micro_bubble_eligible(shape, paragraphs)):
+            return plan_micro_bubble_fit(shape, paragraphs, unit_width, ref_ratio, o)
         return None
     top = feasible(o['max'])
     if top:
@@ -588,6 +657,79 @@ def plan_layout(shape, paragraphs, unit_width, ref_ratio, o):
         if bigger and bigger['size'] > best['size'] and bigger['fill'] > best['fill']:
             best = bigger
     return best
+
+
+def _is_micro_bubble_eligible(shape, paragraphs):
+    """True for tiny/narrow bubbles (<75px minor dim) or <=3 short words in narrow balloons."""
+    bw, bh = shape['box'][2], shape['box'][3]
+    minor = min(bw, bh)
+    if minor < 75:
+        return True
+    if minor >= 100:
+        return False
+    word_count = 0
+    max_wlen = 0
+    for p in paragraphs:
+        for w in p.strip().split():
+            word_count += 1
+            if len(w) > max_wlen:
+                max_wlen = len(w)
+    return 1 <= word_count <= 3 and max_wlen <= 16
+
+
+def _has_emergency_splittable_tokens(paragraphs):
+    for p in paragraphs:
+        n_ws, _ = _tokenize_paragraph(p, emergency_split=False)
+        e_ws, _ = _tokenize_paragraph(p, emergency_split=True)
+        if len(e_ws) > len(n_ws):
+            return True
+    return False
+
+
+def plan_micro_bubble_fit(shape, paragraphs, unit_width, ref_ratio, o):
+    """Compact rescue planner for tiny/narrow bubbles when standard fit fails.
+
+    Tries tighter horizontal padding, a safe leading floor (>= 1.12 so Vietnamese
+    stacked diacritics never collide), and hyphen/punctuation-aware emergency token
+    splitting ONLY when normal fit returns None.
+    """
+    base_cfg = dict(o, _microTried=True)
+    normal = plan_layout(shape, paragraphs, unit_width, ref_ratio, base_cfg)
+    if normal:
+        return normal
+    if o.get('sizePolicy') == 'fixed':
+        return None
+
+    orig_lead = float(o['leading'])
+    safe_base_lead = max(SAFE_MICRO_LEADING_FLOOR, orig_lead)
+    lead_steps = [safe_base_lead]
+    if safe_base_lead > 1.18:
+        lead_steps.append(1.18)
+    if safe_base_lead > SAFE_MICRO_LEADING_FLOOR:
+        lead_steps.append(SAFE_MICRO_LEADING_FLOOR)
+
+    can_split = _has_emergency_splittable_tokens(paragraphs)
+    attempts = []
+    for idx, ld in enumerate(lead_steps):
+        name = 'compact_pad' if idx == 0 else ('compact_pad_leading_mid' if ld > SAFE_MICRO_LEADING_FLOOR else 'compact_pad_leading')
+        attempts.append((name, ld, False))
+    if can_split:
+        attempts.append(('emergency_split', safe_base_lead, True))
+        if safe_base_lead > SAFE_MICRO_LEADING_FLOOR:
+            attempts.append(('compact_full', SAFE_MICRO_LEADING_FLOOR, True))
+
+    for strategy, ld, use_split in attempts:
+        cfg = dict(o, leading=ld, compactPad=True, emergencySplit=use_split, _microTried=True)
+        cfg.pop('_wrapPrep', None)
+        cfg.pop('_candidateMemo', None)
+        res = plan_layout(shape, paragraphs, unit_width, ref_ratio, cfg)
+        if res:
+            res = dict(res)
+            res['microRescue'] = True
+            res['rescueStrategy'] = strategy
+            res['leadingRatio'] = ld
+            return res
+    return None
 
 
 def layout_candidates(shape, paragraphs, unit_width, ref_ratio, o):

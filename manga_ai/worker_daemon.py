@@ -63,6 +63,8 @@ HEAVY_INPAINT_CACHES = (
 )
 
 MAX_DAEMON_RSS_KIB = int(3.0 * 1024 * 1024)
+HEAVY_BATCH_OPERATIONS = frozenset(('scan_and_ocr_batch', 'run_engine', 'model_batch_clean'))
+GC_TRIM_INTERVAL = 2
 
 
 def current_rss_kib() -> int:
@@ -245,6 +247,7 @@ class MemoryBudgetTracker:
         self.constrained = False
         self.accel = None
         self.last_pressure_check = -float('inf')
+        self.heavy_jobs_since_gc = 0
 
     def _release_under_pressure(self):
         if time.monotonic() - self.last_pressure_check < 2:
@@ -269,7 +272,10 @@ class MemoryBudgetTracker:
             return released + self._release_under_pressure()
         constrained = should_constrain_memory()
         if self.active_stage != stage or (constrained and not self.constrained):
-            released.extend(release_models(keep_stage=stage)['released'])
+            evicted = release_models(keep_stage=stage)['released']
+            released.extend(evicted)
+            if evicted:
+                self.heavy_jobs_since_gc = 0
         self.constrained = constrained
         self.active_stage = stage
         return released
@@ -280,12 +286,20 @@ class MemoryBudgetTracker:
             return self._release_under_pressure()
         if current_rss_kib() >= MAX_DAEMON_RSS_KIB or system_memory_tight(20):
             self.active_stage = None
+            self.heavy_jobs_since_gc = 0
             return release_models(None)['released']
         if stage == 'clean' and failed:
             released = _clear_targets(HEAVY_INPAINT_CACHES)
             if released:
                 gc.collect()
+                self.heavy_jobs_since_gc = 0
             return released
+        if operation in HEAVY_BATCH_OPERATIONS:
+            self.heavy_jobs_since_gc += 1
+            if self.heavy_jobs_since_gc >= GC_TRIM_INTERVAL:
+                gc.collect()
+                _empty_torch_cache()
+                self.heavy_jobs_since_gc = 0
         return []
 
 

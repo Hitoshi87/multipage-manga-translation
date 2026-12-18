@@ -98,7 +98,13 @@ def reconcile(scope, observations, targets, revisions):
 
 _LABEL = re.compile(r'^([^:、。！？\n]{1,22}):\s*(.+)$', re.DOTALL)
 _VOCATIVE = re.compile(r'^([^、。！？,:\n]{1,22})[、,]')
-_HONORIFICS = ('ちゃん', 'くん', 'さま', 'さん', '先生', '君', '様')
+_HONORIFICS = ('ちゃん', 'くん', 'さま', 'さん', '先生', '君', '様', '先輩', 'せんぱい', '殿')
+_TIME_CUT = re.compile(r'^(?:翌朝|翌日|その翌日|数日後|一週間後|そのころ|その頃|一方)(?:[、。….\s]|$)')
+_VOCATIVE_CALL = re.compile(
+    r'^(?:あの|おい|ねえ|ねぇ|なあ|なぁ)?[^、。！？,:\s]{1,18}'
+    r'(?:ちゃん|くん|さま|さん|先生|君|様|先輩|せんぱい|殿)[っッ、,!！?？…]'
+    r'|^(?:おい|ねえ|ねぇ|なあ|なぁ)[、,\s]?[^、。！？,:\s]{2,16}[、,!！?？…]'
+)
 
 
 def direct_address(text, aliases):
@@ -113,10 +119,14 @@ def direct_address(text, aliases):
             continue
         for title in _HONORIFICS:
             cue = name + title
-            if (re.fullmatch(r'(?:あの|おい|ねえ|すいません|すみません|いいか)?' + re.escape(cue)
+            if (re.fullmatch(r'(?:あの|おい|ねえ|ねぇ|なあ|なぁ|すいません|すみません|いいか)?' + re.escape(cue)
                              + r'(?:[っッ、,!?.…]*|俺.*|私.*|大丈夫.*|いらっしゃい.*)', line)
                     or re.search(r'(?:だね|だよ|ですよ|ですか|ますよ|だろ|[、,!?])' + re.escape(cue)
                                  + r'[っッ!?.…]*$', line)):
+                matches.update(ids)
+        if len(name) >= 2:
+            if (re.fullmatch(r'(?:おい|ねえ|ねぇ|なあ|なぁ)' + re.escape(name) + r'[っッ、,!?.…]*', line)
+                    or re.match(r'^' + re.escape(name) + r'[、,!?.…]+(?:ちょっと|いいか|頼む|おい|大丈夫)', line)):
                 matches.update(ids)
     return next(iter(matches)) if len(matches) == 1 else None
 
@@ -153,3 +163,109 @@ def character_candidates(text, aliases):
             'addressee': candidate(vocative, 'leading_vocative'),
             'mentions': [{'spelling': name, 'ids': sorted(names[name])}
                          for name in sorted(names) if mentioned(name)][:8]}
+
+
+def is_vocative_turn(text, aliases=None):
+    """Return True when ``text`` contains an explicit direct vocative/name-call."""
+    if aliases and direct_address(text, aliases) is not None:
+        return True
+    line = re.sub(r'\s+', '', normalized(text))
+    if not line or any(c in line for c in '「」『』“”'):
+        return False
+    if _VOCATIVE_CALL.search(line):
+        return True
+    labelled = _LABEL.match(line)
+    dialogue = labelled[2] if labelled else line
+    addressed = _VOCATIVE.match(dialogue)
+    if addressed:
+        head = addressed[1].strip()
+        if head.endswith(_HONORIFICS):
+            return True
+    return False
+
+
+def _page_ordinal(turn):
+    val = turn.get('page_ordinal')
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def is_qa_page_turn_pair(prev_turn, curr_turn, positions=None):
+    """Return True when an adjacent question and reply/target straddle an immediate page turn."""
+    if not isinstance(prev_turn, dict) or not isinstance(curr_turn, dict):
+        return False
+    prev_jp = normalized(prev_turn.get('jp') or '')
+    if '?' not in prev_jp and '？' not in prev_jp:
+        return False
+    p_prev, p_curr = _page_ordinal(prev_turn), _page_ordinal(curr_turn)
+    if p_prev is not None and p_curr is not None:
+        if p_curr - p_prev not in (0, 1):
+            return False
+    if positions and prev_turn.get('id') in positions and curr_turn.get('id') in positions:
+        return positions[prev_turn['id']] + 1 == positions[curr_turn['id']]
+    return True
+
+
+def prioritize_context_turns(context_turns, targets, *, positions=None, approved_ids=(), aliases=None):
+    """Score context turns with boosted retention for vocative calls and page-turn QA pairs."""
+    if not context_turns or not targets:
+        return {'kept': [], 'decisions': []}
+    first_target = targets[0]
+    approved = set(approved_ids or ())
+    decisions = []
+    following = first_target
+    stopped = False
+    for distance, turn in enumerate(reversed(context_turns), 1):
+        jp = normalized(turn.get('jp') or '').strip()
+        p_turn, p_follow = _page_ordinal(turn), _page_ordinal(following)
+        page_gap = (p_follow - p_turn) if (p_turn is not None and p_follow is not None) else None
+        if (page_gap is not None and page_gap > 1) or (
+                following.get('source_status') == 'verified' and _TIME_CUT.match(normalized(following.get('jp') or '').strip())):
+            stopped = True
+        adjacent = True
+        if positions and turn.get('id') in positions and following.get('id') in positions:
+            adjacent = positions[turn['id']] + 1 == positions[following['id']]
+        reasons = []
+        boost = 0.0
+        if stopped:
+            rank = 0
+            reasons.append('scene_break')
+        else:
+            rank = 2 if distance <= 3 or (p_turn is not None and _page_ordinal(first_target) == p_turn) else 0
+            if rank == 2:
+                reasons.append('recent')
+            if turn.get('id') in approved:
+                rank = max(rank, 4)
+                reasons.append('approved')
+            if distance == 1 and adjacent:
+                rank = max(rank, 5)
+                reasons.append('adjacent')
+            if is_vocative_turn(jp, aliases):
+                rank = max(rank, 5)
+                boost += 1.5
+                reasons.append('vocative')
+            if adjacent and ('?' in jp or '？' in jp) and (page_gap is None or page_gap in (0, 1)):
+                rank = max(rank, 5)
+                boost += 1.5
+                reasons.append('qa_page_turn' if page_gap == 1 else 'question')
+                if following is not first_target and decisions:
+                    prev_dec = decisions[-1]
+                    prev_dec['rank'] = max(prev_dec['rank'], 5)
+                    prev_dec['boost'] = round(prev_dec['boost'] + 1.5, 2)
+                    tag = 'qa_page_turn_reply' if page_gap == 1 else 'reply'
+                    if tag not in prev_dec['reasons']:
+                        prev_dec['reasons'].append(tag)
+            if not reasons:
+                reasons.append('older')
+        decisions.append({
+            'id': turn.get('id'),
+            'page_id': turn.get('page_id'),
+            'rank': rank,
+            'boost': round(boost, 2),
+            'reasons': reasons,
+        })
+        following = turn
+    decisions.reverse()
+    kept = [t for t, dec in zip(context_turns, decisions) if dec['rank'] > 0]
+    return {'kept': kept, 'decisions': decisions}

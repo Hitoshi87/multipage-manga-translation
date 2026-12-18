@@ -24,6 +24,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -47,7 +48,143 @@ MAX_LEXICON_SERIES = 600
 MAX_CONFUSIONS_GLOBAL = 400
 MAX_CONFUSIONS_SERIES = 200
 MAX_COST_SAMPLES = 1200
+MAX_ARCHETYPE_SAMPLES = 200
 MAX_HISTORY = 50
+
+BUBBLE_ARCHETYPES = (
+    'narrow_vertical',
+    'micro_pill',
+    'oval_standard',
+    'starburst_shout',
+    'box_caption',
+    'double_conjoined',
+    'cloud_thought',
+    'borderless_float',
+)
+
+ARCHETYPE_DEFAULT_PRIORS: dict[str, dict] = {
+    'narrow_vertical': {
+        'safe_inset_ratio': 0.07,
+        'ocr_pad_ratio': 0.08,
+        'sfx_disambiguation_confidence': 0.85,
+        'needs_micro_fit': True,
+        'strip_border_strokes': True,
+    },
+    'micro_pill': {
+        'safe_inset_ratio': 0.06,
+        'ocr_pad_ratio': 0.10,
+        'sfx_disambiguation_confidence': 0.78,
+        'needs_micro_fit': True,
+        'strip_border_strokes': True,
+    },
+    'oval_standard': {
+        'safe_inset_ratio': 0.11,
+        'ocr_pad_ratio': 0.06,
+        'sfx_disambiguation_confidence': 0.90,
+        'needs_micro_fit': False,
+        'strip_border_strokes': True,
+    },
+    'starburst_shout': {
+        'safe_inset_ratio': 0.18,
+        'ocr_pad_ratio': 0.05,
+        'sfx_disambiguation_confidence': 0.72,
+        'needs_micro_fit': False,
+        'strip_border_strokes': True,
+    },
+    'box_caption': {
+        'safe_inset_ratio': 0.06,
+        'ocr_pad_ratio': 0.06,
+        'sfx_disambiguation_confidence': 0.88,
+        'needs_micro_fit': False,
+        'strip_border_strokes': False,
+    },
+    'double_conjoined': {
+        'safe_inset_ratio': 0.12,
+        'ocr_pad_ratio': 0.06,
+        'sfx_disambiguation_confidence': 0.92,
+        'needs_micro_fit': False,
+        'strip_border_strokes': True,
+    },
+    'cloud_thought': {
+        'safe_inset_ratio': 0.15,
+        'ocr_pad_ratio': 0.06,
+        'sfx_disambiguation_confidence': 0.90,
+        'needs_micro_fit': False,
+        'strip_border_strokes': True,
+    },
+    'borderless_float': {
+        'safe_inset_ratio': 0.04,
+        'ocr_pad_ratio': 0.08,
+        'sfx_disambiguation_confidence': 0.60,
+        'needs_micro_fit': False,
+        'strip_border_strokes': False,
+    },
+}
+
+_OUTCOME_SUCCESS = frozenset(('ok', 'success', 'pass', 'passed', 'fit', 'fit_ok', 'clean', 'verified', 'good'))
+_OUTCOME_RESCUE = frozenset(('rescued', 'micro_rescued', 'tight_fit', 'retry_ok', 'retry'))
+_OUTCOME_OVERFLOW = frozenset(('overflow', 'no_fit', 'fit_fail', 'khong_vua'))
+_OUTCOME_BORDER = frozenset(('border_intrusion', 'clip', 'clipped', 'border_noise'))
+_OUTCOME_SFX = frozenset(('sfx_confused', 'sfx_false_positive', 'no_text_evidence', 'sfx'))
+
+
+def _canonical_archetype(archetype: str | None) -> str:
+    key = str(archetype or '').strip().lower()
+    return key if key in ARCHETYPE_DEFAULT_PRIORS else 'oval_standard'
+
+
+def _empty_archetype_entry(archetype: str) -> dict:
+    arch = _canonical_archetype(archetype)
+    defaults = ARCHETYPE_DEFAULT_PRIORS[arch]
+    return {
+        'observations': 0,
+        'successes': 0,
+        'failures': 0,
+        'rescues': 0,
+        'sfx_confused': 0,
+        'overflow_failures': 0,
+        'border_failures': 0,
+        'inset_samples': [],
+        'ocr_conf_samples': [],
+        'ema_inset_ratio': float(defaults['safe_inset_ratio']),
+        'ema_ocr_conf': 0.85,
+        'ema_sfx_rate': round(1.0 - float(defaults['sfx_disambiguation_confidence']), 4),
+    }
+
+
+def _normalize_archetype_entry(archetype: str, raw: dict | None) -> dict:
+    entry = _empty_archetype_entry(archetype)
+    if not isinstance(raw, dict):
+        return entry
+    for key in ('observations', 'successes', 'failures', 'rescues', 'sfx_confused', 'overflow_failures', 'border_failures'):
+        if isinstance(raw.get(key), (int, float)) and not isinstance(raw.get(key), bool):
+            entry[key] = max(0, int(raw[key]))
+    if isinstance(raw.get('inset_samples'), list):
+        vals = [
+            round(max(0.02, min(0.35, float(v))), 4)
+            for v in raw['inset_samples']
+            if isinstance(v, (int, float)) and math.isfinite(float(v))
+        ]
+        entry['inset_samples'] = vals[-MAX_ARCHETYPE_SAMPLES:]
+    if isinstance(raw.get('ocr_conf_samples'), list):
+        vals = []
+        for v in raw['ocr_conf_samples']:
+            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                fv = float(v)
+                if fv > 1.0:
+                    fv = fv / 100.0
+                vals.append(round(max(0.0, min(1.0, fv)), 4))
+        entry['ocr_conf_samples'] = vals[-MAX_ARCHETYPE_SAMPLES:]
+    if isinstance(raw.get('ema_inset_ratio'), (int, float)) and math.isfinite(float(raw['ema_inset_ratio'])):
+        entry['ema_inset_ratio'] = round(max(0.02, min(0.35, float(raw['ema_inset_ratio']))), 4)
+    if isinstance(raw.get('ema_ocr_conf'), (int, float)) and math.isfinite(float(raw['ema_ocr_conf'])):
+        fv = float(raw['ema_ocr_conf'])
+        if fv > 1.0:
+            fv = fv / 100.0
+        entry['ema_ocr_conf'] = round(max(0.0, min(1.0, fv)), 4)
+    if isinstance(raw.get('ema_sfx_rate'), (int, float)) and math.isfinite(float(raw['ema_sfx_rate'])):
+        entry['ema_sfx_rate'] = round(max(0.0, min(1.0, float(raw['ema_sfx_rate']))), 4)
+    return entry
 
 
 def _now_iso() -> str:
@@ -156,6 +293,9 @@ def _empty_store() -> dict:
                 },
             },
         },
+        'archetypes': {
+            arch: _empty_archetype_entry(arch) for arch in BUBBLE_ARCHETYPES
+        },
         'history': [],
     }
 
@@ -198,6 +338,10 @@ def _normalize_store(data: dict | None) -> dict:
                 base['clean']['calibration'][k] = c[k]
         if isinstance(c.get('totals'), dict):
             base['clean']['calibration']['totals'].update(c['totals'])
+    if isinstance(data.get('archetypes'), dict):
+        for arch in BUBBLE_ARCHETYPES:
+            if isinstance(data['archetypes'].get(arch), dict):
+                base['archetypes'][arch] = _normalize_archetype_entry(arch, data['archetypes'][arch])
     if isinstance(data.get('history'), list):
         base['history'] = list(data['history'][-MAX_HISTORY:])
     base['updated_at'] = str(data.get('updated_at') or base['updated_at'])
@@ -654,6 +798,448 @@ def apply_high_confidence_confusions(
     return out, applied
 
 
+def classify_bubble_archetype(
+    box,
+    *,
+    mask_fill_ratio: float | None = None,
+    aspect_ratio: float | None = None,
+    circularity: float | None = None,
+    jaggedness: float | None = None,
+    lobe_count: int = 1,
+    has_border: bool = True,
+    text_len: int = 0,
+) -> str:
+    """Classify a manga text region into one of ``BUBBLE_ARCHETYPES``.
+
+    Accepts minimal box-only geometry or rich mask/contour descriptors so both
+    fast heuristics and mask-backed detection share one consistent taxonomy.
+    """
+    if not has_border:
+        return 'borderless_float'
+    if lobe_count is not None and int(lobe_count) >= 2:
+        return 'double_conjoined'
+
+    try:
+        w = max(1.0, float(box[2]))
+        h = max(1.0, float(box[3]))
+    except (TypeError, IndexError, ValueError):
+        return 'oval_standard'
+
+    minor = min(w, h)
+    major = max(w, h)
+    area = w * h
+
+    # Normalize aspect_ratio to vertical height/width ratio while honoring both
+    # h/w and w/h caller conventions when box dimensions specify orientation.
+    if aspect_ratio is None or not math.isfinite(float(aspect_ratio)) or float(aspect_ratio) <= 0.0:
+        hw_ratio = h / w
+    else:
+        ar = float(aspect_ratio)
+        if h > w:
+            hw_ratio = (1.0 / max(ar, 1e-6)) if ar < 1.0 else ar
+        elif w > h:
+            hw_ratio = (1.0 / ar) if ar > 1.0 else ar
+        else:
+            hw_ratio = ar if ar >= 1.0 else (1.0 / max(ar, 1e-6))
+
+    fill = float(mask_fill_ratio) if (mask_fill_ratio is not None and math.isfinite(float(mask_fill_ratio))) else None
+    circ = float(circularity) if (circularity is not None and math.isfinite(float(circularity))) else None
+    jag = float(jaggedness) if (jaggedness is not None and math.isfinite(float(jaggedness))) else None
+    tlen = max(0, int(text_len or 0))
+
+    # 1) Starburst / shout bubbles: pronounced sharp spikes and low circularity.
+    if jag is not None and jag >= 0.35:
+        return 'starburst_shout'
+    if jag is not None and jag >= 0.25 and circ is not None and circ < 0.55:
+        return 'starburst_shout'
+    if circ is not None and circ < 0.42 and (fill is None or fill < 0.65):
+        return 'starburst_shout'
+
+    # 2) Box / rectangular narration captions (aligned with >= 0.88-0.90 fill convention).
+    if fill is not None and fill >= 0.88 and (jag is None or jag < 0.14):
+        return 'box_caption'
+
+    # 3) Cloud / thought bubbles: scalloped perimeter (moderate jaggedness / lower circularity).
+    if jag is not None and 0.14 <= jag < 0.35 and (circ is None or circ < 0.82):
+        return 'cloud_thought'
+    if jag is None and circ is not None and 0.42 <= circ < 0.68 and (fill is None or 0.55 <= fill < 0.88):
+        return 'cloud_thought'
+
+    # 4) Micro pill: compact tiny balloon (not a tall narrow vertical column).
+    if hw_ratio < 2.2:
+        if (minor <= 72.0 and major <= 135.0) or (area <= 6400.0 and minor <= 78.0):
+            return 'micro_pill'
+        if minor <= 62.0 and 0 < tlen <= 10:
+            return 'micro_pill'
+
+    # 5) Narrow vertical Japanese speech column.
+    if hw_ratio >= 2.15 and (w <= 130.0 or hw_ratio >= 2.5):
+        return 'narrow_vertical'
+
+    return 'oval_standard'
+
+
+def record_archetype_feedback(
+    store: dict,
+    archetype: str,
+    *,
+    outcome,
+    inset_ratio: float | None = None,
+    ocr_conf: float | None = None,
+    sfx_confused: bool = False,
+) -> dict:
+    """Accumulate one bounded, smoothed feedback observation for a bubble archetype."""
+    if not isinstance(store, dict):
+        store = _empty_store()
+    archetypes = store.setdefault('archetypes', {})
+    arch = _canonical_archetype(archetype)
+    entry = _normalize_archetype_entry(arch, archetypes.get(arch))
+
+    entry['observations'] += 1
+    obs = entry['observations']
+    alpha = max(0.06, min(0.25, 2.0 / (obs + 5.0)))
+
+    if isinstance(outcome, bool):
+        is_ok = outcome
+        is_rescue = False
+        is_overflow = False
+        is_border = False
+        is_sfx_out = False
+    else:
+        out_s = str(outcome or '').strip().lower()
+        is_ok = out_s in _OUTCOME_SUCCESS
+        is_rescue = out_s in _OUTCOME_RESCUE
+        is_overflow = out_s in _OUTCOME_OVERFLOW
+        is_border = out_s in _OUTCOME_BORDER
+        is_sfx_out = out_s in _OUTCOME_SFX
+
+    sfx_flag = bool(sfx_confused) or is_sfx_out
+    if is_ok:
+        entry['successes'] += 1
+    elif is_rescue:
+        entry['rescues'] += 1
+        entry['successes'] += 1
+    else:
+        entry['failures'] += 1
+    if is_overflow:
+        entry['overflow_failures'] += 1
+    if is_border:
+        entry['border_failures'] += 1
+    if sfx_flag:
+        entry['sfx_confused'] += 1
+
+    entry['ema_sfx_rate'] = round(
+        (1.0 - alpha) * float(entry['ema_sfx_rate']) + alpha * (1.0 if sfx_flag else 0.0),
+        4,
+    )
+
+    if inset_ratio is not None and isinstance(inset_ratio, (int, float)) and math.isfinite(float(inset_ratio)):
+        ir = round(max(0.02, min(0.35, float(inset_ratio))), 4)
+        samples = list(entry.get('inset_samples') or [])
+        samples.append(ir)
+        entry['inset_samples'] = samples[-MAX_ARCHETYPE_SAMPLES:]
+        # Successful observations steer the inset prior directly; border/overflow outcomes nudge safely.
+        target_ir = ir
+        if is_border:
+            target_ir = min(0.28, ir + 0.02)
+        elif is_overflow:
+            target_ir = max(0.03, ir - 0.015)
+        entry['ema_inset_ratio'] = round(
+            (1.0 - alpha) * float(entry['ema_inset_ratio']) + alpha * target_ir,
+            4,
+        )
+    elif is_border:
+        entry['ema_inset_ratio'] = round(min(0.28, float(entry['ema_inset_ratio']) + 0.008), 4)
+    elif is_overflow:
+        entry['ema_inset_ratio'] = round(max(0.03, float(entry['ema_inset_ratio']) - 0.006), 4)
+
+    if ocr_conf is not None and isinstance(ocr_conf, (int, float)) and math.isfinite(float(ocr_conf)):
+        oc = float(ocr_conf)
+        if oc > 1.0:
+            oc = oc / 100.0
+        oc = round(max(0.0, min(1.0, oc)), 4)
+        c_samples = list(entry.get('ocr_conf_samples') or [])
+        c_samples.append(oc)
+        entry['ocr_conf_samples'] = c_samples[-MAX_ARCHETYPE_SAMPLES:]
+        entry['ema_ocr_conf'] = round(
+            (1.0 - alpha) * float(entry['ema_ocr_conf']) + alpha * oc,
+            4,
+        )
+
+    archetypes[arch] = entry
+    return store
+
+
+def recommend_archetype_priors(store: dict | None, archetype: str) -> dict:
+    """Return bounded, empirical-Bayes smoothed priors for ``archetype``."""
+    data = store if isinstance(store, dict) else load_store()
+    arch = _canonical_archetype(archetype)
+    defaults = ARCHETYPE_DEFAULT_PRIORS[arch]
+    raw_entry = (data.get('archetypes') or {}).get(arch) if isinstance(data.get('archetypes'), dict) else None
+    entry = _normalize_archetype_entry(arch, raw_entry)
+
+    obs = int(entry['observations'])
+    prior_n = 6.0
+
+    # 1) Safe inset ratio prior: shrink observed inset + failure direction toward archetype default.
+    base_inset = float(defaults['safe_inset_ratio'])
+    inset_samples = entry['inset_samples']
+    if inset_samples:
+        ordered = sorted(inset_samples)
+        med_inset = ordered[len(ordered) // 2]
+        obs_inset = 0.5 * med_inset + 0.5 * float(entry['ema_inset_ratio'])
+        w_inset = len(inset_samples) / (len(inset_samples) + prior_n)
+        safe_inset = (1.0 - w_inset) * base_inset + w_inset * obs_inset
+    elif obs > 0:
+        w_obs = obs / (obs + prior_n)
+        safe_inset = (1.0 - w_obs) * base_inset + w_obs * float(entry['ema_inset_ratio'])
+    else:
+        safe_inset = base_inset
+
+    if obs > 0:
+        border_rate = entry['border_failures'] / (obs + prior_n)
+        overflow_rate = entry['overflow_failures'] / (obs + prior_n)
+        safe_inset += 0.04 * border_rate - 0.03 * overflow_rate
+    safe_inset = round(max(0.03, min(0.28, safe_inset)), 4)
+
+    # 2) OCR confidence & padding prior: widen OCR pad slightly if low OCR confidence suggests tight clipping,
+    #    tighten slightly if border intrusion failures dominate.
+    c_samples = entry['ocr_conf_samples']
+    if c_samples:
+        mean_conf = sum(c_samples) / len(c_samples)
+        w_conf = len(c_samples) / (len(c_samples) + prior_n)
+        smoothed_conf = (1.0 - w_conf) * 0.85 + w_conf * (0.5 * mean_conf + 0.5 * float(entry['ema_ocr_conf']))
+    else:
+        smoothed_conf = 0.85
+
+    base_pad = float(defaults['ocr_pad_ratio'])
+    pad_adj = 0.0
+    if obs > 0:
+        if smoothed_conf < 0.78:
+            pad_adj += min(0.035, (0.78 - smoothed_conf) * 0.12)
+        border_rate = entry['border_failures'] / (obs + prior_n)
+        pad_adj -= min(0.025, border_rate * 0.06)
+    ocr_pad = round(max(0.03, min(0.16, base_pad + pad_adj)), 4)
+
+    # 3) SFX-vs-bubble disambiguation confidence: Bayesian posterior combining default prior & observed confusion.
+    prior_sfx_rate = 1.0 - float(defaults['sfx_disambiguation_confidence'])
+    post_sfx_rate = (entry['sfx_confused'] + prior_n * prior_sfx_rate) / (obs + prior_n)
+    if obs > 0:
+        post_sfx_rate = 0.65 * post_sfx_rate + 0.35 * float(entry['ema_sfx_rate'])
+    sfx_conf = round(max(0.25, min(0.98, 1.0 - post_sfx_rate)), 4)
+
+    success_rate = round((entry['successes'] + prior_n * 0.85) / (obs + prior_n), 4)
+    needs_micro = bool(defaults['needs_micro_fit'] or (obs >= 3 and (entry['overflow_failures'] + entry['rescues']) / (obs + prior_n) >= 0.25))
+    strip_borders = bool(defaults['strip_border_strokes'] or (obs >= 2 and entry['border_failures'] >= 1))
+
+    return {
+        'archetype': arch,
+        'safe_inset_ratio': safe_inset,
+        'ocr_pad_ratio': ocr_pad,
+        'sfx_disambiguation_confidence': sfx_conf,
+        'observations': obs,
+        'success_rate': success_rate,
+        'mean_ocr_conf': round(max(0.0, min(1.0, smoothed_conf)), 4),
+        'sfx_confusion_rate': round(max(0.0, min(1.0, post_sfx_rate)), 4),
+        'needs_micro_fit': needs_micro,
+        'strip_border_strokes': strip_borders,
+    }
+
+
+def _extract_region_geometry(region: dict) -> dict:
+    """Derive archetype classification kwargs from a region dict (box + optional mask/outline)."""
+    box = region.get('box') or region.get('safe') or [0, 0, 100, 100]
+    bw = max(1.0, float(box[2])) if len(box) >= 4 else 100.0
+    bh = max(1.0, float(box[3])) if len(box) >= 4 else 100.0
+
+    fill = region.get('mask_fill_ratio')
+    circ = region.get('circularity')
+    jag = region.get('jaggedness')
+    lobe_count = region.get('lobe_count')
+    if lobe_count is None:
+        lobe_count = 2 if region.get('merged_suspect') else 1
+    has_border = region.get('has_border')
+    if has_border is None:
+        det = str(region.get('detector') or '')
+        has_border = det not in ('comic_text_ai', 'free_text', 'borderless')
+
+    mask = region.get('interior')
+    if mask is None:
+        mask = region.get('mask')
+    outline = region.get('outline')
+
+    if fill is None or circ is None or jag is None:
+        try:
+            import cv2
+            import numpy as np
+
+            contour = None
+            area = 0.0
+            if mask is not None and hasattr(mask, 'shape') and getattr(mask, 'ndim', 0) == 2 and mask.size > 0:
+                bin_m = (mask > 0).astype(np.uint8)
+                area = float(np.count_nonzero(bin_m))
+                if fill is None:
+                    fill = area / max(1.0, float(bin_m.shape[0] * bin_m.shape[1]))
+                contours, _ = cv2.findContours(bin_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if contours:
+                    contour = max(contours, key=cv2.contourArea)
+            elif isinstance(outline, list) and len(outline) >= 3:
+                pts = np.asarray(outline, dtype=np.float32).reshape(-1, 1, 2)
+                contour = pts
+                area = abs(float(cv2.contourArea(pts)))
+                if fill is None:
+                    fill = area / max(1.0, bw * bh)
+
+            if contour is not None and area > 0.0:
+                perim = float(cv2.arcLength(contour, True))
+                if circ is None and perim > 1e-6:
+                    circ = min(1.0, (4.0 * math.pi * area) / (perim * perim))
+                if jag is None and perim > 1e-6:
+                    hull = cv2.convexHull(contour)
+                    hull_perim = float(cv2.arcLength(hull, True))
+                    hull_area = abs(float(cv2.contourArea(hull)))
+                    perim_excess = max(0.0, (perim / max(1e-6, hull_perim)) - 1.0)
+                    solidity_loss = max(0.0, 1.0 - (area / max(1e-6, hull_area)))
+                    jag = min(1.0, 0.7 * perim_excess + 0.6 * solidity_loss)
+        except Exception:
+            pass
+
+    source_txt = region.get('source') or region.get('jp') or ''
+    tlen = int(region.get('text_len')) if isinstance(region.get('text_len'), int) else len(normalize_for_eval(source_txt))
+    return {
+        'box': box,
+        'mask_fill_ratio': fill,
+        'aspect_ratio': region.get('aspect_ratio'),
+        'circularity': circ,
+        'jaggedness': jag,
+        'lobe_count': int(lobe_count or 1),
+        'has_border': bool(has_border),
+        'text_len': tlen,
+    }
+
+
+def learn_from_page_regions(
+    regions: list[dict] | tuple[dict, ...] | None,
+    feedback_events: list[dict] | tuple[dict, ...] | None = None,
+    store_path: Path | str | None = None,
+) -> dict:
+    """Classify page regions, absorb passive & explicit feedback, and persist bounded priors."""
+    target_path = Path(store_path) if store_path is not None else globals()['store_path']()
+    store = load_store(target_path)
+
+    region_archetypes: dict[str, str] = {}
+    archetype_counts: Counter[str] = Counter()
+    explicit_region_ids = {
+        str(ev['region_id'])
+        for ev in (feedback_events or ())
+        if isinstance(ev, dict) and ev.get('region_id') is not None
+    }
+    events_recorded = 0
+
+    for idx, reg in enumerate(regions or ()):
+        if not isinstance(reg, dict):
+            continue
+        rid = str(reg.get('id') or f'R{idx}')
+        explicit_arch = reg.get('archetype')
+        if explicit_arch in ARCHETYPE_DEFAULT_PRIORS:
+            arch = str(explicit_arch)
+        else:
+            geom = _extract_region_geometry(reg)
+            arch = classify_bubble_archetype(
+                geom['box'],
+                mask_fill_ratio=geom['mask_fill_ratio'],
+                aspect_ratio=geom['aspect_ratio'],
+                circularity=geom['circularity'],
+                jaggedness=geom['jaggedness'],
+                lobe_count=geom['lobe_count'],
+                has_border=geom['has_border'],
+                text_len=geom['text_len'],
+            )
+        region_archetypes[rid] = arch
+        archetype_counts[arch] += 1
+
+        if rid in explicit_region_ids:
+            continue
+
+        # Passive telemetry inference when explicit feedback is not provided for this region
+        inset_val = reg.get('inset_ratio')
+        if inset_val is None and isinstance(reg.get('box'), (list, tuple)) and isinstance(reg.get('safe'), (list, tuple)):
+            bx = reg['box']
+            sf = reg['safe']
+            if len(bx) == 4 and len(sf) == 4 and bx[2] > 0 and bx[3] > 0:
+                dx = max(0.0, (float(bx[2]) - float(sf[2])) * 0.5)
+                dy = max(0.0, (float(bx[3]) - float(sf[3])) * 0.5)
+                minor = max(1.0, min(float(bx[2]), float(bx[3])))
+                inset_val = max(0.02, min(0.35, min(dx, dy) / minor))
+
+        ocr_conf = reg.get('ocr_conf')
+        if ocr_conf is None:
+            if isinstance(reg.get('confidence'), (int, float)):
+                ocr_conf = float(reg['confidence'])
+            elif isinstance(reg.get('baberu_stats'), dict) and isinstance(reg['baberu_stats'].get('mean_cost'), (int, float)):
+                ocr_conf = max(0.0, min(1.0, 1.0 - float(reg['baberu_stats']['mean_cost'])))
+
+        sfx_flag = bool(reg.get('sfx_confused', False))
+        if isinstance(reg.get('ocr_review'), dict) and reg['ocr_review'].get('reason') == 'no_text_evidence':
+            sfx_flag = True
+
+        outcome = reg.get('layout_outcome') or reg.get('outcome')
+        if outcome is None:
+            warnings = reg.get('warnings') or ()
+            if sfx_flag:
+                outcome = 'sfx_confused'
+            elif any('sát viền' in str(w).lower() for w in warnings):
+                outcome = 'border_intrusion'
+            elif reg.get('ocr_status') == 'unconfirmed':
+                outcome = 'fail'
+            else:
+                outcome = 'ok'
+
+        record_archetype_feedback(
+            store,
+            arch,
+            outcome=outcome,
+            inset_ratio=inset_val,
+            ocr_conf=ocr_conf,
+            sfx_confused=sfx_flag,
+        )
+        events_recorded += 1
+
+    for ev in (feedback_events or ()):
+        if not isinstance(ev, dict):
+            continue
+        rid = str(ev['region_id']) if ev.get('region_id') is not None else None
+        if ev.get('archetype') in ARCHETYPE_DEFAULT_PRIORS:
+            arch = str(ev['archetype'])
+        elif rid and rid in region_archetypes:
+            arch = region_archetypes[rid]
+        elif isinstance(ev.get('box'), (list, tuple)) and len(ev['box']) == 4:
+            arch = classify_bubble_archetype(ev['box'])
+        else:
+            arch = 'oval_standard'
+        if arch not in archetype_counts:
+            archetype_counts[arch] += 0
+        record_archetype_feedback(
+            store,
+            arch,
+            outcome=ev.get('outcome', 'ok'),
+            inset_ratio=ev.get('inset_ratio'),
+            ocr_conf=ev.get('ocr_conf'),
+            sfx_confused=bool(ev.get('sfx_confused', False)),
+        )
+        events_recorded += 1
+
+    saved = save_store(store, target_path)
+    return {
+        'regions_processed': len(region_archetypes),
+        'events_recorded': events_recorded,
+        'region_archetypes': region_archetypes,
+        'archetype_counts': dict(archetype_counts),
+        'priors': {arch: recommend_archetype_priors(store, arch) for arch in archetype_counts},
+        'store_path': str(saved),
+    }
+
+
 def get_clean_paper_level(path: Path | None = None) -> int:
     store = load_store(path)
     val = int(store['clean']['calibration'].get('paper_level', 200))
@@ -679,5 +1265,9 @@ def summary(path: Path | None = None) -> dict:
         'clean_runs': int(clean.get('runs', 0)),
         'clean_paper_level': get_clean_paper_level(path),
         'clean_totals': dict(clean.get('totals') or {}),
+        'archetype_observations': {
+            arch: int((store.get('archetypes') or {}).get(arch, {}).get('observations', 0))
+            for arch in BUBBLE_ARCHETYPES
+        },
         'cycles_recorded': len(store.get('history') or ()),
     }
