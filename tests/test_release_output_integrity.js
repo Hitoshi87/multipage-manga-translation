@@ -1,12 +1,13 @@
 const assert = require('assert');
 const fs = require('fs');
+const renderer = fs.readFileSync('scripts/chapter_export.jsxinc', 'utf8');
 const vm = require('vm');
 
 const jsx = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
 const core = fs.readFileSync('scripts/core.jsxinc', 'utf8');
 const scope = {};
 vm.createContext(scope);
-vm.runInContext(jsx.slice(jsx.indexOf('        function chapterMappingIssue('),
+vm.runInContext(renderer + jsx.slice(jsx.indexOf('        function chapterMappingIssue('),
     jsx.indexOf('        function cleanupChapterStage(')), scope);
 
 function mapping(required, ids) {
@@ -36,7 +37,7 @@ const recovery = { File, order:[0,1], cfg:{label:''}, published:[],
     tick: () => recovery.published.length === 0,
     scratch, userEdit };
 vm.createContext(recovery);
-vm.runInContext(jsx.slice(jsx.indexOf('        function cleanupChapterStage('),
+vm.runInContext(renderer + jsx.slice(jsx.indexOf('        function cleanupChapterStage('),
     jsx.indexOf('        function build(')), recovery);
 assert.throws(() => vm.runInContext(jsx.slice(start, barrierEnd) +
     'try { published.push(bi); } finally { cleanupChapterStage(scratch); }}', recovery), /Đã hủy/);
@@ -62,6 +63,9 @@ assert.deepStrictEqual(JSON.parse(JSON.stringify(proof)), {editable:true, bytes:
 assert.strictEqual(verify.app.activeDocument, original);
 doc.layers[0].visible = false;
 assert.throws(() => verify.verifyChapterOutput('page.pdf', expected, 100, 100, true), /không khớp/);
+const hidden = [{...expected[0], visible: false}];
+assert.strictEqual(verify.verifyChapterOutput('page.pdf', hidden, 100, 100, true, true).layers.$B001.visible, false);
+assert.throws(() => verify.verifyChapterOutput('page.pdf', hidden, 100, 100, true), /không khớp/);
 doc.layers = [];
 const flat = verify.verifyChapterOutput('page.pdf', expected, 100, 100, false);
 assert.strictEqual(flat.editable, false);

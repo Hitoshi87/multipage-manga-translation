@@ -7,6 +7,7 @@
 #include "scripts/reference_review.jsxinc"
 #include "scripts/address_review.jsxinc"
 #include "scripts/core.jsxinc"
+#include "scripts/chapter_export.jsxinc"
 #include "scripts/repair.jsxinc"
 #include "scripts/redraw_tools.jsxinc"
 #include "scripts/batch_editor.jsxinc"
@@ -735,7 +736,8 @@
             }
             tick('Tạo mặt nạ clean theo mapping đã duyệt…', 60);
             var engine=s.engine || selectedEngine();
-            return rpc({operation:'run_engine',engine_id:engine.id,engine_version:engine.version,manifest:s.manifestPath,mapping:onlyClean ? cleanMapping(s.mapping) : s.mapping,preview:!!onlyClean});
+            return rpc({operation:'run_engine',engine_id:engine.id,engine_version:engine.version,manifest:s.manifestPath,mapping:onlyClean ? cleanMapping(s.mapping) : s.mapping,
+                        preview:!!onlyClean,preserve_manifest:s.chapterIntegrity===true});
         }
         function cleanMapping(mapping) {
             var copy=MJSON.parse(MJSON.stringify(mapping));
@@ -770,255 +772,14 @@
             request.revision=receipt.revision;
             return {request:request,page:receipt.page};
         }
-        function chapterMappingIssue(found) {
-            if(!found || !found.integrity_revision || !(found.required_regions instanceof Array) ||
-               !(found.mapping instanceof Array))return 'mapping_unverified';
-            var required={},seen={},i,key,row;
-            for(i=0;i<found.required_regions.length;i++){
-                key='$'+found.required_regions[i];
-                if(required[key])return 'mapping_duplicate_required';
-                required[key]=true;
-            }
-            for(i=0;i<found.mapping.length;i++){
-                row=found.mapping[i];key='$'+row.id;
-                if(!required[key])return 'mapping_unexpected_region';
-                if(seen[key])return 'mapping_duplicate_region';
-                if(typeof row.translation!=='string'||!row.translation.replace(/\s/g,'')||
-                   typeof row.display!=='string'||!row.display.replace(/\s/g,''))return 'mapping_empty_text';
-                seen[key]=true;
-            }
-            for(key in required)if(required.hasOwnProperty(key)&&!seen[key])return 'mapping_incomplete';
-            return null;
-        }
-        function cleanupChapterStage(stage) {
-            if(!stage || !stage.exists)return;
-            try{
-                var files=stage.getFiles();
-                for(var i=0;i<files.length;i++)if(files[i] instanceof File)files[i].remove();
-                stage.remove();
-            }catch(_){}
-        }
+        function chapterMappingIssue(page) { return MTAChapterExport.mappingIssue(page); }
+        function cleanupChapterStage(stage) { MTAChapterExport.cleanupStage(stage); }
         function build(s, onlyClean, save, keepOpen) {
-            if (save && !savePsd.value && !savePdf.value) throw Error('Chọn ít nhất một định dạng lưu: PSD hoặc Photoshop PDF.');
-            s.omittedTranslations=onlyClean?[]:MTA.unmappedTranslations(s.reviewLines||[],s.mapping);
-            if(s.omittedTranslations.length && !s.allowOmitted)throw Error('Chưa ghép '+s.omittedTranslations.length+' câu dịch; chưa tạo file để tránh thiếu chữ.');
-            var config = onlyClean ? null : options(s.doc), result, copy = null;
-            var cleanStarted = s.timings ? (new Date()).getTime() : 0;
-            try { result = prepareClean(s, onlyClean); }
-            catch (cleanError) {
-                if (!s.visibleFallback || cancelled || cleanError.workerUnresponsive) throw cleanError;
-                s.cleanError = String(cleanError.message || cleanError);
-                var skippedClean = [], blockedClean = {};
-                for (var ci = 0; ci < s.mapping.length; ci++) if (s.mapping[ci].translation.replace(/\s/g, '') && s.mapping[ci].clean) {
-                    skippedClean.push(s.mapping[ci].id); blockedClean[s.mapping[ci].id] = s.cleanError;
-                }
-                result = {applied:[], skipped:skippedClean, blocked:blockedClean};
-            } finally {
-                if(s.timings)addVolumeTiming(s.timings,'clean',volumeSeconds(cleanStarted));
-            }
-            s.cleanResult=result;
-            s.manualText=[]; s.layoutFallback=[];s.contrastReview=[];s.layoutReview=[];var layoutInfos=[],expectedLayers=[];
-            var typesetStarted = s.timings ? (new Date()).getTime() : 0;
-            var perfOn = MTA.perf && MTA.perf.enabled();
-            if (perfOn) MTA.perf.setContext({ page_id: s.doc ? decodeURI(s.doc.name) : null });
-            try {
-                app.activeDocument = s.doc;
-                var dupTok = perfOn ? MTA.perf.begin('photoshop_duplicate') : null;
-                copy = s.doc.duplicate(s.doc.name.replace(/\.[^.]+$/, '') + (onlyClean ? ' — CLEAN' : ' — Typeset'));
-                if (dupTok) MTA.perf.end(dupTok, { ok: true });
-                if (result.applied.length || (result.full_page && result.mask_pixels > 0)) {
-                    // Prefer one layer per bubble; the single page overlay is the fallback.
-                    var ovTok = perfOn ? MTA.perf.begin('overlay_creation') : null;
-                    var cleanLayers = 0;
-                    if (result.layer_split === 'regions' && result.region_layers && result.region_layers.length)
-                        cleanLayers = MTA.addRegionOverlays(copy, result.region_layers, {aiIds: result.art_inpaint_ids || []});
-                    s.cleanLayerCount = cleanLayers;
-                    if (!cleanLayers) MTA.addOverlay(copy, result.overlay, (result.experimental || (result.art_inpaint_ids && result.art_inpaint_ids.length)) ? 'CLEAN AI PHỤC HỒI NỀN — CẦN KIỂM TRA' : undefined);
-                    if (ovTok) MTA.perf.end(ovTok, { ok: true, count: cleanLayers || 1 });
-                }
-                var hiddenCleanLayers=[];
-                if (!onlyClean) {
-                    var group = copy.layerSets.add(); group.name = s.draft ? 'TYPESET — NHÁP CHƯA DUYỆT' : 'TYPESET — Tiếng Việt';
-                    // Pass 1 (no layers kept): fit every bubble with a generous cap, then
-                    // limit oversized ones to 1.25x the page median for consistent lettering.
-                    if (config.autoSize && config.sizePolicy==='adaptive') {
-                        var dryTok = perfOn ? MTA.perf.begin('layout_dry_run') : null;
-                        var dryConfig = {}, sizes = [];
-                        for (var dk in config) dryConfig[dk] = config[dk];
-                        dryConfig.dryRun = true; dryConfig.maxCap = config.max * 4;
-                        for (var pj = 0; pj < s.mapping.length; pj++) {
-                            if (!s.mapping[pj].translation.replace(/\s/g, '')) continue;
-                            var pregion = null;
-                            for (var pk = 0; pk < s.data.regions.length; pk++) if (s.data.regions[pk].id === s.mapping[pj].id) pregion = s.data.regions[pk];
-                            if (!pregion) continue;
-                            var prefined = (result.refined_shapes || {})[pregion.id];
-                            if (prefined) { var pwith = {}, prk; for (prk in pregion) pwith[prk] = pregion[prk]; pwith.shape = prefined; pregion = pwith; }
-                            dryConfig.fontRole=MTA.resolveTextRole(pregion, s.mapping[pj].translation, s.mapping[pj].font_role, config.automatic);
-                            dryConfig.font = config.fonts[dryConfig.fontRole];
-                            try { MTA.addBubbleText(copy, copy, pregion, s.mapping[pj].translation, dryConfig); } catch (_) {}
-                            var info = MTA.lastLayout();
-                            if (info && info.id === pregion.id) sizes.push(info.size);
-                        }
-                        config.maxCap = MTA.pageSizeCap(sizes, 1.3, config.min);
-                        if (dryTok) MTA.perf.end(dryTok, { ok: true, count: sizes.length });
-                    }
-                    var textTok = perfOn ? MTA.perf.begin('text_layer_creation') : null;
-                    var nonOpaque=(result.art_inpaint_ids||[]).concat(result.ink_clipped_ids||[]),lobeBlocked={};
-                    for(var bi=0;bi<nonOpaque.length;bi++)lobeBlocked['$'+nonOpaque[bi]]=true;
-                    for (var j = 0; j < s.mapping.length; j++) {
-                        if (!tick('Dàn chữ ' + s.mapping[j].id, 65 + 25 * j / Math.max(1, s.mapping.length))) throw Error('Đã hủy');
-                        if (!s.mapping[j].translation.replace(/\s/g, '')) continue;
-                        var region = null;
-                        for (var k = 0; k < s.data.regions.length; k++) if (s.data.regions[k].id === s.mapping[j].id) region = s.data.regions[k];
-                        if (!region) throw Error('Không tìm thấy vùng ' + s.mapping[j].id);
-                        // Centre on the balloon measured from the cleaned page (opaque balloons) instead of the analysis mask.
-                        var refinedShape = (result.refined_shapes || {})[region.id];
-                        if (refinedShape) { var withShape = {}, rk; for (rk in region) withShape[rk] = region[rk]; withShape.shape = refinedShape; region = withShape; }
-                        var role = MTA.resolveTextRole(region, (s.mapping[j].display || s.mapping[j].translation), s.mapping[j].font_role, config.automatic);
-                        config.fontRole=role;config.font = config.fonts[role];
-                        var textConfig=config;
-                        if(config.multiLobe && lobeBlocked['$'+region.id]){
-                            textConfig={};for(var opt in config)textConfig[opt]=config[opt];delete textConfig.multiLobe;
-                        }
-                        if(textConfig.multiLobe && region.room_shape && !region.safe_limit){
-                            var roomRegion={};
-                            for(var roomKey in region)roomRegion[roomKey]=region[roomKey];
-                            roomRegion.shape=region.room_shape;
-                            region=roomRegion;
-                        }
-                        var textLayer,layoutFailed=false;
-                        try { textLayer = MTA.addBubbleText(copy, group, region, (s.mapping[j].display || s.mapping[j].translation), textConfig, s.chapterIntegrity); var placed=MTA.lastLayout(); if(placed){placed.layer=textLayer;layoutInfos.push(placed);} }
-                        catch (fitError) {
-                            layoutFailed=true;
-                            if (!s.visibleFallback && !result.experimental && !s.draft) throw fitError;
-                            var safe = region.safe;
-                            textLayer = MTA.addFallbackText(copy, group, s.mapping[j].translation, config,
-                                [safe[0]+safe[2]/2, safe[1]+safe[3]/2], '[CẦN RÚT GỌN/CHỈNH KHUNG] ' + region.id + ' | ' + s.mapping[j].translation.substr(0,40), safe[2]);
-                            // Unfitted text stays editable but must not cover artwork.
-                            textLayer.visible=false;textLayer.name='[CHỮ ẨN — KHÔNG VỪA BUBBLE] '+textLayer.name;
-                            s.layoutFallback.push({id:region.id, reason:String(fitError.message || fitError)});
-                        }
-                        textLayer.name = '[' + ({dialogue:'THOẠI',box:'Ô VUÔNG',shout:'HÉT'})[role] + '] ' + (region.merged_suspect ? '[NGHI GỘP Ô — CẦN TÁCH] ' : '') + textLayer.name;
-                        if(result.art_inpaint_ids){
-                            for(var ai=0;ai<result.art_inpaint_ids.length;ai++){
-                                if(result.art_inpaint_ids[ai]!==region.id)continue;
-                                textLayer.name='[AI PHỤC HỒI NỀN — CẦN DUYỆT] '+textLayer.name;
-                                var editableGrayPdf = colorModeIndex()===0 && savePdf.value && pdfLayers.value;
-                                if(!MTA.addArtInpaintStroke(copy,textLayer,Math.max(1,Math.min(4,copy.width.as('px')/480)),editableGrayPdf)){
-                                    s.contrastReview.push(region.id);
-                                    if(s.chapterIntegrity && editableGrayPdf && copy.mode===DocumentMode.GRAYSCALE)
-                                        throw Error(region.id+': Không tạo được viền tương phản native.');
-                                }
-                                break;
-                            }
-                        }
-                        if(s.draft && s.draftReview){for(var dri=0;dri<s.draftReview.length;dri++)if(s.draftReview[dri].region_id===region.id){var dr=s.draftReview[dri];if(dr.flags.length || dr.source_status!=='verified')textLayer.name='[NHÁP CẦN DUYỆT] '+textLayer.name;break;}}
-                        var wasCleaned=false;
-                        for(var cleanedIndex=0;cleanedIndex<result.applied.length;cleanedIndex++) if(result.applied[cleanedIndex]===region.id) wasCleaned=true;
-                        var clippedInk=result.ink_clipped_ids||[];
-                        for(var clippedIndex=0;clippedIndex<clippedInk.length;clippedIndex++) if(clippedInk[clippedIndex]===region.id) wasCleaned=false;
-                        if (!wasCleaned && !alreadyClean.value) {
-                            textLayer.name = '[CẦN CLEAN — CHỮ ẨN] ' + textLayer.name;
-                            textLayer.visible = false;
-                            hiddenCleanLayers.push(textLayer);
-                            s.manualText.push(region.id);
-                        }
-                        if(layoutFailed)textLayer.visible=false;
-                        if(s.chapterIntegrity)expectedLayers.push({id:region.id,layer:textLayer});
-                    }
-                    // Flag cramped or sparse lettering so review starts there.
-                    var flagged=MTA.layoutFlags(layoutInfos,{min:config.min,max:config.max});
-                    for(var fi=0;fi<flagged.length;fi++){
-                        for(var li2=0;li2<layoutInfos.length;li2++)if(layoutInfos[li2].id===flagged[fi].id){layoutInfos[li2].layer.name='[RÀ SOÁT CHỮ: '+flagged[fi].flags.join('+')+'] '+layoutInfos[li2].layer.name;break;}
-                        s.layoutReview.push(flagged[fi]);
-                    }
-                    // Unassigned sentences stay editable; the explicit batch
-                    // override puts them visibly in the centre for later edits.
-                    for (var u = 0; u < s.omittedTranslations.length; u++) {
-                        var index = s.omittedTranslations[u], unplaced;
-                        if (s.visibleFallback) {
-                            config.fontRole='dialogue';config.font = config.fonts.dialogue;
-                            unplaced = MTA.addFallbackText(copy, group, s.reviewLines[index], config,
-                                [copy.width.as('px')/2, copy.height.as('px')/2 + u*Math.max(12,config.min*1.5)], '[CHƯA GHÉP — Ở GIỮA] Câu ' + (index + 1), copy.width.as('px')*.35);
-                        } else {
-                            unplaced = group.artLayers.add(); unplaced.kind = LayerKind.TEXT;
-                            unplaced.name = '[CHƯA GHÉP — CHỮ ẨN] Câu ' + (index + 1);
-                            unplaced.textItem.contents = s.reviewLines[index]; unplaced.visible = false;
-                        }
-                    }
-                    if (textTok) MTA.perf.end(textTok, { ok: true, count: layoutInfos.length });
-                }
-                var wantColor = colorModeIndex();      // 0 keep the source mode, 1 RGB, 2 CMYK
-                if (wantColor === 2 && copy.mode !== DocumentMode.CMYK) {
-                    tick('Chuyển bản sao sang CMYK theo Color Settings…', 92);
-                    copy.changeMode(ChangeMode.CMYK);
-                } else if (wantColor === 1 && copy.mode !== DocumentMode.RGB) {
-                    tick('Chuyển bản sao sang RGB…', 92);
-                    copy.changeMode(ChangeMode.RGB);
-                }
-                s.outputColorMode=String(copy.mode);s.outputColorProfile=null;
-                try { s.outputColorProfile=copy.colorProfileName; } catch (_) {}
-                if (!tick('Chuẩn bị lưu…', 95)) throw Error('Đã hủy trước khi lưu');
-                MTA.hideUncleanedText(copy, hiddenCleanLayers);
-                s.savedFiles = {};
-                if(s.chapterIntegrity){
-                    if(expectedLayers.length!==s.mapping.length || s.layoutFallback.length || s.manualText.length)
-                        throw Error('Vùng bắt buộc còn chữ ẩn hoặc cần sửa tay; chưa xuất bản chương.');
-                    if(expectedLayers.length && savePdf.value && !pdfLayers.value && !savePsd.value)
-                        throw Error('Cần PDF có layer hoặc kèm PSD để xác minh chữ native.');
-                    for(var vi=0;vi<expectedLayers.length;vi++){
-                        var record=expectedLayers[vi],layer=record.layer;
-                        layer.name='[MMT '+record.id+'] '+layer.name;
-                        expectedLayers[vi]={id:record.id,name:layer.name,visible:layer.visible,
-                            text:String(layer.textItem.contents).replace(/\r\n?/g,'\n')};
-                    }
-                }
-                var saveTok = perfOn ? MTA.perf.begin('pdf_save_copy') : null;
-                var saved = save ? MTA.saveCopy(copy, s.chapterStage || outputFolder, s.doc.name, {psd:savePsd.value, pdf:savePdf.value, pdfLayers:pdfLayers.value, png: png.value, jpg: jpg.value, cmykJpeg:colorModeIndex() === 2}, onlyClean ? 'clean' : (s.chapterOutput?'chapter':(s.draft?'draft':'typeset')), s.savedFiles) : null;
-                if (saveTok) MTA.perf.end(saveTok, { ok: true });
-                if(saved && !onlyClean){
-                    var scTok = perfOn ? MTA.perf.begin('sidecar') : null;
-                    var scBytes = 0;
-                    var lettering={schema:1,options:config,regions:{}};
-                    if(s.chapterIntegrity){
-                        lettering.export_review={reading_order_review:s.readingOrderReview||null,
-                            clean_skipped:result.skipped||[],clean_applied:(result.applied||[]).length,
-                            clean_layers:s.cleanLayerCount||0,geometry_clipped:result.geometry_clipped||{},
-                            art_inpaint_review:result.art_inpaint_ids||[],contrast_review:s.contrastReview,
-                            layout_review:s.layoutReview};
-                    }
-                    for(var si=0;si<layoutInfos.length;si++){var info=layoutInfos[si];lettering.regions['$'+info.id]={styleId:info.styleId,text:info.sourceText,layout:info.selection,sizeException:info.sizeException||null,renderedText:info.content};}
-                    var scBody = null;
-                    for(var format in s.savedFiles)if(/\.(psd|pdf)$/i.test(s.savedFiles[format])){if(scBody===null)scBody=MJSON.stringify(lettering);MTA.writeCheckpoint(new File(s.savedFiles[format]+'.lettering.json'),scBody);scBytes+=scBody.length;}
-                    if (scTok) MTA.perf.end(scTok, { ok: true, bytes: scBytes });
-                }
-                var verifyWidth, verifyHeight;
-                if(s.chapterIntegrity){
-                    verifyWidth=copy.width.as('px');verifyHeight=copy.height.as('px');
-                }
-                // Only the saved file is needed for verification. Release the
-                // working copy before Photoshop allocates the reopened document.
-                if (!keepOpen) {
-                    var closeTok = perfOn ? MTA.perf.begin('photoshop_close') : null;
-                    copy.close(SaveOptions.DONOTSAVECHANGES); copy = null;
-                    if (closeTok) MTA.perf.end(closeTok, { ok: true });
-                }
-                if(s.chapterIntegrity){
-                    s.nativeVerified={};
-                    for(var fi=0;fi<2;fi++){
-                        var format=fi?'psd':'pdf',artifact=s.savedFiles[format];
-                        if(!artifact)continue;
-                        var verifyTok=perfOn?MTA.perf.begin('export_reopen',{format:format}):null,verified=false;
-                        try{
-                            s.nativeVerified[format]=MTA.verifyChapterOutput(artifact,expectedLayers,verifyWidth,verifyHeight,format==='psd'||pdfLayers.value);
-                            verified=true;
-                        }finally{if(verifyTok)MTA.perf.end(verifyTok,{ok:verified});}
-                    }
-                }
-                tick((s.manualText.length ? 'Vùng cần clean/duyệt: '+s.manualText.length+'. ' : '') + (saved ? 'Đã lưu: ' + saved.fsName : 'Đã tạo bản sao CLEAN') + MTA.cleanResultSummary(result), 100);
-                return saved ? saved.fsName : '';
-            } catch (e) { if (copy) copy.close(SaveOptions.DONOTSAVECHANGES); throw e; }
-            finally { if(s.timings)addVolumeTiming(s.timings,'photoshop_typeset_save',volumeSeconds(typesetStarted)); if (perfOn) MTA.perf.flush(); }
+            return MTAChapterExport.build(s, onlyClean, save, keepOpen, {
+                exports:{psd:savePsd.value,pdf:savePdf.value,pdfLayers:pdfLayers.value,png:png.value,jpg:jpg.value},
+                alreadyClean:alreadyClean.value, outputFolder:outputFolder, color:colorModeIndex(),
+                typography:options, prepareClean:prepareClean, tick:tick, cancelled:function(){return cancelled;}
+            });
         }
         // Shared volume pipeline: scan -> OCR -> translate -> clean -> typeset for a list of pages.
         // cfg: project, profile, title, note(text), label, [engine], [folder], [indices], [output].
@@ -1394,11 +1155,13 @@
                         }
                         var s={doc:d,folder:mf.parent,manifestPath:mf.fsName,data:saved,mapping:found.mapping,reviewLines:[],
                             allowOmitted:!request,offline:false,engine:chosen,draft:true,chapterOutput:!!request,
-                            chapterIntegrity:!!request,chapterStage:stage,draftReview:found.review,
+                            chapterIntegrity:!!request,allowHiddenDraft:!!(request && (request.editable_only || (typeof savePsd!=='undefined' && savePsd.value))),
+                            chapterStage:stage,draftReview:found.review,
                             readingOrderReview:layoutWarnings[found.page_id],timings:pageTiming(found.page_id)};
                         build(s,false,true,false);
                         if(request){
                             request.stage=stage.fsName;request.native_verified=s.nativeVerified;
+                            if(s.hiddenReviewPublish)request.allow_hidden_layers=true;
                             receipt=rpc(request);s.savedFiles=receipt.files;
                         }
                         var priority=[];for(var pr=0;pr<found.review.length;pr++)if(found.review[pr].priority==='high')priority.push(found.review[pr]);
@@ -3042,6 +2805,8 @@
         var easyReport=easyAfter.add('button',undefined,'Mở báo cáo gần nhất');easyReport.enabled=false;
         var easyReview=easyAfter.add('button',undefined,'3. Rà soát nhanh trong Photoshop');
         var easyFeedbackImport=easyAfter.add('button',undefined,'Nhập sửa tay (P2)…');
+        var easySavedDraft=easyAfter.add('button',undefined,'Xuất nháp từ bản dịch đã lưu…');
+        easySavedDraft.helpTip='Tạo PDF giữ layer trong thư mục nháp riêng và ghi các vùng cần sửa. Không gọi API.';
         easyFeedbackImport.helpTip='Mở hộp thoại đối soát danh sách bản sửa Photoshop (.json) hoặc sidecar (.lettering.json) để duyệt nghĩa, duyệt lettering hoặc chỉ ghi nhận.';
         var easyPdfRow=easyTab.add('group');easyPdfRow.add('statictext',undefined,'Kiểu PDF:');
         var easyPdfKind=easyPdfRow.add('dropdownlist',undefined,['Giữ layer (nặng, sửa lại được)','Phẳng (nhẹ, chỉ xem hoặc in)']);easyPdfKind.selection=0;
@@ -3051,7 +2816,7 @@
         easyColor.helpTip=colorMode.helpTip;
         var easyKeepPsd=easyTab.add('checkbox',undefined,'Lưu thêm file PSD (nặng hơn; mặc định chỉ lưu Photoshop PDF giữ layer)');easyKeepPsd.value=false;
         var easyNote=easyTab.add('statictext',undefined,'',{multiline:true});easyNote.preferredSize=[740,84];
-        controls.push(easyPdfKind,easyColor,easyChoose,easyPickPages,easyOutChoose,easyEngineChoice,easyEnvButton,easyName,easyMode,easyHost,easyModelName,easyThinking,easyKey,easyStart,easyTry,easyDirect,easySupervised,easyReport,easyReview,easyKeepPsd);
+        controls.push(easyPdfKind,easyColor,easyChoose,easyPickPages,easyOutChoose,easyEngineChoice,easyEnvButton,easyName,easyMode,easyHost,easyModelName,easyThinking,easyKey,easyStart,easyTry,easyDirect,easySupervised,easyReport,easyReview,easyKeepPsd,easySavedDraft);
         function easySay(text){easyNote.text=text;status.text=text;if(!supervisedPath)win.update();}
         function easyRefreshKey(){
             try{
@@ -3298,6 +3063,38 @@
             }catch(e){alert(e.message);}
         };
         easyReport.onClick=function(){if(lastReportHtml){try{(new File(lastReportHtml)).execute();}catch(e){alert('Không mở được báo cáo: '+e.message);}}};
+        easySavedDraft.onClick=function(){run(function(){
+            if(!easyFolder)throw Error('Hãy chọn thư mục truyện và phạm vi trang trước.');
+            var project=File.openDialog('Chọn project JSON chứa bản dịch đã lưu');
+            if(!project)return;
+            var state=rpc({operation:'translation_load',project:project.fsName});
+            if(!state.runs.length)throw Error('Project chưa có lượt dịch đã lưu.');
+            var runId=state.runs[state.runs.length-1].id, files=easyFiles(), drafts=[];
+            function draftRpc(payload){
+                payload.ui_version=MTA.uiVersion;
+                payload.worker_scope=project.fsName;
+                return MTA.request(root,payload,function(){return tick();},true);
+            }
+            var render=chapterRender(easyEngine());
+            render.formats=easyKeepPsd.value?['pdf','psd']:['pdf'];
+            render.pdfLayers=true;render.previewOnly=false;render.color=easyColor.selection.index;
+            var base=easyOutput||project.parent;
+            var output=MTA.mkdir(base.fsName+'/Ban nhap - can sua/'+MTA.unique());
+            for(var i=0;i<files.length;i++){
+                var file=files[i], page=decodeURI(file.name);
+                if(!tick('Xuất nháp giữ layer '+page,100*i/files.length))break;
+                try{
+                    drafts.push(MTAChapterExport.savedDraft({project:project.fsName,run_id:runId,page_id:page,
+                        input:file.fsName,draft_dir:output.fsName},render,draftRpc,function(){return tick();}));
+                }catch(e){
+                    if(cancelled || e.workerUnresponsive)break;
+                    drafts.push({page:page,state:'attention',reason:String(e.message||e)});
+                }
+            }
+            MTAChapterExport.writeDraftReport(output,drafts);
+            easySay('Đã xử lý '+drafts.length+'/'+files.length+' trang. Báo cáo nằm ở '+output.fsName);
+            alert('Mở BAO_CAO_NHAP.txt trong thư mục '+output.fsName+' để xem file và vùng phải rà.');
+        });};
         var easyRunning=false, easyLastEnd=0, easyLastAction=null;
         function easyRun(action){
             if(!MTA.automaticClickAllowed(easyRunning,easyLastAction,easyLastEnd,action,(new Date()).getTime()))return;

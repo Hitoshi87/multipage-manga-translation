@@ -100,10 +100,31 @@ def load(path):
     obj = read_json(p)
     if obj.get('schema_version') != 1:
         raise ValueError('Phiên bản project dịch không hỗ trợ')
+    for page in obj['pages']:
+        for binding, field in _export_path_bindings(page):
+            ref = Path(binding[field])
+            if not ref.is_absolute():
+                binding[field] = str((p.resolve().parent / ref).resolve())
     return obj
 
 
+def _export_path_bindings(page):
+    if page.get('manifest'):
+        yield page, 'manifest'
+    for key in ('source_jpeg', 'source_snapshot'):
+        if page.get(key):
+            yield page[key], 'path'
+
+
 def save(path, obj):
+    if obj.get('portable_export_paths'):
+        from copy import deepcopy
+        obj = deepcopy(obj)
+        base = Path(path).resolve().parent
+        for page in obj['pages']:
+            for binding, field in _export_path_bindings(page):
+                asset = (base / binding[field]).resolve()
+                binding[field] = Path(os.path.relpath(asset, base)).as_posix()
     write_json(path, obj)
 
 

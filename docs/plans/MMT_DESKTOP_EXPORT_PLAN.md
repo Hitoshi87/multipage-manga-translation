@@ -4,6 +4,8 @@ Kế hoạch lập ngày 11/12/2026 trên V6.0.0, cập nhật ngày 12/12/2026 
 
 Đã có đối chứng 12 trang xuất đôi, 66 lớp chữ mỗi định dạng và thử ngắt có kiểm soát trên trang 008. Bước kế tiếp là đóng gói đường gọi xuất riêng khỏi ScriptUI, đối chiếu file từ đường gọi đó, thử dời project và kiểm sự cố trong lúc ghi dưới supervisor. [Rà soát và kế hoạch sửa nền MMT](MMT_PRE_DESKTOP_AUDIT.md)
 
+**Kiểm tra đường xuất riêng ngày 13/12/2026.** Trang 008 Vol 27 xuất PSD và Photoshop PDF với ba Type Layer `B002`, `B003` và `B004` trong mỗi file. Dữ liệu chữ và bố cục của từng vùng khớp sidecar của lượt ScriptUI. Sửa chữ trên bản sao của hai file, lưu rồi mở lại giữ nguyên nội dung sửa. Hủy một lượt xuất riêng trước khi công bố và chạy tiếp tạo đủ hai file. Chạy tiếp khi file đã xác minh giữ nguyên hash. Dời bản sao project vào thư mục Unicode giữ nguyên revision, manifest và biên nhận. Phép thử này áp dụng cho một trang. Kiểm nghiệm cả lô và ngắt giữa lúc công bố từng định dạng thuộc đợt 3. [Cách chạy prototype Desktop](../../apps/mmt-desktop/README.md)
+
 ## Phạm vi bản đầu
 
 App desktop chạy local, mở project MMT V6 đã có mapping, cho duyệt ảnh và layer clean, rồi xuất **PSD**, **Photoshop PDF giữ layer**, hoặc **cả hai**. Mỗi trang tạo một file cho mỗi định dạng đã chọn. Khi mở lại trong Photoshop, người dùng có thể chọn câu và sửa chữ bằng Type Tool, bật/tắt layer clean riêng và tiếp tục chỉnh trên tài liệu.

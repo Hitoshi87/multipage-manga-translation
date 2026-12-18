@@ -483,9 +483,10 @@ console.log('Four-tab UI: engine locks, busy restore, clean/typeset modes, depen
   assert(source.includes("'Giữ nguyên như ảnh gốc (khuyên dùng)', 'RGB', 'CMYK"),'three colour choices, keeping the source mode first');
   assert(source.includes('var colorMode = colorRow.add(\'dropdownlist\', undefined, colorChoices); colorMode.selection = 0;'),'default keeps the source mode');
   assert(source.includes('colorMode.selection=easyColor.selection?easyColor.selection.index:0;'),'the automatic tab passes its choice on');
-  assert(source.includes('wantColor === 2 && copy.mode !== DocumentMode.CMYK')&&source.includes('wantColor === 1 && copy.mode !== DocumentMode.RGB'));
-  assert(source.includes('cmykJpeg:colorModeIndex() === 2'));
+  const renderer = fs.readFileSync('scripts/chapter_export.jsxinc', 'utf8');
+  assert(renderer.includes('wantColor === 2 && copy.mode !== DocumentMode.CMYK')&&renderer.includes('wantColor === 1 && copy.mode !== DocumentMode.RGB'));
+  assert(renderer.includes('cmykJpeg:env.color === 2'));
   assert(source.includes('pdf_mb:'),'the log records the PDF size');
-  assert(source.includes('(result.refined_shapes || {})[region.id]'),'refined balloon shape is used for lettering');
+  assert(renderer.includes('(result.refined_shapes || {})[region.id]'),'refined balloon shape is used for lettering');
   console.log('One run per click, PDF size choices and refined shape PASS');
 }

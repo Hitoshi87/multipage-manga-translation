@@ -133,6 +133,86 @@ class OutputIntegrityTests(unittest.TestCase):
         self.assertEqual(self.call('inspect')['native_checks']['pdf']['mode'], 'legacy')
         self.assertEqual(self.call('inspect', editable_only=True)['state'], 'attention')
 
+    def test_editable_checkpoint_survives_unicode_project_move(self):
+        from manga_ai.runtime.resources import sha256_file
+
+        bundle = self.root / 'Bản gốc 日本語'
+        bundle.mkdir()
+        self.source.rename(bundle / self.source.name)
+        self.source = bundle / self.source.name
+        for name in ('original.png', 'manifest.json', 'output'):
+            (self.root / name).rename(bundle / name)
+        self.project = bundle / 'output' / self.project.name
+        self.stage = self.project.parent / self.stage.name
+        self.staged_pdf = self.stage / self.staged_pdf.name
+        self.staged_sidecar = self.stage / self.staged_sidecar.name
+        self.request.update(project=str(self.project), input=str(self.source))
+        state = service.load(self.project)
+        page = state['pages'][0]
+        page.update(manifest=str(bundle / 'manifest.json'), source_snapshot={
+            'path': str(self.source.resolve()), 'sha256': sha256_file(self.source),
+        })
+        service.save(self.project, state)
+        request = self.dual_export()
+        self.call('bind', root=str(bundle))
+        saved = read_json(self.project)
+        self.assertEqual(saved['pages'][0]['manifest'], '../manifest.json')
+        self.assertEqual(saved['pages'][0]['source_snapshot']['path'], '../001.jpg')
+        service.save(self.project, service.load(self.project))
+        self.assertEqual(read_json(self.project), saved)
+        with self.assertRaisesRegex(ValueError, 'biên nhận'):
+            self.call('checkpoint', editable_only=True, revision=request['revision'])
+        self.call('publish', editable_only=True, **request)
+        first = self.call('checkpoint', editable_only=True, revision=request['revision'])
+        moved = self.root / 'Đã dời 漫画'
+        bundle.rename(moved)
+        self.project = moved / 'output' / 'project.json'
+        self.source = moved / '001.jpg'
+        self.request.update(project=str(self.project), input=str(self.source))
+        self.assertFalse(bundle.exists())
+        info = self.call('desktop_project')
+        self.assertEqual(info['pages'][0]['input'], str(self.source.resolve()))
+        verified = self.call('inspect', editable_only=True)
+        self.assertEqual(verified['revision'], request['revision'])
+        self.assertEqual(self.call('preflight', editable_only=True, page_ids=['001.jpg']),
+                         {'recoverable': []})
+        checkpoint = self.call('checkpoint', editable_only=True, revision=request['revision'])
+        self.assertEqual(Path(checkpoint['path']).name, Path(first['path']).name)
+        self.assertEqual(read_json(checkpoint['path'])['pages']['001.jpg']['files'],
+                         {'pdf': '001.pdf', 'psd': '001.psd'})
+        self.source.write_bytes(b'changed')
+        self.assertEqual(self.call('inspect', editable_only=True)['state'], 'attention')
+
+    def test_managed_baseline_clean_preserves_inspected_revision(self):
+        from PIL import Image
+        from manga_ai.runtime.resources import sha256_file
+
+        image = self.root / 'original.png'
+        Image.new('RGB', (10, 10), 'white').save(image)
+        state = service.load(self.project)
+        state['pages'][0]['image_digest'] = sha256_file(image)
+        service.save(self.project, state)
+        publish = self.dual_export()
+        inspected = self.call('inspect', editable_only=True, include_mapping=True)
+        page = inspected['page']
+        cleaned = dispatch({'operation': 'run_engine', 'engine_id': 'baseline',
+                            'manifest': page['manifest'], 'mapping': page['mapping'],
+                            'preserve_manifest': True})
+        self.assertTrue(Path(cleaned['overlay']).is_file())
+        self.assertEqual(self.call('inspect', editable_only=True)['revision'], inspected['revision'])
+        self.assertEqual(self.call('publish', editable_only=True, **publish)['state'], 'verified')
+
+    def test_saved_draft_can_read_incomplete_mapping_without_publishing(self):
+        self.request['render']['pdfLayers'] = True
+        self.assertEqual(self.call('inspect', editable_only=True)['state'], 'incomplete')
+        output = self.call('saved_draft', editable_only=True)
+        self.assertEqual(output['page']['mapping'], [])
+        self.assertEqual(output['page']['required_regions'], ['B001'])
+        self.assertFalse(self.pdf.exists())
+        self.request['render']['pdfLayers'] = False
+        with self.assertRaisesRegex(ValueError, 'PDF giữ layer'):
+            self.call('saved_draft', editable_only=True)
+
     def test_review_warnings_survive_lost_checkpoint_and_conflicts_block_publication(self):
         request = self.dual_export()
         payload = read_json(self.staged_sidecar)
@@ -351,6 +431,23 @@ class OutputIntegrityTests(unittest.TestCase):
         self.commit()
         self.source.write_bytes(b'new source with same page id')
         self.assertEqual(self.call('inspect')['state'], 'attention')
+
+    def test_allow_hidden_layers_publishes_editable_review_page_and_records_hidden_regions(self):
+        self.fixture()
+        before = self.call('inspect')
+        proof = {'pdf': {'editable': True, 'bytes': self.staged_pdf.stat().st_size,
+                         'width': 10, 'height': 10,
+                         'layers': {'$B001': {'visible': False, 'text': 'Xin chào'}}}}
+        with self.assertRaisesRegex(ValueError, 'bị ẩn'):
+            self.call('publish', revision=before['revision'], stage=str(self.stage),
+                      native_verified=proof)
+        receipt = self.call('publish', revision=before['revision'], stage=str(self.stage),
+                            native_verified=proof, allow_hidden_layers=True)
+        self.assertEqual(receipt['state'], 'verified')
+        self.assertEqual(receipt['native_checks']['pdf']['hidden_regions'], ['B001'])
+        inspected = self.call('inspect')
+        self.assertEqual(inspected['state'], 'verified')
+        self.assertEqual(inspected['native_checks']['pdf']['hidden_regions'], ['B001'])
 
 
 if __name__ == '__main__':

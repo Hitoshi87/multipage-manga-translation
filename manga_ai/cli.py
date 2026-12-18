@@ -355,13 +355,17 @@ def _dispatch(request):
             return service.approve_lettering(request['project'],request['run_id'],request['segment_id'],request['text'])
         if action == 'mapping':
             return service.export_mapping(request['project'], request['run_id'])
-        if action in ('output_preflight', 'output_inspect', 'output_publish', 'output_checkpoint'):
+        if action in ('output_preflight', 'output_inspect', 'output_publish', 'output_checkpoint',
+                      'output_bind', 'output_desktop_project', 'output_saved_draft'):
             from .translation import output_integrity
             return {
                 'output_preflight': output_integrity.preflight,
                 'output_inspect': output_integrity.inspect,
                 'output_publish': output_integrity.publish,
                 'output_checkpoint': output_integrity.checkpoint,
+                'output_bind': output_integrity.bind,
+                'output_desktop_project': output_integrity.desktop_project,
+                'output_saved_draft': output_integrity.saved_draft,
             }[action](request)
         if action == 'draft_mapping':
             return service.export_mapping(request['project'], request['run_id'], draft=True, page_ids=request.get('page_ids'))
@@ -415,7 +419,8 @@ def _dispatch(request):
         return run_engine(
             request['engine_id'], request['manifest'], request['mapping'], request.get('cancel'),
             request.get('preview', False), request.get('engine_version'),
-            experimental_p5=request.get('experimental_p5', False))
+            experimental_p5=request.get('experimental_p5', False),
+            preserve_manifest=request.get('preserve_manifest', False))
     if operation == "clean":
         from .engine import render_clean
         return render_clean(request["manifest"], request["mapping"], request.get("cancel"), request.get("preview", False))

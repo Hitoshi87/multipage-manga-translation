@@ -12,15 +12,22 @@ from . import service
 
 def _check_render(request):
     render = request['render']
-    formats = render['formats']
+    if not isinstance(render, dict):
+        raise ValueError('Cấu hình render không hợp lệ')
+    if 'editable_only' in request and type(request['editable_only']) is not bool:
+        raise ValueError('editable_only phải là boolean')
+    formats = render.get('formats')
     if (not isinstance(formats, list) or not all(isinstance(fmt, str) for fmt in formats)
             or len(formats) != len(set(formats))
             or not set(formats) <= {'pdf', 'psd', 'jpg', 'png'}
             or not set(formats) & {'pdf', 'psd'}):
         raise ValueError('Định dạng đầu ra không hợp lệ')
     flat_pdf = 'pdf' in formats and render.get('pdfLayers') is not True
-    if request.get('editable_only') and (render.get('previewOnly') or flat_pdf):
-        raise ValueError('Chế độ xuất để biên tập yêu cầu PDF giữ layer')
+    if request.get('editable_only'):
+        if type(render.get('version')) is not int or render['version'] != 1:
+            raise ValueError('Phiên bản cấu hình render không hỗ trợ')
+        if render.get('previewOnly') or flat_pdf:
+            raise ValueError('Chế độ xuất để biên tập yêu cầu PDF giữ layer')
     return formats
 
 
@@ -48,6 +55,8 @@ def _pending_dir(output, page_id):
 def preflight(request):
     output = _chapter_dir(request)
     _check_render(request)
+    if request.get('editable_only') and not Path(request['project']).is_file():
+        raise ValueError('Không tìm thấy project cần xuất')
     page_ids = request['page_ids']
     if not isinstance(page_ids, list) or not page_ids:
         raise ValueError('Thiếu danh sách trang cần xuất')
@@ -72,6 +81,42 @@ def preflight(request):
         except OSError as exc:
             raise ValueError(f'Ổ đích không ghi và tạo được hard link cho bản xuất. Kiểm tra quyền và dung lượng. {exc}') from exc
     return {'recoverable': recoverable}
+
+
+def desktop_project(request):
+    project = Path(request['project']).resolve(strict=True)
+    state = service.load(project)
+    return {
+        'project': str(project),
+        'pages': [
+            {'page_id': page['page_id'], 'ordinal': page['ordinal'],
+             'input': (page.get('source_jpeg') or page.get('source_snapshot') or {}).get('path'),
+             'preview': str(Path(page['manifest']).parent / 'original.png')}
+            for page in state['pages']
+        ],
+        'runs': [{'id': run['id']} for run in state['runs']],
+    }
+
+
+def bind(request):
+    project = Path(request['project']).resolve(strict=True)
+    root = Path(request['root']).resolve(strict=True)
+    if not project.is_relative_to(root):
+        raise ValueError('Project nằm ngoài thư mục sẽ di chuyển')
+    state = service.load(project)
+    for page in state['pages']:
+        if not page.get('manifest'):
+            raise ValueError(f"{page['page_id']}: thiếu manifest để di chuyển")
+        for binding, key in service._export_path_bindings(page):
+            asset = Path(binding[key]).resolve(strict=True)
+            if not asset.is_file() or not asset.is_relative_to(root):
+                raise ValueError(f"{page['page_id']}: đường dẫn nằm ngoài thư mục sẽ di chuyển")
+            expected = page.get('image_digest') if key == 'manifest' else binding['sha256']
+            if sha256_file(asset.parent / 'original.png' if key == 'manifest' else asset) != expected:
+                raise ValueError(f"{page['page_id']}: ảnh khác nội dung đã index")
+    state['portable_export_paths'] = True
+    service.save(project, state)
+    return {'project': str(project), 'pages': len(state['pages'])}
 
 
 def _sync_directory(path):
@@ -164,6 +209,15 @@ def _current(request):
     return page, revision
 
 
+def saved_draft(request):
+    formats = _check_render(request)
+    if request.get('editable_only') is not True or not set(formats) <= {'pdf', 'psd'}:
+        raise ValueError('Bản nháp yêu cầu PSD hoặc Photoshop PDF giữ layer')
+    _paths(_chapter_dir(request), request['page_id'], formats)
+    page, revision = _current(request)
+    return {'page': page, 'revision': revision}
+
+
 def _complete_mapping(page):
     required = page['required_regions']
     rows = page['mapping']
@@ -195,12 +249,15 @@ def _export_review(payload):
         return None
     fields = {'reading_order_review': (str, type(None)), 'clean_skipped': list, 'clean_applied': int,
               'clean_layers': int, 'geometry_clipped': dict, 'art_inpaint_review': list,
-              'contrast_review': list, 'layout_review': list}
+              'contrast_review': list, 'layout_review': list, 'manual_text': list, 'layout_fallback': list}
     if not isinstance(saved, dict) or any(not isinstance(saved[key], fields[key]) for key in fields if key in saved):
         raise ValueError('Cảnh báo biên tập không hợp lệ')
-    for key in ('clean_skipped', 'art_inpaint_review', 'contrast_review'):
+    for key in ('clean_skipped', 'art_inpaint_review', 'contrast_review', 'manual_text'):
         if not all(isinstance(region, str) for region in saved.get(key, [])):
             raise ValueError('Mã vùng cần rà soát không hợp lệ')
+    for item in saved.get('layout_fallback', []):
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not isinstance(item.get('reason'), str):
+            raise ValueError('Cảnh báo dàn chữ không hợp lệ')
     for item in saved.get('layout_review', []):
         if (not isinstance(item, dict) or not isinstance(item.get('id'), str)
                 or not isinstance(item.get('flags'), list) or not all(isinstance(flag, str) for flag in item['flags'])):
@@ -208,7 +265,7 @@ def _export_review(payload):
     return {key: saved[key] for key in fields if key in saved}
 
 
-def _native_check(proof, fmt, render, manifest, regions, size):
+def _native_check(proof, fmt, render, manifest, regions, size, *, allow_hidden=False):
     editable = fmt == 'psd' or render.get('pdfLayers', True)
     if not isinstance(proof, dict) or proof.get('editable') is not editable:
         raise ValueError(f'Sai chế độ kiểm layer Photoshop cho {fmt}')
@@ -218,13 +275,21 @@ def _native_check(proof, fmt, render, manifest, regions, size):
     expected = regions if editable else {}
     if not isinstance(layers, dict) or layers.keys() != expected.keys():
         raise ValueError(f'Layer mở lại không khớp vùng bắt buộc cho {fmt}')
+    hidden = []
     for key, row in expected.items():
         layer = layers[key]
         rendered = re.sub(r'\r\n?', '\n', row['renderedText'])
-        if not isinstance(layer, dict) or layer.get('visible') is not True or layer.get('text') != rendered:
+        if not isinstance(layer, dict) or type(layer.get('visible')) is not bool or layer.get('text') != rendered:
             raise ValueError(f'Chữ mở lại bị ẩn hoặc khác nội dung đã dàn trong {fmt} {key}')
-    return {'mode': 'type_layers' if editable else 'dimensions_only', 'width': proof['width'],
-            'height': proof['height'], 'bytes': size, 'verified_regions': sorted(key[1:] for key in layers)}
+        if not layer['visible']:
+            if not allow_hidden:
+                raise ValueError(f'Chữ mở lại bị ẩn hoặc khác nội dung đã dàn trong {fmt} {key}')
+            hidden.append(key[1:])
+    result = {'mode': 'type_layers' if editable else 'dimensions_only', 'width': proof['width'],
+              'height': proof['height'], 'bytes': size, 'verified_regions': sorted(key[1:] for key in layers)}
+    if hidden:
+        result['hidden_regions'] = sorted(hidden)
+    return result
 
 
 def _inspect_files(paths, revision, required):
@@ -331,6 +396,9 @@ def publish(request):
         raise ValueError('Cần biên nhận layer riêng cho từng định dạng')
     if not isinstance(proofs, (dict, list)) or sorted(proofs) != sorted(set(formats) & {'pdf', 'psd'}):
         raise ValueError('Chưa xác minh tài liệu Photoshop đã mở lại')
+    allow_hidden = request.get('allow_hidden_layers') is True
+    if allow_hidden and not ('psd' in formats or request['render'].get('pdfLayers', True) is True):
+        raise ValueError('Chữ ẩn cần sửa tay yêu cầu PSD hoặc PDF giữ layer')
     if 'pdf' in formats and 'psd' not in formats and required and request['render'].get('pdfLayers') is False:
         raise ValueError('PDF phẳng cần kèm PSD có layer chữ')
     manifest = read_json(page['manifest']) if isinstance(proofs, dict) else None
@@ -360,7 +428,8 @@ def publish(request):
         expected_lettering = lettering
         if isinstance(proofs, dict):
             payload['native_check'] = _native_check(proofs[fmt], fmt, request['render'], manifest,
-                                                    payload['regions'], staged[fmt].stat().st_size)
+                                                    payload['regions'], staged[fmt].stat().st_size,
+                                                    allow_hidden=allow_hidden)
         payload['integrity'] = {'version': 1, 'revision': revision, 'files': hashes,
                                 'sidecar': service.digest(payload)}
         sidecars[fmt] = payload
@@ -389,6 +458,25 @@ def publish(request):
 
 
 def checkpoint(request):
+    if request.get('editable_only'):
+        _check_render(request)
+        receipt = inspect(request)
+        if receipt['state'] != 'verified' or receipt['revision'] != request.get('revision'):
+            raise ValueError('Checkpoint cần biên nhận xuất editable đã xác minh')
+        # Desktop checkpoints are derived from the publisher, never from
+        # a client-supplied list of successful files.
+        run_id = request['run_id']
+        if not re.fullmatch(r'run_[0-9a-f]+', run_id):
+            raise ValueError('Run ID không hợp lệ cho checkpoint')
+        path = _chapter_dir(request) / ('desktop_' + run_id + '.json')
+        data = read_json(path) if path.is_file() else {'schema': 1, 'run_id': run_id, 'pages': {}}
+        data['pages'][request['page_id']] = {
+            'revision': receipt['revision'], 'files': {
+                fmt: Path(file).name for fmt, file in receipt['files'].items()},
+        }
+        write_json(path, data)
+        _sync_directory(path.parent)
+        return {'path': str(path), 'state': 'verified'}
     data = request['value']
     run_id = data.get('run_id')
     if run_id is not None and not re.fullmatch(r'run_[0-9a-f]+', run_id):

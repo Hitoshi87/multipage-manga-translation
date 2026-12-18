@@ -947,7 +947,7 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
     return overlay, {"applied": applied, "skipped": skipped, "blocked": blocked, "skip_reason_codes": skip_reason_codes}
 
 
-def render_clean(manifest_path, mapping, cancel=None, preview=False):
+def render_clean(manifest_path, mapping, cancel=None, preview=False, *, preserve_manifest=False):
     manifest_path = Path(manifest_path).resolve()
     root = manifest_path.parent
     manifest = validate_manifest(read_json(manifest_path))
@@ -960,7 +960,7 @@ def render_clean(manifest_path, mapping, cancel=None, preview=False):
     prefix = "trial_" if preview else ""
     save_image(root / (prefix + "clean_overlay.png"), overlay)
     save_image(root / (prefix + "clean.png"), cleaned)
-    if not preview:
+    if not preview and not preserve_manifest:
         manifest["mapping"] = mapping
         manifest["clean_ids"] = result['applied']
         manifest['clean_policy_version'] = 2

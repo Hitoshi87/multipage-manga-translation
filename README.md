@@ -105,6 +105,8 @@ Windows dùng `.venv\Scripts\python.exe`. Lệnh kiểm tra model, checksum, kh�
 4. Bấm **Chỉ thử tối đa 3 trang** để thử trong phạm vi đã chọn, hoặc bấm **Bắt đầu** để chạy thử rồi xử lý phạm vi đó.
 5. Kết quả nằm trong `_MangaTypesetter/` cạnh thư mục truyện: mỗi trang một Adobe Photoshop PDF giữ layer (nhóm `CLEAN — từng bubble` và `TYPESET — Tiếng Việt`), cùng báo cáo `BAO_CAO.html` liệt kê chỗ cần xem. Bấm **Rà soát nhanh** để sửa từng bong bóng ngay trong Photoshop.
 
+Để lấy file sửa tay cho các trang bị chặn xuất, dùng **Chọn trang…**, bấm **Xuất nháp từ bản dịch đã lưu…** và chọn project JSON của lượt đó. Tool lưu Photoshop PDF giữ layer và `BAO_CAO_NHAP.txt` dưới `Ban nhap - can sua/`. Nếu chọn lưu thêm PSD, thư mục nháp có cả hai định dạng. Các câu cần clean tay giữ nguyên dưới dạng Type Layer ẩn. Tool ghi rõ vùng còn thiếu bản dịch hoặc cần dàn lại. Thao tác này dùng dữ liệu đã lưu và chạy tại máy.
+
 Nếu Photoshop dừng giữa chừng, mở lại Photoshop và script, chọn đúng thư mục ảnh gốc, cùng thư mục kết quả và cấu hình dịch trước đó, rồi bấm **Chạy cả chương ngay** để tiếp tục không chạy lại ba trang thử. Giữ nguyên ảnh gốc, project JSON, log `draft_*.json`, thư mục `work/` và các file đã xuất. Trang đã ghi log và có PDF/PSD hợp lệ được bỏ qua; trang lỗi, chưa đủ mapping hoặc có file xuất bị hỏng sẽ được thử lại. File xuất dở có thể còn lại dưới tên cũ, kết quả thử lại có thể mang hậu tố `_1`. Log có bản sao `.bak` để phục hồi nếu lần ghi log bị gián đoạn. Việc kiểm tra PDF chỉ xác nhận dấu đầu/cuối file, không đảm bảo mọi nội dung bên trong đều hợp lệ.
 
 Khi chọn riêng các trang, PDF/PSD, log và báo cáo được lưu trong thư mục con `trang_da_chon_…` ở nơi lưu kết quả. Chọn lại đúng các trang và nơi lưu để tiếp tục hoặc mở **Rà soát nhanh**.

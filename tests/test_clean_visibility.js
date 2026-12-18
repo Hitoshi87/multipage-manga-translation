@@ -1,5 +1,6 @@
 const assert = require('assert');
 const fs = require('fs');
+const renderer = fs.readFileSync('scripts/chapter_export.jsxinc', 'utf8');
 const vm = require('vm');
 
 const core = fs.readFileSync('scripts/core.jsxinc', 'utf8');
@@ -57,7 +58,7 @@ const context = {
     }
 };
 vm.createContext(context);
-vm.runInContext(owner + hide + build + '\nMTA.hideUncleanedText = hideUncleanedText; build(state, false, true, false);', context);
+vm.runInContext(owner + hide + renderer + build + '\nMTA.hideUncleanedText = hideUncleanedText; build(state, false, true, false);', context);
 assert.deepStrictEqual(Array.from(context.state.manualText), ['B001', 'B003']);
 
 const order = [];

@@ -288,6 +288,7 @@ for (const [name, setup] of Object.entries({
 
 const source = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
 assert(source.includes('draft:true,chapterOutput:!!request'), 'full chapter keeps draft review status');
-assert(source.includes("s.chapterOutput?'chapter':(s.draft?'draft':'typeset')"), 'only chapter output uses the plain name');
-assert(source.includes('TYPESET — NHÁP CHƯA DUYỆT'), 'draft layer remains labelled for review');
+const renderer = fs.readFileSync('scripts/chapter_export.jsxinc', 'utf8');
+assert(renderer.includes("s.chapterOutput?'chapter':(s.draft?'draft':'typeset')"), 'only chapter output uses the plain name');
+assert(renderer.includes('TYPESET — NHÁP CHƯA DUYỆT'), 'draft layer remains labelled for review');
 console.log('Chapter output names, collision handling and draft review status PASS');

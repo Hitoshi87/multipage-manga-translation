@@ -279,7 +279,7 @@ var MTA = (function () {
         flush: perfFlush,
         buffered: function () { return perfState.buffer.slice(0); }
     };
-    function request(root, payload, tick) {
+    function request(root, payload, tick, direct) {
         var windows = /^windows/i.test($.os);
         var python = new File(root.fsName + (windows ? '/.venv/Scripts/python.exe' : '/.venv/bin/python'));
         if (!python.exists) throw Error('Thiếu Python trong .venv. Hãy cài môi trường của dự án.');
@@ -307,6 +307,7 @@ var MTA = (function () {
         if (tracing) reqBytes = reqBody.length;
         write(input, reqBody);
         var accel = payload.accel || 'auto';
+        var daemonFlag = direct === true ? '' : ' --prefer-daemon';
         if (windows) {
             // WScript.Shell.Run launches the worker directly without cmd.exe
             // interpolation. WScript expands %ENV%; reject it in paths.
@@ -317,12 +318,12 @@ var MTA = (function () {
             try { launcher.write('Set sh = CreateObject("WScript.Shell")\r\n' +
                 'sh.Environment("PROCESS")("OMP_THREAD_LIMIT") = "4"\r\nsh.Environment("PROCESS")("OPENBLAS_NUM_THREADS") = "4"\r\n' +
                 'sh.Environment("PROCESS")("MANGA_ACCEL") = "' + accel + '"\r\n' +
-                'q = Chr(34)\r\ncmd = q & '+vbLiteral(paths[0])+' & q & " " & q & '+vbLiteral(paths[1])+' & q & " --prefer-daemon --request " & q & '+vbLiteral(paths[2])+' & q & " --response " & q & '+vbLiteral(paths[3])+' & q\r\nsh.Run cmd, 0, False\r\n'); }
+                'q = Chr(34)\r\ncmd = q & '+vbLiteral(paths[0])+' & q & " " & q & '+vbLiteral(paths[1])+' & q & "' + daemonFlag + ' --request " & q & '+vbLiteral(paths[2])+' & q & " --response " & q & '+vbLiteral(paths[3])+' & q\r\nsh.Run cmd, 0, False\r\n'); }
             finally { launcher.close(); }
             app.system('wscript.exe //B "'+launcher.fsName+'"');
         } else {
             var command = 'OMP_THREAD_LIMIT=4 OPENBLAS_NUM_THREADS=4 MANGA_ACCEL=' + shell(accel) + ' ' + shell(python.fsName) + ' ' +
-                shell(root.fsName + '/manga_typesetter.py') + ' --prefer-daemon --request ' + shell(input.fsName) +
+                shell(root.fsName + '/manga_typesetter.py') + daemonFlag + ' --request ' + shell(input.fsName) +
                 ' --response ' + shell(output.fsName) + ' > ' + shell(dir.fsName + '/worker.log') + ' 2>&1 &';
             app.system('/bin/sh -c ' + shell(command));
         }
@@ -1994,7 +1995,7 @@ var MTA = (function () {
         }
         review.visible = false;
     }
-    function verifyChapterOutput(path, expected, width, height, editable) {
+    function verifyChapterOutput(path, expected, width, height, editable, allowHidden) {
         var file = new File(path), reopened = null, before = app.activeDocument, names = {}, seen = {};
         var layers = {};
         if (!validOutput(path)) throw Error('File xuất không đọc được: ' + file.name);
@@ -2012,7 +2013,7 @@ var MTA = (function () {
                     if (/^\[MMT /.test(layer.name)) throw Error('Layer chương ngoài mapping: ' + layer.name);
                     continue;
                 }
-                if (seen[key] || layer.kind !== LayerKind.TEXT || !shown || shown !== row.visible)
+                if (seen[key] || layer.kind !== LayerKind.TEXT || (!shown && !allowHidden) || shown !== row.visible)
                     throw Error('Layer chữ mở lại không khớp: ' + layer.name);
                 var contents = String(layer.textItem.contents).replace(/\r\n?/g, '\n');
                 if (contents !== row.text) throw Error('Layer chữ mở lại không khớp: ' + layer.name);

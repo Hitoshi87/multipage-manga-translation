@@ -34,10 +34,13 @@ def list_engines():
             'default_batch_size': default_volume_batch_size()}
 
 
-def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version=None, *, experimental_p5=False):
+def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version=None, *,
+               experimental_p5=False, preserve_manifest=False):
     if engine_id not in _ENGINES:raise ValueError('Engine không tồn tại: '+str(engine_id))
     if not isinstance(experimental_p5, bool):
         raise ValueError('experimental_p5 phải là boolean.')
+    if not isinstance(preserve_manifest, bool):
+        raise ValueError('preserve_manifest phải là boolean.')
     if experimental_p5 and (engine_id != 'art_draft' or preview):
         raise ValueError('experimental_p5 chỉ hỗ trợ clean art_draft với preview=false.')
     d=_ENGINES[engine_id]
@@ -45,7 +48,10 @@ def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version
     missing=[p for p in d.required_models if not (ROOT/p).is_file()]
     if missing:raise RuntimeError('Engine thiếu weights: '+', '.join(missing))
     handler=getattr(import_module(d.module),d.callable_name)
-    result=handler(manifest,mapping,cancel,preview)
+    if engine_id == 'baseline' and preserve_manifest:
+        result=handler(manifest,mapping,cancel,preview,preserve_manifest=True)
+    else:
+        result=handler(manifest,mapping,cancel,preview)
     result=normalize_result(result,mapping)
     result.update(engine_id=d.id,version=d.version,engine_api_version=API_VERSION)
     if not preview:

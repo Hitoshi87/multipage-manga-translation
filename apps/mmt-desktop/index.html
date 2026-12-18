@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="vi">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MMT Desktop</title></head>
+<body>
+  <header><span class="mark">MMT</span><h1>Xuất bản Photoshop</h1></header>
+  <main>
+    <section class="project"><h2>Project</h2>
+      <form id="open"><label for="project">Đường dẫn project JSON</label>
+        <div class="row"><input id="project" required placeholder="/…/project.json"><button>Mở</button></div>
+      </form>
+      <label for="source">Thư mục ảnh nguồn cho project cũ</label><input id="source" placeholder="/…/Ảnh nguồn">
+      <label for="run">Lượt dịch</label><select id="run"></select>
+    </section>
+    <section class="pages"><div class="row heading"><h2>Trang xuất</h2><button id="all" type="button">Chọn tất cả</button></div>
+      <div id="pages" aria-label="Trang xuất">Mở project để chọn trang.</div>
+    </section>
+    <section class="render"><h2>Cấu hình render</h2>
+      <label for="render">Render JSON theo cấu hình của lượt xuất</label>
+      <textarea id="render" rows="10" spellcheck="false"></textarea>
+      <div class="row actions"><button id="check">Kiểm tra</button><button id="start" class="primary">Bắt đầu xuất</button></div>
+    </section>
+    <section class="queue"><h2>Trạng thái xuất</h2>
+      <div class="row actions"><button id="cancel">Dừng</button><button id="resume">Tiếp tục</button></div>
+      <p id="status" role="status">Chưa có lượt xuất.</p><ul id="results"></ul>
+    </section>
+    <p id="message" role="status"></p>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

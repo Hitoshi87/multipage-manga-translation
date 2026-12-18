@@ -1,5 +1,6 @@
 const assert = require('assert');
 const fs = require('fs');
+const renderer = fs.readFileSync('scripts/chapter_export.jsxinc', 'utf8');
 const vm = require('vm');
 
 const source = fs.readFileSync('Photoshop_Typeset.jsx', 'utf8');
@@ -122,6 +123,7 @@ const ctx = {
     }
 };
 vm.createContext(ctx);
+vm.runInContext(renderer, ctx);
 vm.runInContext(source.slice(source.indexOf('        function chapterRequest('),source.indexOf('        function build(')),ctx);
 ctx.chapterMappingIssue = found => found.required_regions.length === found.mapping.length ? null : 'mapping_incomplete';
 vm.runInContext(source.slice(source.indexOf('        function canRefreshPageLayout('),
@@ -200,9 +202,14 @@ assert(!attempts.includes('translation_draft_mapping'));
 assert.deepStrictEqual(Array.from(aheadPlan.pages,page=>page.page_id),['003.jpg']);
 
 const buildSource = source.slice(source.indexOf('        function build('),source.indexOf('        // Shared volume pipeline'));
-vm.runInContext(buildSource,ctx);
+vm.runInContext(renderer + buildSource,ctx);
 ctx.MTA.unmappedTranslations=()=>[];
 ctx.options=()=>({});
+ctx.pdfLayers={value:true};
+ctx.png={value:false};
+ctx.jpg={value:false};
+ctx.alreadyClean={value:false};
+ctx.colorModeIndex=()=>0;
 ctx.prepareClean=()=>{ elapsed += 7000; return {}; };
 ctx.app.activeDocument=null;
 const timedState={timings:{}, mapping:[], doc:{name:'002.jpg', duplicate(){ elapsed+=9000; throw new Error('mock Photoshop failure'); }}};
