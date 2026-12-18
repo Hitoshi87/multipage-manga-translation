@@ -54,6 +54,11 @@ def collect_request_keys(request=None, project_path=None):
         except Exception:
             pass
     keys = []
+    if isinstance(request, dict):
+        for field in ('api_key', 'key'):
+            raw_secret = request.get(field)
+            if isinstance(raw_secret, str) and raw_secret.strip():
+                keys.append(raw_secret.strip())
     for name in sorted(envs):
         try:
             val, _ = find_key(name)
@@ -111,10 +116,11 @@ class ProviderJSONError(ValueError):
 
 def key_file(name):
     """Per-user key file written by the Photoshop panel: ~/.manga_typesetter/<NAME>.key"""
+    from ..runtime.paths import keys_dir
     text = str(name)
     if not text.isidentifier():
         raise ValueError('Tên biến API key không hợp lệ: ' + text[:64])
-    return Path.home() / '.manga_typesetter' / (text + '.key')
+    return keys_dir() / (text + '.key')
 
 
 def find_key(name):
@@ -159,6 +165,42 @@ class _NoImageRedirect(HTTPRedirectHandler):
         return None
 
 
+_UNSUPPORTED_FIELD_HINT = re.compile(
+    r'unknown|unrecognized|unsupported|extra[ _](?:field|input|forbidden)|not permitted|not allowed|invalid parameter|unexpected',
+    re.I,
+)
+
+
+def _strip_unsupported_optional_params(body, err_text):
+    """Strip optional provider parameters rejected with HTTP 400/422 by an OpenAI-compatible gateway."""
+    if not err_text:
+        return None, []
+    lower = err_text.casefold()
+    updated = dict(body)
+    stripped = []
+    if 'thinking' in updated and 'thinking' in lower:
+        updated.pop('thinking', None)
+        stripped.append('thinking')
+    if 'reasoning_effort' in updated and ('reasoning_effort' in lower or 'reasoning' in lower):
+        updated.pop('reasoning_effort', None)
+        stripped.append('reasoning_effort')
+    if 'response_format' in updated and ('response_format' in lower or 'json_object' in lower or 'json mode' in lower):
+        updated.pop('response_format', None)
+        stripped.append('response_format')
+    if 'temperature' in updated and 'temperature' in lower:
+        updated.pop('temperature', None)
+        stripped.append('temperature')
+    if 'max_tokens' in updated and 'max_completion_tokens' in lower:
+        updated['max_completion_tokens'] = updated.pop('max_tokens')
+        stripped.append('max_tokens->max_completion_tokens')
+    if not stripped and _UNSUPPORTED_FIELD_HINT.search(err_text):
+        for key in ('thinking', 'reasoning_effort'):
+            if key in updated:
+                updated.pop(key, None)
+                stripped.append(key)
+    return (updated, stripped) if stripped else (None, [])
+
+
 def openai_compatible(profile, system, payload):
     mapping = None
     if profile.get('_compact_target_ids') or 'output_ids' in payload:
@@ -188,15 +230,19 @@ def openai_compatible(profile, system, payload):
     if profile.get('_enforce_https') and not base_url.startswith('https://'):
         raise ValueError('Endpoint cloud phải dùng https://')
     headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key}
-    request = Request(base_url + '/chat/completions',
-                      data=json.dumps(body, ensure_ascii=False).encode(),
-                      headers=headers, method='POST')
     settings = profile.get('series_memory') or {}
     audit_scene = profile.get('scene_context') and 'target_ids' in payload.get('task', {})
-    wire = (_context_receipt(request, payload, settings)
-            if (settings.get('context_qa') or audit_scene) and 'segments' in payload else None)
-    if wire and profile.get('scene_context'):
-        wire['input_chars'] = len(system) + len(content if isinstance(content, str) else content[0]['text'])
+    def _build_request(req_body):
+        req = Request(base_url + '/chat/completions',
+                      data=json.dumps(req_body, ensure_ascii=False).encode(),
+                      headers=headers, method='POST')
+        receipt = (_context_receipt(req, payload, settings)
+                   if (settings.get('context_qa') or audit_scene) and 'segments' in payload else None)
+        if receipt and profile.get('scene_context'):
+            receipt['input_chars'] = len(system) + len(content if isinstance(content, str) else content[0]['text'])
+        return req, receipt
+
+    request, wire = _build_request(body)
     started = time.monotonic()
     review_deadline = profile.get('_review_deadline')
     deadline = review_deadline if review_deadline is not None else started + API_DEADLINE_SECONDS
@@ -204,7 +250,10 @@ def openai_compatible(profile, system, payload):
     retries = 0 if review_deadline is not None else int(profile['retries'])
     reject_redirect = bool(profile.get('_reject_redirect') or (images and base_url.startswith('https://')) or base_url.startswith('https://'))
     send = build_opener(_NoImageRedirect()).open if (reject_redirect and urlopen is _STDLIB_URLOPEN) else urlopen
-    for attempt in range(retries + 1):
+    compat_retries = 0
+    compat_stripped = []
+    attempt = 0
+    while attempt <= retries:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ProviderTimeoutError('Đã hết thời gian thử API; tiếp tục nhóm sau')
@@ -250,6 +299,7 @@ def openai_compatible(profile, system, payload):
                 delay = min(2 ** attempt, 4, max(0, deadline - time.monotonic()))
                 if delay:
                     time.sleep(delay)
+                attempt += 1
                 continue
             # Some gateways return an outage notice as assistant content with
             # HTTP 200 and finish_reason=stop. It is not a translation failure.
@@ -259,6 +309,8 @@ def openai_compatible(profile, system, payload):
             meta = {'model_returned':result.get('model'), 'usage':result.get('usage'),
                     'latency_ms':round((time.monotonic()-started)*1000),
                     'finish_reason':choice.get('finish_reason')}
+            if compat_stripped:
+                meta['compat_stripped'] = list(compat_stripped)
             if wire is not None:
                 meta['wire_context'] = {**wire, 'http_status': status}
             finish = choice.get('finish_reason')
@@ -283,14 +335,23 @@ def openai_compatible(profile, system, payload):
             return content, meta
         except HTTPError as exc:
             detail = ''
+            txt_err = ''
             retry_after = None
             try:
-                raw_err = exc.read(512)
+                raw_err = exc.read(1024)
                 if raw_err:
                     txt_err = raw_err.decode('utf-8', errors='replace').strip()
                     detail = ': ' + redact_diagnostic(txt_err, key)[:160]
             except Exception:
                 pass
+            if exc.code in (400, 422) and compat_retries < 3:
+                new_body, stripped = _strip_unsupported_optional_params(body, txt_err)
+                if new_body is not None:
+                    body = new_body
+                    compat_stripped.extend(stripped)
+                    compat_retries += 1
+                    request, wire = _build_request(body)
+                    continue
             try:
                 ra = exc.headers.get('Retry-After') if exc.headers else None
                 if ra is not None:
@@ -306,6 +367,7 @@ def openai_compatible(profile, system, payload):
                 delay = min(retry_after, 15, max(0, deadline - time.monotonic()))
                 if delay:
                     time.sleep(delay)
+                attempt += 1
                 continue
         except (URLError, TimeoutError) as exc:
             if attempt == retries:
@@ -315,6 +377,7 @@ def openai_compatible(profile, system, payload):
         if attempt < retries:
             delay = min(2 ** attempt, 4, max(0,deadline-time.monotonic()))
             if delay:time.sleep(delay)
+        attempt += 1
     raise ValueError('API không phản hồi')
 
 

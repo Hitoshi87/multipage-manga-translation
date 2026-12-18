@@ -372,6 +372,7 @@ tests/test_translation_lettering.js
 tests/test_translation_no_dialogue.py
 tests/test_translation_qa_warnings.py
 tests/test_translation_rereview_failed.py
+tests/test_translation_universal_quality.py
 tests/test_translation_workflow.py
 tests/test_transport_ids.py
 tests/test_triage.py

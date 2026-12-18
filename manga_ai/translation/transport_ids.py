@@ -39,6 +39,9 @@ def compact(payload):
     for section in ('series_memory', 'story_rag'):
         for row in result.get(section, {}).get('facts', []):
             row['target_ids'] = [aliases[key] for key in row['target_ids']]
+    for image in result.get('image_context', []):
+        if isinstance(image, dict) and isinstance(image.get('target_ids'), list):
+            image['target_ids'] = [aliases.get(key, key) for key in image['target_ids']]
     for key, fields in [('quote_links', ('source_id', 'quote_id')),
                         ('adjacent_question_replies', ('question_id', 'reply_id'))]:
         for link in result.get(key, []):

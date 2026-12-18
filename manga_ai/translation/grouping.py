@@ -4,7 +4,7 @@ import re
 import unicodedata
 import uuid
 
-from .evidence import is_sentinel, valid_visual_ocr
+from .evidence import classify_ocr_diff, is_sentinel, valid_visual_ocr
 
 
 def snapshot(segment, version, *, page=None):
@@ -28,12 +28,21 @@ def snapshot(segment, version, *, page=None):
 def payload_for_group(group):
     def semantic(t):
         result={'id':t['id'], 'jp':t['jp'], 'source_status':t.get('source_status','unreviewed'),
-                'raw_ocr_evidence':t.get('ocr_evidence'), 'source_provenance':t.get('source_provenance'), 'page_id':t.get('page_id'),
-                'panel_id':t.get('panel_id'), 'panel_status':t.get('panel_status','unknown')}
+                'page_id':t.get('page_id')}
+        if t.get('panel_id') is not None or t.get('panel_status', 'unknown') != 'unknown':
+            result['panel_id'] = t.get('panel_id')
+            result['panel_status'] = t.get('panel_status', 'unknown')
         if t.get('ruby'):result['furigana']=t['ruby']
         visual = valid_visual_ocr(t)
         if visual and visual.get('main_text'):
-            result['independent_visual_transcription']=visual
+            clean_visual = {'main_text': visual['main_text']}
+            if visual.get('furigana'):
+                clean_visual['furigana'] = visual['furigana']
+            if visual.get('uncertain'):
+                clean_visual['uncertain'] = True
+            elif classify_ocr_diff(t.get('jp') or '', visual['main_text']) == 'substantive':
+                clean_visual['ocr_hint'] = 'prefer_visual_transcription'
+            result['independent_visual_transcription'] = clean_visual
         alt = t.get('ocr_alternative')
         if (isinstance(alt, dict) and not is_sentinel(alt.get('text'))
                 and t.get('source_status') not in ('verified', 'user_corrected')):

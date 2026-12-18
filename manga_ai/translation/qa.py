@@ -81,7 +81,254 @@ SEMANTIC_REVIEW_CHECKS = {
     'meaning_adoption_added': (
         'Verify whether the Japanese explicitly asserts adoption. '
         'If it only says taking the child in or bringing the child home, remove the added adoption claim.'),
+    'meaning_statement_not_question': (
+        'Japanese has no question mark and ends with a declarative/explanatory particle (じゃないの, んだ, なのよ, だよ, もの). '
+        'Verify from context whether this is an assertive statement rather than a question, and remove the question phrasing if declarative.'),
+    'meaning_gendered_speaker': (
+        'Japanese uses strongly gendered speech markers that conflict with the Vietnamese self-reference (e.g. male 〜んだ/俺/僕 rendered as “Mẹ” speaking). '
+        'Re-check bubble tail and adjacent turns to verify who is actually speaking and fix swapped speaker/addressee roles.'),
+    'meaning_kinship_pronoun_mix': (
+        'Avoid mixing first-person pronouns in a parent-child exchange (e.g. “con” + “mình” in one bubble, or “bố tôi”/“mẹ tôi” while speaking directly to a parent). '
+        'Keep kinship pronouns consistent throughout the turn.'),
+    'meaning_pronoun_flip': (
+        'First-person pronoun abruptly changed (e.g. tôi ↔ anh, tao ↔ tôi) across an uninterrupted continuation or same-speaker turn. '
+        'Verify whether the speaker actually changed; if same speaker, keep one consistent first-person pronoun.'),
+    'meaning_interjection_calque': (
+        'Untranslated Japanese romaji interjection (Aa, Ara, Eh, Maa, Etto, Uun...) leaked into Vietnamese. '
+        'Replace it with a natural spoken Vietnamese interjection matching the tone.'),
+    'meaning_overpolite_a': (
+        'Unnatural Vietnamese politeness ending (“đấy ạ”, “chứ ạ”, “nhỉ ạ”, “nhé ạ”) or unwarranted “ạ” on plain/non-subservient Japanese. '
+        'Rewrite to match the speaker’s actual register and series address policy.'),
+    'meaning_literal_calque': (
+        'Literal or bureaucratic translation calque detected (e.g. “mùi vị của cuộc sống”, “bóng vía của”, “tôi ghi nhận”, “ba ngôi vị hợp nhất”). '
+        'Rewrite into idiomatic spoken Vietnamese matching the manga context.'),
 }
+
+UNIVERSAL_REVIEW_CODES = frozenset((
+    'meaning_statement_not_question',
+    'meaning_gendered_speaker',
+    'meaning_kinship_pronoun_mix',
+    'meaning_pronoun_flip',
+    'meaning_interjection_calque',
+    'meaning_overpolite_a',
+    'meaning_literal_calque',
+))
+
+_WH_JP = re.compile(r'(?:何|なに|なん[でだの]|誰|だれ|どこ|いつ|なぜ|どうして|どう[しや]|どれ|どの|いくつ|いくら|どんな)')
+_ASSERTIVE_JP = re.compile(
+    r'(?:じゃないの(?:よ|さ)?|なのよ|なのさ|んだ(?:よ|ぞ|ぜ|わ)?|のだ(?:よ|ぞ|ぜ)?|'
+    r'もの(?:ね|よ)?|もん(?:ね|よ)?|だわ|わよ|だよ|ですよ|ますよ|ませんよ)[。！!…]*$'
+)
+_MALE_EXPLICIT_JP = re.compile(r'(?<![一-龯ぁ-んァ-ヶ])(?:俺|おれ|オレ|僕|ぼく|ボク|わし|ワシ)(?:は|が|も|の|に|を|だって|なら|って|たち|ら)')
+_MALE_END_JP = re.compile(
+    r'(?:(?:ある|いる|ない|だった|たい|する|くる|いく|てる|でる|れる|せる|ける|ねる|める|べる|げる|へる|える|おる|[くすつぬぶむぐうる])んだ(?:よ|ぞ|ぜ|な)?|'
+    r'なんだ|だぜ|だぞ|るぜ|るぞ|ないぜ|ないぞ|てくれよ|してくれよ|しろよ|やめろよ|くないな)[。！!…！？?]*$'
+)
+_FEMALE_EXPLICIT_JP = re.compile(r'(?<![一-龯ぁ-んァ-ヶ])(?:あたし|あたくし|わたくし)(?:は|が|も|の|に|を|だって|なら)')
+_FEMALE_END_JP = re.compile(r'(?:だわ|わよ|なのよ|かしら|ちょうだい)[。！!…！？?]*$')
+_FEMALE_ELDER_SELF_VI = re.compile(
+    r'(?:^|[.!?…\n]\s*)(?:mẹ|má|bà)\s+(?:có|muốn|sẽ|đã|đang|không|chẳng|chả|chỉ|cũng|thấy|nghĩ|biết|nói|hỏi|bảo|làm|đi|về|cần|phải|sợ|lo|tin|chờ|đợi|xin|cảm ơn|nghe|nhớ|giấu|định)\b'
+)
+_MALE_ELDER_SELF_VI = re.compile(
+    r'(?:^|[.!?…\n]\s*)(?:bố|ba|cha|ông)\s+(?:có|muốn|sẽ|đã|đang|không|chẳng|chả|chỉ|cũng|thấy|nghĩ|biết|nói|hỏi|bảo|làm|đi|về|cần|phải|sợ|lo|tin|chờ|đợi|xin|cảm ơn|nghe|nhớ|giấu|định)\b'
+)
+_CHILD_OBJECT_VI = re.compile(
+    r'\b(?:với|cho|bảo|nhờ|hỏi|đợi|chờ|tin|thương|lo cho|xin lỗi|nói với|mang cho|đưa cho|giấu)\s+(?:con|cháu)\b'
+)
+_FIRST_PERSON_CON_VI = re.compile(
+    r'\bcon\b(?!\s+(?:bé|gái|trai|nhỏ|này|kia|đó|đấy|ấy|nào|người|cái|chó|mèo|cá|chim|dế|vật|đường|số|mắt|dao|thuyền|tàu|tim|nuôi)\b)'
+)
+_ADDRESSED_PARENT_VI = re.compile(
+    r'\b(?:mẹ|má|bố|ba|cha|ông|bà)\b(?!\s+(?:nó|họ|ấy|kia|đó|đấy|cậu|anh|chị|ta|nhà|chồng|vợ)\b)'
+)
+_KINSHIP_MIX_VI = re.compile(
+    r'(?:^|[.!?…,\n]\s*(?:hay là\s+|chắc\s+|có lẽ\s+|vì\s+|nên\s+|nhưng\s+|thì\s+|mà\s+)?)'
+    r'(?<!một\s)(?<!tự\s)(?<!chính\s)(?<!của\s)(?<!cho\s)(?<!về\s)(?<!thân\s)(?<!hạ\s)(?<!giữ\s)(?<!hiểu\s)(?<!riêng\s)'
+    r'(?:mình|tôi|tao)\s+(?:bỏ|muốn|sẽ|đã|đang|không|chẳng|chả|chỉ|cũng|có|phải|cần|thấy|nghĩ|biết|làm|đi|về|nói|nên|sắp|định|thử|xin|cứ|sợ|lo|tin|nghe|học|thi)\b'
+)
+_PARENT_POSS_VI = re.compile(r'\b(?:bố|ba|cha|mẹ|má)\s+tôi\b')
+_PARENT_JP = re.compile(r'母さん|お母さん|父さん|お父さん|おふくろ|親父')
+_INTERJECTION_CALQUE_VI = re.compile(
+    r'(?:^|[.!?…\n“"]\s*)(?:Aa|Aah|Eh|Eeh|Ara|Maa|Etto|Eeto|Uun|Hora|Hee|Hoo|Oya|Yare)(?=[,!?…]|\.{2,})'
+)
+_OVERPOLITE_A_VI = re.compile(r'\b(?:đấy|nhỉ|chứ|nhé|nha|cơ|mà)\s+ạ(?=[.!?,…\s”’"]|$)')
+_HUMBLE_KEIGO_JP = re.compile(r'ござい|存じ|申し上げ|いただけ|おっしゃ|いらっしゃ|恐れ入り|かしこま|失礼いたし')
+_LITERAL_CALQUE_VI = re.compile(
+    r'\b(?:mùi vị của cuộc sống|hương vị của cuộc sống|bóng vía của|'
+    r'ba ngôi vị(?:\s+hợp nhất)?|'
+    r'không còn lựa chọn nào khác ngoài việc|không có lựa chọn nào khác ngoài việc|'
+    r'tôi ghi nhận(?=[.!?,…\s”’"]|$)|'
+    r'tiến hành (?:ăn|uống|nấu|làm))\b',
+    re.I,
+)
+_OPEN_CONT_JP = re.compile(r'(?:…|\.{2,}|、|けど|けれど|から|のに|し|て|で|合い|おり|つつ)[。]*$')
+_SWITCH_START_JP = re.compile(
+    r'^(?:はい|ええ|いや|うん|ううん|でも|だって|ごめん|すみません|すいません|ありがとう|エッ|えっ|あっ|アッ|おい|ねえ|ねぇ|ちょっと|なん|何|まさか|本当|わかっ|そりゃ|それ)'
+)
+_FIRST_PERSON_ANH_VI = re.compile(
+    r'(?:^|[.!?…,\n]\s*)anh\s+(?:đang|đã|sẽ|không|chẳng|chả|chỉ|cũng|có|muốn|phải|cần|thấy|nghĩ|biết|xin lỗi|chờ|đợi|nói)\b'
+    r'.{0,60}\b(?:cho|với|bảo|nhờ|gặp|yêu|thương|đưa|giúp|nói với|lo cho)\s+em\b'
+)
+_FIRST_PERSON_EM_VI = re.compile(
+    r'(?:^|[.!?…,\n]\s*)em\s+(?:đang|đã|sẽ|không|chẳng|chả|chỉ|cũng|có|muốn|phải|cần|thấy|nghĩ|biết|xin lỗi|đến|chờ|đợi|nói)\b'
+    r'.{0,60}\b(?:anh|chị)\b'
+)
+
+
+def _effective_jp(target):
+    jp = str(target.get('jp') or '')
+    vis = target.get('independent_visual_transcription') or target.get('visual_ocr') or {}
+    if isinstance(vis, dict) and vis.get('main_text') and not vis.get('uncertain'):
+        if vis.get('ocr_hint') == 'prefer_visual_transcription':
+            return str(vis['main_text'])
+        if not jp.strip():
+            return str(vis['main_text'])
+    return jp
+
+
+def _jp_first_person(jp):
+    if re.search(r'(?<![一-龯ぁ-んァ-ヶ])(?:俺|おれ|オレ)(?:は|が|も|の|に|を|だって|なら|って)', jp):
+        return 'ore'
+    if re.search(r'(?<![一-龯ぁ-んァ-ヶ])(?:僕|ぼく|ボク)(?:は|が|も|の|に|を|だって|なら|って)', jp):
+        return 'boku'
+    if re.search(r'(?<![一-龯ぁ-んァ-ヶ])(?:私|わたし|あたし)(?:は|が|も|の|に|を|だって|なら|って)', jp):
+        return 'watashi'
+    if re.search(r'(?<![一-龯ぁ-んァ-ヶ])(?:わし|ワシ)(?:は|が|も|の|に|を|だって|なら|って)', jp):
+        return 'washi'
+    return None
+
+
+def _vi_first_person_set(vi):
+    cleaned = _PARENT_POSS_VI.sub('', vi)
+    found = set()
+    if re.search(r'\btao\b', cleaned):
+        found.add('tao')
+    if re.search(r'\btôi\b', cleaned):
+        found.add('tôi')
+    if re.search(r'\btớ\b', cleaned):
+        found.add('tớ')
+    if _FIRST_PERSON_ANH_VI.search(cleaned):
+        found.add('anh')
+    if _FIRST_PERSON_EM_VI.search(cleaned):
+        found.add('em')
+    return found
+
+
+def universal_draft_warnings(target, text, *, turns=(), index=-1, address_policy=''):
+    """Model-agnostic JP→VI dialogue checks that work on any series without Series Memory."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    raw_jp = _effective_jp(target)
+    jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', raw_jp))
+    if not jp:
+        return []
+    vi_orig = unicodedata.normalize('NFC', text).strip()
+    vi = vi_orig.casefold()
+    has_quotes = any(c in jp for c in '「」『』"') or any(c in vi_orig for c in '“”"')
+    warnings = []
+
+    # 1. Assertive Japanese statement flipped into a Vietnamese question.
+    if (not has_quotes and '?' not in jp and '？' not in jp
+            and not _WH_JP.search(jp)
+            and _ASSERTIVE_JP.search(jp)
+            and re.search(r'\?[”’"\s!]*$', vi_orig)):
+        warnings.append('meaning_statement_not_question')
+
+    # 2. Gendered JP speech markers clashing with opposite-gender elder VI self-reference.
+    if not has_quotes and '?' not in vi_orig:
+        male_jp = bool(_MALE_EXPLICIT_JP.search(jp) or _MALE_END_JP.search(jp))
+        female_jp = bool(_FEMALE_EXPLICIT_JP.search(jp) or _FEMALE_END_JP.search(jp))
+        if (male_jp and not female_jp
+                and not re.search(r'母|ママ|おふくろ|ばあ|婆', jp)
+                and _FEMALE_ELDER_SELF_VI.search(vi)
+                and (_CHILD_OBJECT_VI.search(vi) or _MALE_EXPLICIT_JP.search(jp))):
+            warnings.append('meaning_gendered_speaker')
+        elif (female_jp and not male_jp
+              and not re.search(r'父|パパ|親父|じい|爺', jp)
+              and _MALE_ELDER_SELF_VI.search(vi)
+              and (_CHILD_OBJECT_VI.search(vi) or _FEMALE_EXPLICIT_JP.search(jp))):
+            warnings.append('meaning_gendered_speaker')
+
+    # 3. Parent-child pronoun mix ("con" + "mình", or "bố tôi"/"mẹ tôi" in direct parent-child exchange).
+    if not has_quotes:
+        if (_FIRST_PERSON_CON_VI.search(vi) and _ADDRESSED_PARENT_VI.search(vi)
+                and _KINSHIP_MIX_VI.search(vi)):
+            warnings.append('meaning_kinship_pronoun_mix')
+        elif (_PARENT_POSS_VI.search(vi)
+              and not re.search(r'(?:私|僕|俺|うち)の(?:父|母)', jp)):
+            neighbor_kinship = bool(_PARENT_JP.search(jp))
+            if not neighbor_kinship and turns and index >= 0:
+                for offset in (-2, -1, 1):
+                    j = index + offset
+                    if 0 <= j < len(turns):
+                        nb_jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', _effective_jp(turns[j][0])))
+                        nb_vi = unicodedata.normalize('NFC', str(turns[j][1] or '')).casefold()
+                        if _PARENT_JP.search(nb_jp) or (_FIRST_PERSON_CON_VI.search(nb_vi) and _ADDRESSED_PARENT_VI.search(nb_vi)):
+                            neighbor_kinship = True
+                            break
+            if neighbor_kinship:
+                warnings.append('meaning_kinship_pronoun_mix')
+
+    # 4. Abrupt first-person pronoun flip within a bubble or across an uninterrupted continuation.
+    if not has_quotes:
+        curr_fp = _vi_first_person_set(vi)
+        if ('tao' in curr_fp and 'tôi' in curr_fp) or ('tớ' in curr_fp and 'tôi' in curr_fp):
+            warnings.append('meaning_pronoun_flip')
+        elif curr_fp and turns and index > 0:
+            # Find the immediately preceding non-empty dialogue turn (skipping silent "..." bubbles).
+            prev_pair = None
+            for j in range(index - 1, max(-1, index - 4), -1):
+                p_tgt, p_txt = turns[j]
+                p_jp_clean = re.sub(r'[\s…\.。、!！?？ー\-]+', '', unicodedata.normalize('NFKC', _effective_jp(p_tgt)))
+                if p_jp_clean and isinstance(p_txt, str) and p_txt.strip():
+                    prev_pair = (p_tgt, p_txt)
+                    break
+            if prev_pair is not None:
+                p_tgt, p_txt = prev_pair
+                p_jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', _effective_jp(p_tgt)))
+                p_vi_orig = unicodedata.normalize('NFC', p_txt).strip()
+                p_vi = p_vi_orig.casefold()
+                if not (any(c in p_jp for c in '「」『』"') or any(c in p_vi_orig for c in '“”"')):
+                    prev_fp = _vi_first_person_set(p_vi)
+                    if prev_fp and prev_fp != curr_fp and not (prev_fp & curr_fp):
+                        # Only compare incompatible 1st-person pairs (e.g. tao↔tôi, tôi↔anh, tôi↔tớ).
+                        incompatible = any(
+                            pair in ({a, b} for a in prev_fp for b in curr_fp)
+                            for pair in ({'tao', 'tôi'}, {'tôi', 'anh'}, {'tôi', 'tớ'}, {'tao', 'anh'}, {'tao', 'tớ'})
+                        )
+                        if incompatible:
+                            open_cont = bool(_OPEN_CONT_JP.search(p_jp) or p_vi_orig.endswith(('...', '…')))
+                            same_page = bool(target.get('page_id') and target.get('page_id') == p_tgt.get('page_id'))
+                            no_switch = (
+                                '?' not in p_jp and '？' not in p_jp and '?' not in jp and '？' not in jp
+                                and '?' not in p_vi_orig and '?' not in vi_orig
+                                and not _SWITCH_START_JP.search(jp)
+                            )
+                            same_jp_fp = bool(_jp_first_person(p_jp) and _jp_first_person(p_jp) == _jp_first_person(jp))
+                            both_male = bool(
+                                (_MALE_EXPLICIT_JP.search(p_jp) or _MALE_END_JP.search(p_jp))
+                                and (_MALE_EXPLICIT_JP.search(jp) or _MALE_END_JP.search(jp))
+                            )
+                            both_female = bool(
+                                (_FEMALE_EXPLICIT_JP.search(p_jp) or _FEMALE_END_JP.search(p_jp))
+                                and (_FEMALE_EXPLICIT_JP.search(jp) or _FEMALE_END_JP.search(jp))
+                            )
+                            if (open_cont and no_switch) or (same_page and no_switch and (same_jp_fp or both_male or both_female)):
+                                warnings.append('meaning_pronoun_flip')
+
+    # 5. Untranslated Japanese romaji interjection calque ("Aa,", "Ara,", "Eh,", ...).
+    if _INTERJECTION_CALQUE_VI.search(vi_orig):
+        warnings.append('meaning_interjection_calque')
+
+    # 6. Unnatural Vietnamese "đấy ạ" / "chứ ạ" / "nhỉ ạ" / "nhé ạ" / "nha ạ" on non-humble Japanese.
+    if not _HUMBLE_KEIGO_JP.search(jp) and _OVERPOLITE_A_VI.search(vi):
+        warnings.append('meaning_overpolite_a')
+
+    # 7. High-precision literal / bureaucratic AI calques.
+    if _LITERAL_CALQUE_VI.search(vi):
+        warnings.append('meaning_literal_calque')
+
+    return warnings
 
 
 def adds_adoption(source, translation):

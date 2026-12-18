@@ -1,0 +1,334 @@
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from PIL import Image
+
+from manga_ai.io import write_json
+from manga_ai.translation import continuity, grouping, prompts, providers, qa, service, transport_ids
+
+
+class UniversalTranslationQualityTests(unittest.TestCase):
+    def test_payload_slimming_strips_noise_and_flags_visual_ocr_preference(self):
+        seg_diff = {
+            'id': 'seg_1',
+            'jp': '本当は胃濃─じゃないの',
+            'source_revision': 'r1',
+            'source_status': 'unreviewed',
+            'page_id': '012.jpg',
+            'panel_id': None,
+            'panel_status': 'unknown',
+            'ocr_evidence': {'origin': 'tesseract', 'words': [{'text': 'x', 'box': [0, 0, 10, 10]}] * 40},
+            'source_provenance': {'based_on': 'baberu', 'status': 'unverified'},
+            'visual_ocr': {
+                'main_text': '本当は胃潰瘍じゃないの',
+                'uncertain': False,
+                'furigana': [],
+                'status': 'proposed',
+                'origin': 'independent_vision_crop',
+                'based_on_revision': 'r1',
+                'image_digest': 'a' * 64,
+                'profile_revision': 'p' * 64,
+                'ocr_cache_key': 'k' * 64,
+                'box': [1, 2, 30, 40],
+            },
+        }
+        seg_same = {
+            'id': 'seg_2',
+            'jp': 'こんにちは',
+            'source_revision': 'r2',
+            'source_status': 'unreviewed',
+            'page_id': '012.jpg',
+            'panel_id': 'P01',
+            'panel_status': 'predicted',
+            'visual_ocr': {
+                'main_text': 'こんにちは',
+                'uncertain': False,
+                'furigana': [{'base': '今日', 'reading': 'きょう'}],
+                'status': 'proposed',
+                'origin': 'independent_vision_crop',
+                'based_on_revision': 'r2',
+                'image_digest': 'b' * 64,
+            },
+        }
+        snap1 = grouping.snapshot(seg_diff, service.segment_version)
+        snap2 = grouping.snapshot(seg_same, service.segment_version)
+        # Snapshots keep provenance & raw OCR evidence locally for audit.
+        self.assertIn('ocr_evidence', snap1)
+        self.assertIn('source_provenance', snap1)
+
+        payload = grouping.payload_for_group({'targets': [snap1, snap2], 'context': []})
+        s1, s2 = payload['segments']
+        self.assertNotIn('raw_ocr_evidence', s1)
+        self.assertNotIn('source_provenance', s1)
+        self.assertNotIn('panel_id', s1)
+        self.assertNotIn('panel_status', s1)
+        self.assertEqual(s2['panel_id'], 'P01')
+        self.assertEqual(s2['panel_status'], 'predicted')
+
+        vis1 = s1['independent_visual_transcription']
+        self.assertEqual(vis1, {'main_text': '本当は胃潰瘍じゃないの', 'ocr_hint': 'prefer_visual_transcription'})
+        vis2 = s2['independent_visual_transcription']
+        self.assertEqual(vis2, {'main_text': 'こんにちは', 'furigana': [{'base': '今日', 'reading': 'きょう'}]})
+
+    def test_compact_ids_work_with_vision_image_context_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project.json'
+            page_dir = root / 'p1'
+            page_dir.mkdir()
+            Image.new('RGB', (120, 120), 'white').save(page_dir / 'original.png')
+            write_json(page_dir / 'manifest.json', {
+                'schema': 1, 'width': 120, 'height': 120,
+                'regions': [{'id': 'B001', 'box': [10, 10, 60, 60], 'safe': [12, 12, 56, 56],
+                             'fill': [255, 255, 255], 'auto_clean': False, 'source': 'おはようございます'}],
+            })
+            service.save_profile(project, {'vision_mode': 'target_crop', 'group_size': 2, 'dialogue_review': False})
+            service.index_page(project, page_dir / 'manifest.json', '001.jpg', 1)
+            run = service.prepare(project)['data']
+            group = run['groups'][0]
+            orig_id = group['targets'][0]['id']
+
+            seen_wire = []
+
+            def fake_urlopen(req, timeout=30):
+                body = json.loads(req.data)
+                content = body['messages'][-1]['content']
+                self.assertIsInstance(content, list)
+                wire_payload = json.loads(content[0]['text'])
+                seen_wire.append(wire_payload)
+                self.assertEqual(wire_payload['task']['target_ids'], ['T001'])
+                self.assertEqual(wire_payload['segments'][0]['id'], 'T001')
+                self.assertEqual(wire_payload['image_context'][0]['target_ids'], ['T001'])
+                reply = json.dumps({'translations': [{'id': 'T001', 'vi': 'Chào buổi sáng.', 'flags': []}]}, ensure_ascii=False)
+                resp = io.BytesIO(json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': reply}}]}).encode())
+                resp.status = 200
+                return resp
+
+            with patch.object(providers, 'find_key', return_value=('sk-test', 'env')), \
+                    patch.object(providers, 'urlopen', side_effect=fake_urlopen):
+                out = service.run_group(project, run['id'], group['id'])['data']
+            self.assertEqual(len(seen_wire), 1)
+            self.assertEqual(out['results'][0]['id'], orig_id)
+            self.assertEqual(out['results'][0]['semantic_translation'], 'Chào buổi sáng.')
+
+    def test_universal_draft_warnings_catch_real_jp_vi_defects_without_false_positives(self):
+        # 1. Statement flipped to question
+        t_stmt = {'id': '1', 'jp': '本当は胃潰瘍じゃないの'}
+        self.assertIn('meaning_statement_not_question',
+                      qa.universal_draft_warnings(t_stmt, 'Thực ra không phải là loét dạ dày sao?'))
+        self.assertFalse(qa.universal_draft_warnings(t_stmt, 'Thực ra không phải loét dạ dày đâu.'))
+        self.assertFalse(qa.universal_draft_warnings({'id': '1', 'jp': '本当は胃潰瘍じゃないの？'},
+                                                     'Thực ra không phải là loét dạ dày sao?'))
+
+        # 2. Gendered speaker swap
+        t_son = {'id': '2', 'jp': 'ちょっと話があるんだ'}
+        self.assertIn('meaning_gendered_speaker',
+                      qa.universal_draft_warnings(t_son, 'Mẹ có chuyện muốn nói với con.'))
+        self.assertFalse(qa.universal_draft_warnings(t_son, 'Con có chuyện muốn nói với mẹ.'))
+        # Must NOT false-positive when son explicitly talks ABOUT mother (母さん in JP)
+        self.assertFalse(qa.universal_draft_warnings({'id': '2b', 'jp': '母さんはわかってないんだ'},
+                                                     'Mẹ không hiểu cho con đâu.'))
+
+        # 3. Parent-child pronoun mix ("con" + "mình", or "bố tôi" in parent-child talk)
+        t_mix = {'id': '3', 'jp': '僕やっぱり受験やめようと思って…'}
+        self.assertIn('meaning_kinship_pronoun_mix',
+                      qa.universal_draft_warnings(t_mix, 'Con nghĩ... hay là mình bỏ thi đại học đi mẹ.'))
+        self.assertFalse(qa.universal_draft_warnings(t_mix, 'Con nghĩ hay là con bỏ thi đại học đi mẹ.'))
+        # Reflexive "một mình" and third-person "con bé ... cha nó" must NOT false-positive
+        self.assertFalse(qa.universal_draft_warnings(
+            {'id': '3b', 'jp': '一人でやってみるよ'}, 'Con sẽ tự làm một mình, mẹ yên tâm.'))
+        self.assertFalse(qa.universal_draft_warnings(
+            {'id': '3c', 'jp': '一度だけこの子に父親の顔を見せておこうと思ったのよ'},
+            'Đừng hiểu lầm nhé, tôi chỉ định cho con bé thấy mặt cha nó một lần thôi.'))
+        turns_kin = [
+            ({'id': 'k1', 'jp': '母さんみたいに強くないんだよ'}, 'Con không mạnh mẽ như mẹ đâu!'),
+            ({'id': 'k2', 'jp': '父さんの七光りで入ったっていわれるんだ'}, 'Người ta sẽ bảo là nhờ danh tiếng của bố tôi.'),
+        ]
+        self.assertIn('meaning_kinship_pronoun_mix',
+                      qa.universal_draft_warnings(turns_kin[1][0], turns_kin[1][1], turns=turns_kin, index=1))
+
+        # 4. First-person pronoun flip across open continuation / same-speaker pair
+        turns_mono = [
+            ({'id': 'm1', 'page_id': '036.jpg', 'jp': '数年前俺は莫大な利益を得ていた…'},
+             'Vài năm trước, tao đã kiếm bộn tiền...'),
+            ({'id': 'm2', 'page_id': '037.jpg', 'jp': 'その頃ホステスをしていた留美と知り合い…'},
+             'Hồi đó, tôi quen Rumi, tiếp viên quán bar...'),
+        ]
+        self.assertIn('meaning_pronoun_flip',
+                      qa.universal_draft_warnings(turns_mono[1][0], turns_mono[1][1], turns=turns_mono, index=1))
+        turns_hosp = [
+            ({'id': 'h1', 'page_id': '009.jpg', 'jp': '今さら泣き事なんか聞きたくないな'},
+             'Giờ này mà còn khóc lóc thì tôi không muốn nghe đâu.'),
+            ({'id': 'h2', 'page_id': '009.jpg', 'jp': 'この通り私は入院中だしなにもしてやれないんだ'},
+             'Anh đang nằm viện thế này, chẳng giúp được gì cho em cả.'),
+        ]
+        self.assertIn('meaning_pronoun_flip',
+                      qa.universal_draft_warnings(turns_hosp[1][0], turns_hosp[1][1], turns=turns_hosp, index=1))
+        # Different speakers replying ("はい" / question→answer) must NOT false-positive
+        turns_ab = [
+            ({'id': 'ab1', 'page_id': '005.jpg', 'jp': 'どうしたんだ？'}, 'Tôi hỏi có chuyện gì vậy?'),
+            ({'id': 'ab2', 'page_id': '005.jpg', 'jp': 'いや大丈夫だ'}, 'Không, tao ổn mà.'),
+        ]
+        self.assertFalse(qa.universal_draft_warnings(turns_ab[1][0], turns_ab[1][1], turns=turns_ab, index=1))
+
+        # 5. Interjection calque
+        self.assertIn('meaning_interjection_calque',
+                      qa.universal_draft_warnings({'id': '5', 'jp': 'ああお待ちしてました'}, 'Aa, tôi đang chờ anh đây.'))
+        self.assertFalse(qa.universal_draft_warnings({'id': '5', 'jp': 'ああお待ちしてました'}, 'À, tôi đang chờ anh đây.'))
+
+        # 6. Overpolite "đấy ạ" / "chứ ạ?"
+        self.assertIn('meaning_overpolite_a',
+                      qa.universal_draft_warnings({'id': '6', 'jp': 'ひとつの味を作っているんです'},
+                                                  'Ba món hòa quyện thành một vị duy nhất đấy ạ.'))
+        self.assertFalse(qa.universal_draft_warnings({'id': '6b', 'jp': 'ええ'}, 'Vâng ạ.'))
+
+        # 7. Literal / bureaucratic calques
+        self.assertIn('meaning_literal_calque',
+                      qa.universal_draft_warnings({'id': '7', 'jp': '生活の匂いがあるでしょう'},
+                                                  'Bát đĩa Nhật có mùi vị của cuộc sống lắm.'))
+        self.assertIn('meaning_literal_calque',
+                      qa.universal_draft_warnings({'id': '7b', 'jp': 'かしこまりました'}, 'Vâng ạ, tôi ghi nhận.'))
+        self.assertFalse(qa.universal_draft_warnings({'id': '7b', 'jp': 'かしこまりました'}, 'Vâng, rõ ạ.'))
+
+    def test_dialogue_review_injects_universal_meaning_checks_without_series_memory(self):
+        target = {'id': 'seg_a', 'jp': 'ちょっと話があるんだ', 'page_id': '010.jpg'}
+        draft = [{'id': 'seg_a', 'vi': 'Mẹ có chuyện muốn nói với con.', 'flags': []}]
+        payload = {'segments': [target], 'context_only': []}
+        seen = []
+
+        def fake_call(profile, system, body):
+            seen.append((system, body))
+            reply = json.dumps({'translations': [{'id': 'seg_a', 'vi': 'Con có chuyện muốn nói với mẹ.', 'flags': []}]},
+                               ensure_ascii=False)
+            return reply, {'usage': {'prompt_tokens': 50, 'completion_tokens': 12, 'total_tokens': 62}}
+
+        revised, meta = continuity.review({}, 'BASE_SYSTEM', payload, draft, [target], fake_call, integrated=True)
+        self.assertEqual(meta['status'], 'completed')
+        self.assertEqual(meta['changed_ids'], ['seg_a'])
+        self.assertEqual(revised[0]['vi'], 'Con có chuyện muốn nói với mẹ.')
+        system_sent, body_sent = seen[0]
+        self.assertIn('Rà riêng', system_sent)
+        self.assertIn('đảo ngược người nói', system_sent)
+        self.assertEqual(len(body_sent['meaning_checks']), 1)
+        self.assertEqual(body_sent['meaning_checks'][0]['id'], 'seg_a')
+
+    def test_dialogue_memory_recalls_returning_character_across_long_chapter(self):
+        # Page 6: Suganuma argues with Miyako; B003 has ocr_suspect on kanji but clean visual_ocr '菅沼さん'.
+        # Pages 18-20: Protagonist Ajisawa appears recently.
+        # Page 23: Suganuma returns ('音沼さん' in OCR, '菅沼さん' in visual_ocr).
+        def make_seg(sid, page_ord, jp, vis=None):
+            s = {'id': sid, 'page_id': f'{page_ord:03}.jpg', 'page_ordinal': page_ord,
+                 'jp': jp, 'source_revision': 'r_' + sid, 'source_status': 'unreviewed'}
+            if vis:
+                s['visual_ocr'] = {'main_text': vis, 'uncertain': False, 'status': 'proposed',
+                                   'origin': 'independent_vision_crop', 'based_on_revision': 'r_' + sid}
+            return s
+
+        p6_segs = [
+            make_seg('s6_1', 6, 'だいたい俺はな女に命令されるのが大ッ嫌いなんだ'),
+            make_seg('s6_2', 6, '管沼さん…', vis='菅沼さん……'),
+            make_seg('s6_3', 6, 'わかったわ勝手にすればいいでしょ'),
+        ]
+        p19_segs = [make_seg('s19_1', 19, 'さすがは味沢さんね')]
+        p23_segs = [make_seg('s23_1', 23, '音沼さん…', vis='菅沼さん……'), make_seg('s23_2', 23, '味沢さんありがとう')]
+        pages = [
+            {'ordinal': 6, 'segments': p6_segs},
+            {'ordinal': 19, 'segments': p19_segs},
+            {'ordinal': 23, 'segments': p23_segs},
+        ]
+        g6 = {
+            'id': 'g6', 'status': 'completed', 'targets': p6_segs,
+            'results': [
+                {**p6_segs[0], 'semantic_translation': 'Tôi cực kỳ ghét bị đàn bà sai khiến!', 'flags': [], 'status': 'needs_review'},
+                {**p6_segs[1], 'semantic_translation': 'Suganuma...', 'flags': ['ocr_suspect', 'needs_review'], 'status': 'needs_review'},
+                {**p6_segs[2], 'semantic_translation': 'Biết rồi, muốn làm gì thì tùy.', 'flags': [], 'status': 'needs_review'},
+            ],
+        }
+        g19 = {
+            'id': 'g19', 'status': 'completed', 'targets': p19_segs,
+            'results': [{**p19_segs[0], 'semantic_translation': 'Đúng là Ajisawa.', 'flags': [], 'status': 'needs_review'}],
+        }
+        g23 = {'id': 'g23', 'status': 'pending', 'targets': p23_segs, 'results': []}
+        mem = continuity.dialogue_memory({'pages': pages}, {'groups': [g6, g19, g23]}, g23)
+        ids = [m['id'] for m in mem]
+        # Clean lines around Suganuma on page 6 are recalled; ocr_suspect s6_2 itself stays excluded!
+        self.assertIn('s6_1', ids)
+        self.assertIn('s6_3', ids)
+        self.assertNotIn('s6_2', ids)
+        self.assertIn('s19_1', ids)
+
+    def test_provider_http_400_strips_unsupported_optional_params_and_succeeds(self):
+        sent_bodies = []
+
+        def fake_urlopen(req, timeout=30):
+            body = json.loads(req.data)
+            sent_bodies.append(body)
+            if 'thinking' in body:
+                raise HTTPError(req.full_url, 400, 'Bad Request', {},
+                                io.BytesIO(b'{"error":{"message":"Unknown parameter: thinking"}}'))
+            if 'temperature' in body:
+                raise HTTPError(req.full_url, 400, 'Bad Request', {},
+                                io.BytesIO(b'{"error":{"message":"Unsupported parameter: temperature"}}'))
+            if 'max_tokens' in body:
+                raise HTTPError(req.full_url, 400, 'Bad Request', {},
+                                io.BytesIO(b'{"error":{"message":"Use max_completion_tokens instead of max_tokens"}}'))
+            resp = io.BytesIO(json.dumps({
+                'model': 'gpt-5',
+                'choices': [{'finish_reason': 'stop', 'message': {'content': '{"translations":[]}'}}],
+                'usage': {'prompt_tokens': 10, 'completion_tokens': 2},
+            }).encode())
+            resp.status = 200
+            return resp
+
+        profile = {
+            'key_env': 'TEST_KEY', 'model': 'gpt-5', 'base_url': 'http://127.0.0.1:9999/v1',
+            'max_tokens': 512, 'json_mode': True, 'thinking': 'adaptive_max', 'temperature': 0.2,
+            'retries': 0, 'timeout': 10,
+        }
+        with patch.object(providers, 'find_key', return_value=('sk-test', 'env')), \
+                patch.object(providers, 'urlopen', side_effect=fake_urlopen):
+            text, meta = providers.openai_compatible(profile, 'sys', {'task': {}})
+        self.assertEqual(text, '{"translations":[]}')
+        self.assertEqual(len(sent_bodies), 4)
+        self.assertIn('thinking', sent_bodies[0])
+        self.assertNotIn('thinking', sent_bodies[1])
+        self.assertNotIn('temperature', sent_bodies[2])
+        self.assertNotIn('max_tokens', sent_bodies[3])
+        self.assertEqual(sent_bodies[3]['max_completion_tokens'], 512)
+        self.assertEqual(meta['compat_stripped'], ['thinking', 'temperature', 'max_tokens->max_completion_tokens'])
+
+    def test_provider_http_400_non_optional_error_fails_fast_without_retry(self):
+        calls = 0
+
+        def fake_urlopen(req, timeout=30):
+            nonlocal calls
+            calls += 1
+            raise HTTPError(req.full_url, 400, 'Bad Request', {},
+                            io.BytesIO(b'{"error":{"message":"Invalid model id"}}'))
+
+        profile = {
+            'key_env': 'TEST_KEY', 'model': 'bad-model', 'base_url': 'http://127.0.0.1:9999/v1',
+            'max_tokens': 128, 'json_mode': False, 'thinking': 'default', 'retries': 2, 'timeout': 10,
+        }
+        with patch.object(providers, 'find_key', return_value=('sk-test', 'env')), \
+                patch.object(providers, 'urlopen', side_effect=fake_urlopen):
+            with self.assertRaisesRegex(ValueError, 'API HTTP 400'):
+                providers.openai_compatible(profile, 'sys', {'task': {}})
+        self.assertEqual(calls, 1)
+
+    def test_prompt_stays_under_budget_and_contains_universal_rules(self):
+        text = prompts.compose({})
+        self.assertLess(len(text), 9000)
+        self.assertIn('prefer_visual_transcription', text)
+        self.assertIn('じゃないの', text)
+        self.assertIn('đấy ạ', text)
+        self.assertIn('romaji calques', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

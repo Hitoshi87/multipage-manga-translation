@@ -1383,7 +1383,7 @@ def _apply_no_dialogue(row, segment, has_images):
 def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
     from .dialogue import chef_name, glossary_replacements, replace_glossary_aliases, strip_honorifics
     from .grouping import completed_before
-    from .qa import SEMANTIC_REVIEW_CHECKS, context_warnings, grounded_warnings, qa_warnings
+    from .qa import SEMANTIC_REVIEW_CHECKS, context_warnings, grounded_warnings, qa_warnings, universal_draft_warnings
     from .evidence import eligible_source_status
     from .series_context import _confirmed, allow_unverified as _allow_unverified
 
@@ -1414,7 +1414,22 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
     strip_suffixes = run.get('translation_quality_version', 0) >= 2 and profile.get('strip_honorifics', True)
     current_rows = {row['id']: row for row in rows}
     ordered_ids = list(sources)
-    for target, row in zip(group['targets'], rows):
+    prior_vi_map = {
+        p['id']: p.get('vi', '')
+        for p in (payload or {}).get('prior_translations', [])
+        if isinstance(p, dict) and p.get('id')
+    }
+    qa_context_turns = [
+        (ctx, prior_vi_map[ctx['id']])
+        for ctx in (payload or {}).get('context_only', [])
+        if ctx.get('id') in prior_vi_map
+    ]
+    qa_turns = qa_context_turns + [
+        (sent.get(t['id'], t), r['vi']) for t, r in zip(group['targets'], rows)
+    ]
+    qa_offset = len(qa_context_turns)
+    addr_policy = profile.get('address_policy', '')
+    for idx, (target, row) in enumerate(zip(group['targets'], rows)):
         original = row['vi']
         clean, adjustments = replace_glossary_aliases(original, replacements)
         if chef:
@@ -1444,6 +1459,7 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
                 adjustments.append({'kind': 'honorific_removed', 'count': removed})
         if adjustments:
             row.update(vi=clean, _provider_translation=original, _text_adjustments=adjustments)
+        qa_turns[qa_offset + idx] = (sent.get(target['id'], target), clean)
 
         speaker = speaker_id(row['id'])
         previous_speaker, previous_text = None, ''
@@ -1471,6 +1487,10 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
                         and w not in ('honorific_left', 'choppy_commas', 'ai_appositive', 'repeated_particle')]
         warnings = qa_warnings(target['jp'], clean, forbidden_terms=terms, speaker=speaker,
                                previous_text=previous_text, previous_speaker=previous_speaker, check_honorifics=strip_suffixes)
+        warnings.extend(universal_draft_warnings(
+            sent.get(target['id'], target), clean,
+            turns=qa_turns, index=qa_offset + idx, address_policy=addr_policy,
+        ))
         if chef and re.search(r'(?i)\bShinjuku\b', clean) and (
                 '新宿' not in target['jp'] or ('味沢' in target['jp'] and not re.search(r'(?i)\bAjisawa\b', clean))):
             warnings.append('meaning_name')
@@ -1850,12 +1870,16 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_
         from .series_context import check_delivery
         check_delivery(payload, required=True)
     mode = profile.get('vision_mode', 'off')
-    call_profile = profile
-    if run.get('context_qa_version', 1) >= 7 and mode == 'off':
-        call_profile = {**profile, '_compact_target_ids': True}
+    call_profile = dict(profile)
+    is_local = profile.get('provider_kind') == 'local_openai_compatible'
+    if (run.get('context_qa_version', 1) >= 7
+            or (run.get('translation_quality_version', 0) >= 4 and not is_local)):
+        call_profile['_compact_target_ids'] = True
+        if mode != 'off':
+            call_profile['_compact_with_vision'] = True
     if plan is not None:
         from .vision import image_parts
-        call_profile = {**profile, '_vision_images': image_parts(plan)}
+        call_profile['_vision_images'] = image_parts(plan)
     hybrid = profile.get('provider_kind') == 'hybrid_openai_compatible'
     if cancel and (hybrid or profile.get('provider_kind') == 'local_openai_compatible'):
         call_profile = {**call_profile, '_local_cancel': cancel}
