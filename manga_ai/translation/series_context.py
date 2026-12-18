@@ -23,6 +23,23 @@ MAX_CHARS = 4800
 BINDING_LIMIT = 20_000_000
 
 
+_BLOCKED_SYSTEM_ROOTS = frozenset({
+    '/Users', '/Volumes', '/home', '/tmp', '/var', '/private',
+    '/private/tmp', '/private/var', '/etc', '/usr', '/System',
+    '/Library', '/Applications', '/root', '/opt',
+})
+
+
+def _validate_series_root_syntax(sr):
+    if not isinstance(sr, str) or not sr.strip() or '\x00' in sr:
+        raise ValueError('Invalid Series Memory series_root')
+    text = sr.strip()
+    if '\\' in text or text.startswith('/') or PureWindowsPath(text).drive or Path(text).is_absolute():
+        raise ValueError('series_root không được là đường dẫn tuyệt đối; chỉ hỗ trợ ".", ".." hoặc "../.."')
+    parts = Path(text).parts
+    if len(parts) > 2 or any(part != '..' for part in parts):
+        raise ValueError('series_root chỉ được phép là ".", ".." hoặc "../.." (tối đa 2 cấp cha)')
+    return text
 def _relative_path(name):
     if not isinstance(name, str) or not name.strip():
         raise ValueError('Invalid Series Memory path')
@@ -61,9 +78,7 @@ def validate_setting(value):
     if type(value.get('allow_unverified_context', False)) is not bool:
         raise ValueError('Invalid allow_unverified_context setting')
     if 'series_root' in value:
-        sr = value['series_root']
-        if not isinstance(sr, str) or not sr.strip() or Path(sr).name.casefold() == 'key.json':
-            raise ValueError('Invalid Series Memory series_root')
+        _validate_series_root_syntax(value['series_root'])
     for key in required:
         _relative_path(value[key])
 
@@ -104,14 +119,32 @@ def _resolve(root, name):
 
 
 def _storage_root(root, settings):
+    base = Path(root).resolve()
     sr = settings.get('series_root') if isinstance(settings, dict) else None
-    if sr:
-        base = Path(sr)
-        resolved = (base if base.is_absolute() else (root / base)).resolve()
-        if resolved.name.casefold() == 'key.json':
-            raise ValueError('Invalid Series Memory series_root')
+    if sr is not None and sr != '':
+        text = _validate_series_root_syntax(sr)
+        try:
+            resolved = (base / text).resolve()
+        except RuntimeError as exc:
+            raise ValueError('Invalid Series Memory series_root symlink') from exc
+        if resolved.name.casefold() == 'key.json' or resolved == resolved.parent:
+            raise ValueError('series_root không được trỏ tới gốc ổ đĩa/hệ thống')
+        blocked = {Path(p) for p in _BLOCKED_SYSTEM_ROOTS}
+        for p in _BLOCKED_SYSTEM_ROOTS:
+            try:
+                blocked.add(Path(p).resolve())
+            except OSError:
+                pass
+        try:
+            blocked.add(Path.home().resolve())
+        except (OSError, RuntimeError):
+            pass
+        if resolved in blocked:
+            raise ValueError('series_root không được trỏ tới thư mục hệ thống hoặc thư mục home')
+        if not base.is_relative_to(resolved):
+            raise ValueError('series_root phải là thư mục cha chứa project (tối đa 2 cấp)')
         return resolved
-    return root
+    return base
 
 
 def _project_rel(project, storage_root):
@@ -119,7 +152,10 @@ def _project_rel(project, storage_root):
     base = Path(storage_root).resolve()
     if not proj.is_relative_to(base):
         raise ValueError('series_root phải là thư mục cha chứa project (ví dụ ".." cho cấu trúc nhiều tập)')
-    return proj.relative_to(base).as_posix()
+    rel = proj.relative_to(base)
+    if len(rel.parts) > 3:
+        raise ValueError('series_root chỉ được cách project tối đa 2 cấp thư mục')
+    return rel.as_posix()
 
 
 def _resolve_database(root, settings):

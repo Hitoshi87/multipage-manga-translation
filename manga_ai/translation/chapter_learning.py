@@ -168,7 +168,8 @@ def workbench(store, project, binding_path, binding, request, *, storage_root=No
     if cue and not 2 <= len(cue) <= 40:
         raise ValueError('Cụm từ tóm tắt cần 2–40 ký tự.')
     state = service.load(project)
-    rows = list(_rows(project, binding, end, state, storage_root=root, allow_unverified=allow_unverified))
+    rows = list(_rows(project, binding, end, state, include_accepted=request.get('include_accepted', True),
+                      storage_root=root, allow_unverified=allow_unverified))
     glossary = state['profiles'][-1]['values'].get('glossary', '') if state.get('profiles') else ''
     proposals = []
     entries = {}

@@ -15,7 +15,11 @@ if sys.platform == 'win32':
 _NON_RETRYABLE_OPS = frozenset((
     'translation_run_group', 'translation_review_group', 'translation_autopilot',
     'translation_visual_ocr_page', 'translation_visual_ocr_batch',
-    'translation_visual_qa', 'translation_address_step', 'translation_auto_shorten',
+    'translation_visual_qa', 'translation_visual_qa_preview',
+    'translation_address_step', 'translation_auto_shorten',
+    'translation_memory', 'translation_cast_analyse',
+    'translation_repair_quote', 'translation_repair_slip',
+    'translation_verify_sources',
 ))
 
 

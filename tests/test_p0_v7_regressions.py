@@ -225,12 +225,24 @@ class SeriesRootMultiVolumeTests(unittest.TestCase):
                 extracted = call('extract_chapter', page_id='001.png')
                 self.assertEqual(extracted['verified'], 1)
 
-            sibling = root / 'OtherDir'
-            sibling.mkdir()
-            bad_settings = {'series_root': '../OtherDir', 'binding': 'b.json', 'database': 'd.sqlite3'}
+            for bad_sr in ('../OtherDir', '/', 'C:\\', 'C:/Users', '../../..', '../../../../..', 'sub', 'a/..', '', '   '):
+                with self.subTest(bad_series_root=bad_sr):
+                    bad_settings = {'series_root': bad_sr, 'binding': 'b.json', 'database': 'd.sqlite3'}
+                    with self.assertRaises(ValueError):
+                        call('register', cfg=bad_settings, series='The Chef', edition='ja',
+                             order_revision='v1', volume=35, chapter=1, create=True)
+
+            # Two-level parent '../..' is allowed when staying inside a safe series folder,
+            # while resolving to filesystem root, system mount, or Path.home() is blocked.
+            from manga_ai.translation import series_context
+            nested = root / 'Series' / 'Arc1' / 'Vol35'
+            nested.mkdir(parents=True)
+            self.assertEqual(series_context._storage_root(nested, {'series_root': '../..'}), (root / 'Series').resolve())
+            self.assertEqual(series_context._storage_root(nested, {'series_root': '.'}), nested.resolve())
             with self.assertRaises(ValueError):
-                call('register', cfg=bad_settings, series='The Chef', edition='ja',
-                     order_revision='v1', volume=35, chapter=1, create=True)
+                series_context._storage_root(Path('/tmp/vol_test_sandbox'), {'series_root': '..'})
+            with self.assertRaises(ValueError):
+                series_context._storage_root(Path.home() / 'vol_test_sandbox', {'series_root': '..'})
 
 
 class SpreadReadingOrderTests(unittest.TestCase):
@@ -255,6 +267,38 @@ class SpreadReadingOrderTests(unittest.TestCase):
         b_lb = {'id': 'lb', 'box': [500, 600, 120, 120]}
         ordered = engine.reading_order([b_lt, b_rb, b_lb, b_rt], True, page_size=size)
         self.assertEqual([r['id'] for r in ordered], ['rt', 'rb', 'lt', 'lb'])
+
+    def test_spread_2x2_right_page_reads_row_major_not_4koma_with_and_without_banner(self):
+        spread = (6000, 4320)
+        # Without banner: left 2 stacked, right 2x2 grid.
+        panels = {
+            'L_TOP': [100, 100, 2800, 2000],
+            'L_BOT': [100, 2200, 2800, 2000],
+            'R_TL': [3100, 100, 1350, 2000],
+            'R_TR': [4550, 100, 1350, 2000],
+            'R_BL': [3100, 2200, 1350, 2000],
+            'R_BR': [4550, 2200, 1350, 2000],
+        }
+        names = {tuple(v): k for k, v in panels.items()}
+        got = [names[tuple(b)] for b in engine.panel_order(list(panels.values()), True, page_size=spread)]
+        self.assertEqual(got, ['R_TR', 'R_TL', 'R_BR', 'R_BL', 'L_TOP', 'L_BOT'])
+
+        # With full-width top banner above the same 2x2 + stacked spread layout.
+        panels_b = {
+            'BANNER': [100, 50, 5800, 500],
+            'L_TOP': [100, 620, 2800, 1700],
+            'L_BOT': [100, 2400, 2800, 1700],
+            'R_TL': [3100, 620, 1350, 1700],
+            'R_TR': [4550, 620, 1350, 1700],
+            'R_BL': [3100, 2400, 1350, 1700],
+            'R_BR': [4550, 2400, 1350, 1700],
+        }
+        names_b = {tuple(v): k for k, v in panels_b.items()}
+        got_b = [names_b[tuple(b)] for b in engine.panel_order(
+            [panels_b[k] for k in ('L_BOT', 'R_BL', 'BANNER', 'R_TR', 'L_TOP', 'R_BR', 'R_TL')],
+            True, page_size=spread,
+        )]
+        self.assertEqual(got_b, ['BANNER', 'R_TR', 'R_TL', 'R_BR', 'R_BL', 'L_TOP', 'L_BOT'])
 
 
 class CacheAndDaemonRamTests(unittest.TestCase):
@@ -315,6 +359,130 @@ class CacheAndDaemonRamTests(unittest.TestCase):
             rss.return_value = daemon.MAX_DAEMON_RSS_KIB
             released = tracker.before_dispatch('doctor')
             self.assertIn('manga_ai.magi_layout._load_roles_model', released)
+
+
+class AuditRound2RegressionTests(unittest.TestCase):
+    def test_visual_prescan_multivolume_series_root_loads_prior_volume_aliases(self):
+        from manga_ai.translation import visual_roles as vr
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'TheChef'
+            vol31, vol32 = root / 'Vol31', root / 'Vol32'
+            p31, p32 = vol31 / 'project.json', vol32 / 'project.json'
+
+            def make_page(vdir, text):
+                pg = vdir / '001'
+                pg.mkdir(parents=True)
+                Image.new('RGB', (100, 90), (200, 200, 200)).save(pg / 'original.png')
+                mp = pg / 'manifest.json'
+                write_json(mp, {'schema': 1, 'width': 100, 'height': 90, 'regions': [
+                    {'id': 'B001', 'box': [4, 5, 36, 29], 'safe': [5, 6, 32, 22],
+                     'fill': [255, 255, 255], 'auto_clean': False, 'source': text}]})
+                return mp
+
+            cfg31 = {'series_root': '..', 'binding': 'vol31.binding.json', 'database': 'chef.sqlite3'}
+            cfg32 = {'series_root': '..', 'binding': 'vol32.binding.json', 'database': 'chef.sqlite3'}
+            service.save_profile(p31, {'series_memory': cfg31, 'vision_mode': 'off'})
+            service.save_profile(p32, {'series_memory': cfg32, 'vision_mode': 'off'})
+            service.index_page(p31, make_page(vol31, '味沢匠だ'), '001.png', 1)
+            page32 = service.index_page(p32, make_page(vol32, 'いいか味沢さん'), '001.png', 1)['data']
+            write_json(vr.cache_file(vol32, page32), {
+                'characters': [[4, 40, 33, 80], [55, 35, 80, 80]],
+                'panels': [[0, 0, 100, 90]],
+                'texts': [[4, 5, 40, 34]],
+                'links': [[0.94, 0.06]],
+                'features': [[1.0, 0.0], [0.0, 1.0]],
+                'image_digest': page32['image_digest'],
+            })
+
+            r31 = dispatch({'operation': 'translation_memory', 'project': str(p31), 'settings': cfg31,
+                            'action': 'register', 'series': 'TestChef', 'edition': 'ja', 'order_revision': 'v1',
+                            'volume': 31, 'chapter': 1, 'create': True})
+            s31, = dispatch({'operation': 'translation_memory', 'project': str(p31), 'settings': cfg31,
+                             'action': 'sources', 'page_id': '001.png'})
+            f = dispatch({'operation': 'translation_memory', 'project': str(p31), 'settings': cfg31,
+                          'action': 'propose', 'revision': r31['revision'], 'editor': 'ed',
+                          'source_ref': s31['reference'], 'source_revision': s31['revision'],
+                          'kind': 'alias', 'subject': 'aji', 'object': '味沢', 'value': 'Ajisawa',
+                          'valid_from': [31, 1, 1]})
+            dispatch({'operation': 'translation_memory', 'project': str(p31), 'settings': cfg31,
+                      'action': 'approved', 'fact_id': f['fact_id'], 'revision': f['revision'], 'editor': 'ed'})
+
+            r32 = dispatch({'operation': 'translation_memory', 'project': str(p32), 'settings': cfg32,
+                            'action': 'register', 'series': 'TestChef', 'edition': 'ja', 'order_revision': 'v1',
+                            'volume': 32, 'chapter': 1})
+            self.assertEqual(r32['auto_link'], {'source_count': 1, 'volumes': [31]})
+            scan = dispatch({'operation': 'translation_memory', 'project': str(p32), 'settings': cfg32,
+                             'action': 'visual_prescan', 'page_id': '001.png'})
+            row = scan['rows'][0]
+            self.assertEqual((row['hints'].get('addressee') or {}).get('id'), 'aji')
+            # Cache/preview stays inside project.parent (Vol32), not series_root.
+            self.assertTrue(Path(scan['preview']).resolve().is_relative_to(vol32.resolve()))
+
+    def test_context_qa_enables_v6_turn_context_without_require_context(self):
+        cfg = {'binding': 'b.json', 'database': 'd.sqlite3', 'context_qa': True, 'story_mode': 'exact'}
+        self.assertEqual(service._context_version({'series_memory': cfg})['context_qa_version'], 6)
+
+    def test_chapter_learning_workbench_reads_service_accepted_translations(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'Series'
+            project = root / 'p.json'
+            m = root / 'm.json'
+            write_json(m, {'schema': 1, 'width': 100, 'height': 100, 'regions': [
+                {'id': 'B001', 'box': [1, 1, 40, 20], 'safe': [1, 1, 40, 20],
+                 'fill': [255, 255, 255], 'auto_clean': False, 'source': '味沢さん！'}]})
+            cfg = {'binding': 'b.json', 'database': 'd.sqlite3'}
+            service.save_profile(project, {'series_memory': cfg, 'vision_mode': 'off'})
+            page = service.index_page(project, m, '001.png', 1)['data']
+            sid = page['segments'][0]['id']
+            dispatch({'operation': 'translation_memory', 'project': str(project), 'settings': cfg,
+                      'action': 'register', 'series': 'S', 'edition': 'ja', 'order_revision': 'v1',
+                      'volume': 1, 'chapter': 1, 'create': True})
+            run = service.prepare(project)['data']
+            with patch('manga_ai.translation.service.call_provider',
+                       return_value=(json.dumps({'translations': [{'id': sid, 'vi': 'Anh Ajisawa!', 'flags': []}]}), {})):
+                service.run_group(project, run['id'], run['groups'][0]['id'])
+            service.accept(project, run['id'], [{'id': sid, 'text': 'Ajisawa ơi!'}])
+            preview = dispatch({'operation': 'translation_memory', 'project': str(project), 'settings': cfg,
+                                'action': 'learning_preview', 'page_id': '001.png'})
+            self.assertEqual(preview['semantic'], 1)
+
+    def test_hardware_mps_policy_and_non_retryable_ops(self):
+        from manga_ai.hardware import select_providers
+        import manga_typesetter
+        got = select_providers('Darwin', 'arm64', ['CoreMLExecutionProvider', 'CPUExecutionProvider'], 'balloon', 'mps')
+        self.assertEqual(got[0][0], 'CoreMLExecutionProvider')
+        self.assertEqual(select_providers('Linux', 'x86_64', ['CPUExecutionProvider'], 'ctd', 'mps'),
+                         ['CPUExecutionProvider'])
+        for op in ('translation_memory', 'translation_cast_analyse', 'translation_visual_qa_preview',
+                   'translation_repair_quote', 'translation_repair_slip', 'translation_verify_sources'):
+            self.assertIn(op, manga_typesetter._NON_RETRYABLE_OPS)
+
+    def test_visual_qa_passes_allow_unverified_to_turn_context_and_warnings(self):
+        from manga_ai.translation import visual_qa
+        with TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'p.json'
+            write_json(project, {'schema_version': 1, 'profiles': [{'revision': 'r1', 'values': {
+                'base_url': 'https://api.example.com/v1', 'model': 'gpt-4o',
+                'series_memory': {'binding': 'b.json', 'database': 'd.sqlite3'},
+            }}], 'pages': [{'page_id': '001.png', 'ordinal': 1, 'image_digest': 'dig', 'segments': []}], 'runs': []})
+            seg = {'id': 's1', 'region_id': 'B001', 'jp': '私は行く', 'source_status': 'unreviewed',
+                   'source_revision': 'sr1', 'box': [0, 0, 10, 10]}
+            page = {'page_id': '001.png', 'ordinal': 1, 'image_digest': 'dig', 'segments': [seg]}
+            profile = {'base_url': 'https://api.example.com/v1', 'model': 'gpt-4o',
+                       'series_memory': {'binding': 'b.json', 'database': 'd.sqlite3'}}
+            facts = {'series_memory': [{'kind': 'address', 'subject': 'a', 'object': 'b',
+                                        'value': 'tôi → anh', 'target_ids': ['s1']}]}
+            with (patch.object(visual_qa, '_inputs', return_value=(profile, page, [seg], [{'id': 1, 'jp': '私は行く', 'vi': 'Em đi đây.'}])),
+                  patch.object(visual_qa, '_context', return_value=({'s1': {'speaker': 'a', 'addressee': 'b'}}, {}, facts)),
+                  patch.object(visual_qa, '_sheet', return_value=b'jpegbytes'),
+                  patch.object(visual_qa, 'ocr_conflict', return_value=''),
+                  patch.object(visual_qa, 'project_turn', wraps=visual_qa.project_turn) as pt_spy,
+                  patch.object(visual_qa, 'turn_warnings', wraps=visual_qa.turn_warnings) as tw_spy):
+                res = visual_qa.review({'operation': 'translation_visual_qa_preview',
+                                        'project': str(project), 'run_id': 'run1', 'segment_id': 's1'})
+            self.assertEqual(res['status'], 'completed')
+            self.assertTrue(pt_spy.call_args.kwargs['allow_unverified'])
+            self.assertTrue(tw_spy.call_args.kwargs['allow_unverified'])
 
 
 if __name__ == '__main__':

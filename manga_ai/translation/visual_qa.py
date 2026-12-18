@@ -309,19 +309,21 @@ def review(request):
     focused = request.get('focused') is True
     page_count = len(rows)
     risks = {s['id']: ocr_conflict(s, page) for s in segments}
+    draft_ctx = series_context.allow_unverified(profile.get('series_memory'))
     roles, smart, facts = _context(project, state, profile, page, segments)
     all_facts = [fact for items in facts.values() for fact in items]
     turns = {}
     for s in segments:
         sid = s['id']
         turn = dict(s, **{k: dict(id=v, status='confirmed') for k, v in roles.get(sid, {}).items()})
-        turn['turn_context'] = project_turn(turn, all_facts)
+        turn['turn_context'] = project_turn(turn, all_facts, allow_unverified=draft_ctx)
         turns[sid] = turn
     local = {}
     for s, row in zip(segments, rows, strict=True):
         sid = s['id']
         note = listener_warning(turns[sid], row['vi'])
-        memory_flags = turn_warnings(turns[sid], row['vi'], {}, {}, extended=True) if all_facts else []
+        memory_flags = (turn_warnings(turns[sid], row['vi'], {}, {}, extended=True, allow_unverified=draft_ctx)
+                        if all_facts else [])
         if note or risks[sid] or memory_flags:
             local[sid] = dict(segment_id=sid, region_id=s['region_id'], draft=row['vi'],
                               kinds=['local_listener'] if note else ['local_ocr'] if risks[sid] else ['local_memory'],
@@ -405,8 +407,8 @@ def review(request):
             if rebuke:
                 warnings.append(rebuke)
         if fix and all_facts:
-            previous_flags = set(turn_warnings(turns[sid], draft, {}, {}, extended=True))
-            new_flags = set(turn_warnings(turns[sid], fix, {}, {}, extended=True))
+            previous_flags = set(turn_warnings(turns[sid], draft, {}, {}, extended=True, allow_unverified=draft_ctx))
+            new_flags = set(turn_warnings(turns[sid], fix, {}, {}, extended=True, allow_unverified=draft_ctx))
             if new_flags - previous_flags:
                 warnings.append('Đề xuất có thể xung đột với dữ kiện đã duyệt.')
             for fact in all_facts:

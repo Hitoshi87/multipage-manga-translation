@@ -289,13 +289,15 @@ def _reference_vectors(pages, target, binding, root, models):
                 yield sample['identity'], data['features'][index]
 
 
-def workbench(store, project, binding, request, *, allow_unverified=False):
+def workbench(store, project, binding, request, *, allow_unverified=False, storage_root=None):
+    from pathlib import Path
     from ..io import read_json
     from . import service, series_context, vision
     from .series_memory import Scope, Position
     from .evidence import eligible_source_status, is_sentinel, revision
     state = service.load(project)
     root = project.parent
+    evidence_root = Path(storage_root).resolve() if storage_root is not None else root
     pages = list(_eligible(state, binding))
     page = next((p for p in pages if p['page_id'] == request['page_id']), None)
     if page is None:
@@ -336,7 +338,7 @@ def workbench(store, project, binding, request, *, allow_unverified=False):
     preview = series_context._resolve(root, '.mmt-visual/' + version + '.png')
     if not preview.exists():
         vision.role_preview(preview, source, info['characters'], page['segments'])
-    revisions = series_context._evidence_revisions(root, binding, service.load,
+    revisions = series_context._evidence_revisions(evidence_root, binding, service.load,
                                                    verified_only=not allow_unverified,
                                                    allow_unverified=allow_unverified)
     from ..held_out import protected_pages

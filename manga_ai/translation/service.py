@@ -1056,7 +1056,9 @@ def _context_version(settings):
         if memory.get('utterance_context'):
             return {**versions, 'context_qa_version': 11 if memory.get('turn_review') else 10, 'compact_fact_budget': True}
         return {**versions, 'context_qa_version': 9}
-    return {**versions, 'context_qa_version': 8 if memory.get('require_context') else 2}
+    # Enable turn_context (v6) whenever context_qa is on, without forcing require_context
+    # (which would reject groups that don't match both series_memory and story_rag).
+    return {**versions, 'context_qa_version': 8 if memory.get('require_context') else 6}
 
 
 def _profile_for_new_run(state):

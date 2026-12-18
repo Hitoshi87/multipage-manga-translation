@@ -366,7 +366,7 @@ class StoryMemoryTest(unittest.TestCase):
         legacy = self.preview(project, self.prepare(project, 'off'))['payload']
         self.assertEqual(legacy['segments'][0]['speaker'], {'status': 'unknown'})
         run = self.prepare(project, 'exact', group_size=2, enhanced=True)
-        self.assertEqual(run['context_qa_version'], 2)
+        self.assertEqual(run['context_qa_version'], 6)
         group = run['groups'][0]
         seen = []
 

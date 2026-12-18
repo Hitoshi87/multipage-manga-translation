@@ -478,8 +478,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Manga Typesetter AI — Windows / macOS / Linux local worker")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--response", type=Path)
-    parser.add_argument("--accel", choices=("auto", "cpu", "coreml", "cuda"), default=None,
-                        help="Chế độ tăng tốc phần cứng: auto, cpu, coreml hoặc cuda")
+    parser.add_argument("--accel", choices=("auto", "cpu", "coreml", "cuda", "mps"), default=None,
+                        help="Chế độ tăng tốc phần cứng: auto, cpu, coreml, cuda hoặc mps")
     sub = parser.add_subparsers(dest="command")
     from .model_registry import PROFILES
     from .ui_capabilities import WORKFLOW_PRESETS

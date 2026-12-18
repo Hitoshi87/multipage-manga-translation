@@ -246,6 +246,38 @@ def panel_order(boxes, rtl, *, page_size=None):
                 groups.append(group);group=[]
             group.append(b);end=max(end,b[axis]+b[axis+2])
         groups.append(group)
+        if axis == 0 and spread:
+            mid = page_size[0] / 2.0
+            if len(groups) > 1:
+                # On a double-page spread, only split along the center spine gutter so
+                # internal vertical gutters (e.g. a 2x2 grid on one half-page) stay grouped
+                # and recurse with page_size=None using standard row-first (1, 0) order.
+                tol_gutter = max(6.0, page_size[0] * 0.03)
+                best_idx = None
+                best_dist = float('inf')
+                for idx in range(1, len(groups)):
+                    g_left = max(b[0] + b[2] for b in groups[idx - 1])
+                    g_right = min(b[0] for b in groups[idx])
+                    if g_left <= mid <= g_right:
+                        dist = 0.0
+                    else:
+                        dist = min(abs(mid - g_left), abs(mid - g_right))
+                    if dist <= tol_gutter and dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx
+                if best_idx is not None:
+                    left_half = [b for grp in groups[:best_idx] for b in grp]
+                    right_half = [b for grp in groups[best_idx:] for b in grp]
+                    halves = (right_half, left_half) if rtl else (left_half, right_half)
+                    return [b for half in halves for b in panel_order(half, rtl)]
+            # Handle tight/zero-gap spine bindings where adjacent half-page borders touch.
+            tol = max(6.0, page_size[0] * 0.008)
+            left = [b for b in boxes if b[0] + b[2] <= mid + tol and (b[0] + b[2] / 2.0) < mid]
+            right = [b for b in boxes if b[0] >= mid - tol and (b[0] + b[2] / 2.0) >= mid]
+            if left and right and len(left) + len(right) == len(boxes):
+                halves = (right, left) if rtl else (left, right)
+                return [b for half in halves for b in panel_order(half, rtl)]
+            continue
         if len(groups) > 1 and axis == 1 and spread:
             # Keep consecutive non-spanning rows together so the recursive call
             # splits right-page and left-page along the spine instead of interleaving rows.
@@ -264,15 +296,6 @@ def panel_order(boxes, rtl, *, page_size=None):
         if len(groups)>1:
             if axis==0 and rtl:groups.reverse()
             return [b for grp in groups for b in panel_order(grp, rtl, page_size=_sub_page_size(grp, axis, page_size))]
-        if axis == 0 and spread:
-            # Handle tight/zero-gap spine bindings where adjacent half-page borders touch.
-            mid = page_size[0] / 2.0
-            tol = max(6.0, page_size[0] * 0.008)
-            left = [b for b in boxes if b[0] + b[2] <= mid + tol and (b[0] + b[2] / 2.0) < mid]
-            right = [b for b in boxes if b[0] >= mid - tol and (b[0] + b[2] / 2.0) >= mid]
-            if left and right and len(left) + len(right) == len(boxes):
-                halves = (right, left) if rtl else (left, right)
-                return [b for half in halves for b in panel_order(half, rtl)]
     if spread:
         mid = page_size[0] / 2.0
         span = [b for b in boxes if b[2] > page_size[0] * 0.60]

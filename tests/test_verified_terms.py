@@ -17,7 +17,7 @@ class VerifiedTermsTests(unittest.TestCase):
     def test_version_is_opt_in(self):
         self.assertEqual(service._context_version({}), {})
         self.assertEqual(service._context_version(dict(series_memory=dict(context_qa=True))),
-                         dict(context_qa_version=2))
+                         dict(context_qa_version=6))
         self.assertTrue(vt.CHECKS.items() <= SEMANTIC_REVIEW_CHECKS.items())
 
     def test_verified_ruby_and_optional_budget(self):

@@ -963,7 +963,7 @@
             try{
                 if(!lang.selection || !/^jpn/.test(lang.selection.text))throw Error('Hãy chọn OCR Nhật trước khi chạy volume.');
                 if(!savePsd.value && !savePdf.value)throw Error('Hãy bật lưu PSD hoặc PDF ở phần xuất.');
-                chosen=cfg.engine||selectedEngine();if(!cfg.streamLimit)rpc({operation:'translation_profile',project:project,profile:cfg.profile});
+                chosen=cfg.engine||selectedEngine();if(!cfg.streamLimit)rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:project,profile:cfg.profile}));
                 var sources=srcFolder?MTA.volumeSourceFiles(srcFolder,cfg.pageNames):docs.slice(0);
                 if(!sources.length)throw Error('Không có trang để xử lý.');
                 var names={};for(var ck=0;ck<sources.length;ck++){var nm=decodeURI(sources[ck].name);if(names[nm])throw Error('Tên trang bị trùng: '+nm);names[nm]=true;}
@@ -1256,7 +1256,7 @@
                 previous=state.runs.length?state.runs[state.runs.length-1]:null;
             }
             if(!previous || !previous.streaming){
-                rpc({operation:'translation_profile',project:cfg.project,profile:cfg.profile});
+                rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:cfg.project,profile:cfg.profile}));
                 state=rpc({operation:'translation_load',project:cfg.project});
                 previous=state.runs.length?state.runs[state.runs.length-1]:null;
             }
@@ -2130,6 +2130,20 @@
             var projectFile=selectTranslationProject();if(!projectFile)return;
             var project=projectFile.fsName, stored=rpc({operation:'translation_load',project:project});
             var prior=stored.profiles.length ? stored.profiles[stored.profiles.length-1].values : {};
+            var activePresetKey=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';
+            if(activePresetKey && typeof workflowPresets!=='undefined' && workflowPresets[activePresetKey]){
+                var wp=workflowPresets[activePresetKey], mergedPrior={}, mk;
+                for(mk in prior)if(prior.hasOwnProperty(mk))mergedPrior[mk]=prior[mk];
+                var wpKeys=['vision_mode','dialogue_review','group_size','context_segments','max_input_chars','json_mode','temperature'];
+                for(var wi=0;wi<wpKeys.length;wi++)if(wp[wpKeys[wi]]!==undefined)mergedPrior[wpKeys[wi]]=wp[wpKeys[wi]];
+                if(mergedPrior.series_memory && typeof mergedPrior.series_memory==='object'){
+                    var mm={};for(mk in mergedPrior.series_memory)if(mergedPrior.series_memory.hasOwnProperty(mk))mm[mk]=mergedPrior.series_memory[mk];
+                    if(wp.story_mode!==undefined)mm.story_mode=wp.story_mode;
+                    if(wp.context_qa!==undefined)mm.context_qa=wp.context_qa;
+                    mergedPrior.series_memory=mm;
+                }
+                prior=mergedPrior;
+            }
             var dlg=new Window('dialog','Dịch Nhật → Việt — '+projectFile.name);dlg.orientation='column';dlg.alignChildren='fill';
             dlg.add('statictext',undefined,'Cloud gửi OCR và ngữ cảnh tới API. Vision gửi thêm ảnh. Local chỉ dùng endpoint loopback.');
             function field(container,label,value,multi){
@@ -2272,7 +2286,7 @@
                 var result=runVolume({project:project,profile:profile(),title:'Báo cáo: '+(series.text||'bộ truyện'),note:function(t){note.text=t;}});
                 if(result.aborted)throw Error(volumeAbortMessage(result.abortReason));
             }catch(e){alert(e.message);}finally{volumeRunning=false;activeTaskDialog=null;oneClick.enabled=true;draftReview.enabled=true;action.enabled=true;stopVolume.enabled=false;cancelled=false;dlg.update();}};
-            saveProfile.onClick=function(){try{rpc({operation:'translation_profile',project:project,profile:profile()});note.text='Đã lưu profile theo revision.';}catch(e){alert(e.message);}};
+            saveProfile.onClick=function(){try{rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:project,profile:profile()}));note.text='Đã lưu profile theo revision.';}catch(e){alert(e.message);}};
             sampleProfile.onClick=function(){try{var p=rpc({operation:'translation_preset',name:'mayonaka_sample'});series.text=p.series_name;general.text=p.general_prompt;style.text=p.style_prompt;examples.text=p.style_examples||'';localization.text=p.localization_policy;glossary.text=p.glossary;forbidden.text=(p.forbidden_terms||[]).join(', ');addressPolicy.text=p.address_policy||'';dialogueReview.value=p.dialogue_review!==false;note.text='Đã điền mẫu từ trang 04–07; kiểm tra rồi bấm Lưu profile. Không tự tạo canon.';}catch(e){alert(e.message);}};
             previewPrompt.onClick=function(){try{
                 var p=rpc({operation:'translation_preview_prompt',project:project,profile:profile()});
@@ -2416,9 +2430,9 @@
                 }
                 note.text='Đã index '+sources.length+' trang. Kiểm tra OCR trước khi dịch.';
             }catch(e){alert(e.message);}};
-            newRun.onClick=function(){try{rpc({operation:'translation_profile',project:project,profile:profile()});var r=rpc({operation:'translation_prepare',project:project}).data;note.text='Đã tạo lượt mới: '+r.groups.length+' nhóm, '+r.blocked_ids.length+' vùng thiếu nguồn.';}catch(e){alert(e.message);}};
+            newRun.onClick=function(){try{rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:project,profile:profile()}));var r=rpc({operation:'translation_prepare',project:project}).data;note.text='Đã tạo lượt mới: '+r.groups.length+' nhóm, '+r.blocked_ids.length+' vùng thiếu nguồn.';}catch(e){alert(e.message);}};
             runTranslation.onClick=function(){try{
-                rpc({operation:'translation_profile',project:project,profile:profile()});
+                rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:project,profile:profile()}));
                 var data=loadProject(), run=data.runs.length?data.runs[data.runs.length-1]:null;
                 var incomplete=false;if(run)for(var k=0;k<run.groups.length;k++)if(run.groups[k].status!=='completed')incomplete=true;
                 var rep=null,runId=(run&&incomplete)?run.id:null;

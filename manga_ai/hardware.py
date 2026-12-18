@@ -35,9 +35,9 @@ class ResilientSession:
 
 def select_providers(system, machine, available, model, policy='auto'):
     available=set(available);machine=machine.lower();system=system.lower();policy=policy.lower()
-    if policy not in ('auto','cpu','coreml','cuda'):raise ValueError('MANGA_ACCEL phải là auto, cpu, coreml hoặc cuda')
+    if policy not in ('auto','cpu','coreml','cuda','mps'):raise ValueError('MANGA_ACCEL phải là auto, cpu, coreml, cuda hoặc mps')
     if policy=='cpu':return ['CPUExecutionProvider']
-    if policy=='coreml':
+    if policy in ('coreml','mps'):
         # Only models validated on CoreML: forcing the rest through it makes
         # partitioned graphs + per-process recompiles slower than plain CPU.
         if 'CoreMLExecutionProvider' in available and model in COREML_VALIDATED_MODELS:

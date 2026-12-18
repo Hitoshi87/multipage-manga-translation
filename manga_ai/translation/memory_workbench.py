@@ -429,11 +429,11 @@ def dispatch(request):
         if action in ('smart_preview', 'smart_roles'):
             from . import smart_vision, visual_roles
             batch = visual_roles.workbench(store, project, binding, dict(request, action='visual_prescan', warm=False),
-                                           allow_unverified=draft)
+                                           allow_unverified=draft, storage_root=root)
             return smart_vision.workbench(store, project, binding, request, batch)
         if action in ('visual_prescan', 'visual_reference'):
             from .visual_roles import workbench
-            return workbench(store, project, binding, request, allow_unverified=draft)
+            return workbench(store, project, binding, request, allow_unverified=draft, storage_root=root)
         if action == 'propose':
             return _propose(store, root, binding, request, allow_unverified=draft)
         if action in {'edit', 'approved', 'rejected', 'revoked'}:
