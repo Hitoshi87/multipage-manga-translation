@@ -21,6 +21,7 @@ apps/mmt-desktop/src-tauri/src/export_job.rs
 apps/mmt-desktop/src-tauri/src/main.rs
 apps/mmt-desktop/src-tauri/src/mmt_worker.rs
 apps/mmt-desktop/src-tauri/tauri.conf.json
+apps/mmt-desktop/src/app.ts
 apps/mmt-desktop/src/main.ts
 apps/mmt-desktop/src/style.css
 apps/mmt-desktop/tsconfig.json
@@ -258,6 +259,7 @@ tests/test_coordinates.py
 tests/test_cover_redraw.py
 tests/test_cover_redraw_ui.js
 tests/test_cross_manga_ownership_shadow.py
+tests/test_desktop_project_switch.js
 tests/test_dialogue_continuity.py
 tests/test_dialogue_policy.js
 tests/test_dialogue_repair.py
@@ -370,6 +372,7 @@ tests/test_utterance.py
 tests/test_ui_capabilities.py
 tests/test_ui_modes.js
 tests/test_uniform_font_size.js
+tests/test_v7_audit_review.py
 tests/test_verified_terms.py
 tests/test_vision_detail.py
 tests/test_visual_ocr.py

@@ -48,23 +48,49 @@ def ui_features(root=None, available=None):
 
 WORKFLOW_PRESETS = {
     'fast': {
-        'label': 'Nhanh (scan chuẩn, dịch 1 lượt)',
+        'label': 'Nhanh (scan chuẩn, baseline, dịch 1 lượt)',
+        'lang': 'jpn_vert', 'psm': 5,
         'detector': 'ai', 'layout': 'koharu', 'detail': 'standard', 'engine': 'baseline',
         'accel': 'auto', 'vision_mode': 'off', 'dialogue_review': False, 'group_size': 25,
         'context_segments': 6, 'max_input_chars': 24000, 'json_mode': True, 'temperature': 0.2,
     },
     'balanced': {
-        'label': 'Cân bằng (HighRes, crop cận, review ngữ cảnh)',
-        'detector': 'ai', 'layout': 'koharu', 'detail': 'koharu_highres', 'engine': 'baseline',
+        'label': 'Cân bằng (HighRes, 1107, crop cận, review ngữ cảnh)',
+        'lang': 'jpn_vert', 'psm': 5,
+        'detector': 'ai', 'layout': 'koharu', 'detail': 'koharu_highres', 'engine': '1107',
         'accel': 'auto', 'vision_mode': 'target_crop', 'dialogue_review': True, 'group_size': 20,
         'context_segments': 8, 'max_input_chars': 36000, 'json_mode': True, 'temperature': 0.2,
     },
     'quality': {
         'label': 'Chất lượng tối đa (HighRes, cả trang, art_draft, review + Story RAG)',
+        'lang': 'jpn_vert', 'psm': 5,
         'detector': 'ai', 'layout': 'koharu', 'detail': 'koharu_highres', 'engine': 'art_draft',
         'accel': 'auto', 'vision_mode': 'page', 'dialogue_review': True, 'group_size': 15,
         'context_segments': 12, 'max_input_chars': 48000, 'json_mode': True, 'temperature': 0.15,
         'story_mode': 'semantic', 'context_qa': True,
+    },
+}
+
+ENTRYPOINT_DEFAULTS = {
+    'recommended_preset': 'balanced',
+    'cli_scan_no_preset': {
+        'preset': None, 'lang': 'eng', 'psm': 11, 'order': 'rtl',
+        'detector': 'opencv', 'layout': 'opencv', 'detail': 'standard', 'accel': 'auto',
+        'note': 'Mặc định nhẹ không cần tải weights AI; với manga Nhật hãy truyền --preset balanced (hoặc --lang jpn_vert --psm 5).',
+    },
+    'cli_scan_with_preset': {
+        'note': 'Khi truyền --preset, lang/psm/detector/layout/detail/accel lấy theo preset (mặc định jpn_vert, psm=5) trừ khi cờ CLI ghi đè.',
+    },
+    'cli_translate': {
+        'note': 'Dùng profile đã lưu gần nhất của project. --preset với --estimate-only chỉ mô phỏng trong bộ nhớ và không ghi vào project.',
+    },
+    'photoshop_ui': {
+        'preset': None,
+        'note': 'Mở ở chế độ "Tùy chỉnh" (giữ profile đã lưu); chọn Preset để áp đồng bộ detector/detail/layout/engine/accel và các khóa dịch thuật.',
+    },
+    'desktop_export': {
+        'engine': 'baseline',
+        'note': 'App desktop chỉ xuất PSD/PDF theo cấu hình Render JSON do người dùng kiểm soát.',
     },
 }
 
@@ -74,7 +100,7 @@ PROFILE_PRESET_KEYS = frozenset({
     'max_input_chars', 'json_mode', 'temperature',
 })
 MEMORY_PRESET_KEYS = frozenset({'story_mode', 'context_qa'})
-SCAN_PRESET_KEYS = frozenset({'detector', 'layout', 'detail', 'accel'})
+SCAN_PRESET_KEYS = frozenset({'lang', 'psm', 'detector', 'layout', 'detail', 'accel'})
 
 
 def workflow_preset(name):

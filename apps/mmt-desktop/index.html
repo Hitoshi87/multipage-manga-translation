@@ -4,9 +4,17 @@
 <body>
   <header><span class="mark">MMT</span><h1>Xuất bản Photoshop</h1></header>
   <main>
+    <section class="env">
+      <details id="envPanel">
+        <summary><span class="env-title">Môi trường &amp; Runtime</span> <span id="envSummary" role="status">Đang kiểm tra…</span></summary>
+        <label for="runtimeRoot">Thư mục MMT (để trống để tự dò qua <code>MMT_ROOT</code> hoặc cạnh ứng dụng)</label>
+        <div class="row"><input id="runtimeRoot" placeholder="/…/multipage-manga-translation"><button id="saveRuntime" type="button">Lưu</button><button id="checkEnv" type="button">Kiểm tra lại</button></div>
+        <ul id="envIssues"></ul>
+      </details>
+    </section>
     <section class="project"><h2>Project</h2>
       <form id="open"><label for="project">Đường dẫn project JSON</label>
-        <div class="row"><input id="project" required placeholder="/…/project.json"><button>Mở</button></div>
+        <div class="row"><input id="project" required placeholder="/…/project.json"><button type="submit">Mở</button></div>
       </form>
       <label for="source">Thư mục ảnh nguồn cho project cũ</label><input id="source" placeholder="/…/Ảnh nguồn">
       <label for="run">Lượt dịch</label><select id="run"></select>
@@ -21,10 +29,14 @@
         <label><input id="allowHidden" type="checkbox" checked> Cho phép ẩn layer chữ ở bóng chưa clean</label>
         <label><input id="reviewDraft" type="checkbox"> Xuất vào thư mục bản nháp</label>
       </div>
-      <div class="row actions"><button id="check">Kiểm tra</button><button id="start" class="primary">Bắt đầu xuất</button></div>
+      <div class="row actions">
+        <button id="check" type="button">Kiểm tra</button>
+        <button id="start" type="button" class="primary">Bắt đầu xuất</button>
+        <span id="exportTarget" class="target-badge" role="status">Chưa mở project</span>
+      </div>
     </section>
     <section class="queue"><h2>Trạng thái xuất</h2>
-      <div class="row actions"><button id="cancel">Dừng</button><button id="resume">Tiếp tục</button></div>
+      <div class="row actions"><button id="cancel" type="button">Dừng</button><button id="resume" type="button">Tiếp tục</button></div>
       <p id="status" role="status">Chưa có lượt xuất.</p><ul id="results"></ul>
     </section>
     <p id="message" role="status"></p>

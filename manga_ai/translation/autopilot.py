@@ -91,9 +91,12 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
               max_groups=None, max_slice_attempts=None, retry_parked=False, ordered=False, before_last_group=None):
     """Translate every pending group of the latest (or given) run.
 
-    Returns a report; `done` is True when nothing is left to do (all groups
-    completed or parked after `max_attempts` failures). The time budget is
-    checked between calls and cannot interrupt a provider call already in flight.
+    Returns a report where `done` (`queue_done`) is True when nothing is left
+    to attempt (all groups completed or parked after `max_attempts` failures),
+    while `all_completed` is True only when every group succeeded with zero
+    pending, parked or aborted groups. `status` distinguishes `'completed'`,
+    `'completed_with_failures'`, `'incomplete'` and `'aborted'`. The time budget
+    is checked between calls and cannot interrupt a provider call already in flight.
     """
     started = now()
     if max_groups is not None and (type(max_groups) is not int or max_groups < 1):
@@ -178,20 +181,27 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
     completed = sum(1 for g in run['groups'] if g['status'] == 'completed')
     parked = [{'group_id': g['id'], 'error': _last_error(g), 'attempts': _failed_attempts(g)}
               for g in run['groups'] if g['status'] != 'completed' and _failed_attempts(g) >= max_attempts]
-    return {'run_id': run_id, 'total': len(run['groups']), 'completed': completed, 'pending': len(pending),
+    queue_done = not pending and not aborted
+    total = len(run['groups'])
+    all_completed = queue_done and not parked and completed == total
+    if aborted:
+        run_status = 'aborted'
+    elif all_completed:
+        run_status = 'completed'
+    elif queue_done and parked:
+        run_status = 'completed_with_failures'
+    else:
+        run_status = 'incomplete'
+    return {'run_id': run_id, 'total': total, 'completed': completed, 'pending': len(pending),
             'parked': parked, 'failed': failed, 'aborted': aborted, 'abort_reason': reason,
-            'done': not pending and not aborted, 'auto_excluded': excluded, 'seconds': round(now() - started, 1)}
+            'done': queue_done, 'queue_done': queue_done, 'all_completed': all_completed,
+            'status': run_status, 'auto_excluded': excluded, 'seconds': round(now() - started, 1)}
 
 
-def estimate(path, run_id=None):
-    """Work left, time and (if prices are configured) cost, from measured attempts."""
-    state = service.load(path)
-    run = next((r for r in state['runs'] if r['id'] == run_id), None) if run_id else (state['runs'][-1] if state['runs'] else None)
-    if not run:
-        raise ValueError('Chưa có run; tạo lượt dịch trước')
-    profile = next(p for p in state['profiles'] if p['revision'] == run['profile_revision'])['values']
-    pending = [g for g in run['groups'] if g['status'] != 'completed']
+def _measured_stats(run):
     latencies, tokens_in, tokens_out = [], [], []
+    if not run:
+        return None, None, None
     for g in run['groups']:
         if g['status'] != 'completed':
             continue
@@ -207,7 +217,92 @@ def estimate(path, run_id=None):
         if usage.get('completion_tokens') is not None:
             tokens_out.append(usage['completion_tokens'])
     avg = lambda values: sum(values) / len(values) if values else None
-    sec, t_in, t_out = avg(latencies), avg(tokens_in), avg(tokens_out)
+    return avg(latencies), avg(tokens_in), avg(tokens_out)
+
+
+def estimate(path, run_id=None, *, preset=None, profile_override=None):
+    """Work left, time and (if prices are configured) cost, strictly read-only.
+
+    When `preset` or `profile_override` is supplied, builds a temporary group plan
+    in memory without writing to the project file or creating a new profile revision.
+    """
+    state = service.load(path)
+    run = next((r for r in state['runs'] if r['id'] == run_id), None) if run_id else (state['runs'][-1] if state['runs'] else None)
+    if preset is not None or profile_override is not None:
+        from ..ui_capabilities import PROFILE_PRESET_KEYS, apply_preset_to_profile
+        from .grouping import build_groups
+        if not state.get('pages'):
+            raise ValueError('Chưa index trang nào để ước tính')
+        base = dict(state['profiles'][-1]['values']) if state.get('profiles') else {
+            'series_name': '', 'general_prompt': '', 'style_prompt': 'Tự nhiên, sát nghĩa.',
+            'localization_policy': 'Việt hóa kính ngữ theo ngữ cảnh.', 'glossary': '',
+            'group_size': 20, 'context_segments': 6, 'max_input_chars': 24000,
+            'vision_mode': 'off', 'dialogue_review': False, 'strip_honorifics': True,
+        }
+        if preset is not None:
+            sim_profile = apply_preset_to_profile(preset, profile_override, base_profile=base)
+        else:
+            sim_profile = {**base, **dict(profile_override)}
+        sim_profile = service.chef_profile(sim_profile)
+        system = service.compose(sim_profile)
+        segments = [s for p in state['pages'] for s in p['segments']]
+        ready = [s for s in segments if s.get('jp') and s.get('source_status') != 'excluded']
+        pages_by_id = {p['page_id']: p for p in state['pages']}
+        sim_groups = build_groups(
+            ready, version=service.segment_version, system=system,
+            group_size=int(sim_profile.get('group_size', 20)),
+            context_segments=int(sim_profile.get('context_segments', 2)),
+            max_input_chars=int(sim_profile.get('max_input_chars', 24000)),
+            max_pages=4, pages_by_id=pages_by_id,
+        )
+        sec, t_in, t_out = _measured_stats(run)
+        measured_profile = (next((p['values'] for p in state['profiles'] if p['revision'] == run['profile_revision']), {})
+                            if run else {})
+        p_in = sim_profile.get('input_price_per_million', measured_profile.get('input_price_per_million'))
+        p_out = sim_profile.get('output_price_per_million', measured_profile.get('output_price_per_million'))
+        projected_groups = len(sim_groups)
+        cost = None
+        if t_in is not None and t_out is not None and p_in is not None and p_out is not None:
+            cost = projected_groups * (t_in * p_in + t_out * p_out) / 1_000_000
+        warnings = []
+        if run and (sec is not None or t_in is not None):
+            changed = [k for k in ('group_size', 'vision_mode', 'dialogue_review')
+                       if measured_profile.get(k) != sim_profile.get(k)]
+            if changed:
+                warnings.append(
+                    'Số đo thời gian/token lấy từ run cũ khác cấu hình ('
+                    + ', '.join(f"{k}: {measured_profile.get(k)} → {sim_profile.get(k)}" for k in changed)
+                    + '); chi phí và ETA chỉ mang tính tham khảo.'
+                )
+        pending_old = [g for g in run['groups'] if g['status'] != 'completed'] if run else []
+        return {
+            'run_id': run['id'] if run else None,
+            'preset': preset,
+            'saved': False,
+            'groups': projected_groups,
+            'completed': 0,
+            'pending': projected_groups,
+            'pending_input_chars': sum(g.get('input_chars', 0) for g in sim_groups),
+            'avg_seconds_per_group': round(sec, 1) if sec is not None else None,
+            'eta_seconds': round(sec * projected_groups) if sec is not None else None,
+            'avg_prompt_tokens': round(t_in) if t_in is not None else None,
+            'avg_completion_tokens': round(t_out) if t_out is not None else None,
+            'estimated_cost': round(cost, 6) if cost is not None else None,
+            'projected_profile': {k: sim_profile[k] for k in sorted(PROFILE_PRESET_KEYS) if k in sim_profile},
+            'current_run': ({
+                'run_id': run['id'], 'groups': len(run['groups']),
+                'completed': len(run['groups']) - len(pending_old), 'pending': len(pending_old),
+            } if run else None),
+            'basis': ('projected in-memory from temporary profile using measured run averages (not saved)'
+                      if (sec is not None or t_in is not None)
+                      else 'projected in-memory from temporary profile; no completed group yet (not saved)'),
+            'warnings': warnings,
+        }
+    if not run:
+        raise ValueError('Chưa có run; tạo lượt dịch trước')
+    profile = next(p for p in state['profiles'] if p['revision'] == run['profile_revision'])['values']
+    pending = [g for g in run['groups'] if g['status'] != 'completed']
+    sec, t_in, t_out = _measured_stats(run)
     cost = None
     p_in, p_out = profile.get('input_price_per_million'), profile.get('output_price_per_million')
     if t_in is not None and t_out is not None and p_in is not None and p_out is not None:
@@ -219,7 +314,7 @@ def estimate(path, run_id=None):
             'avg_prompt_tokens': round(t_in) if t_in is not None else None,
             'avg_completion_tokens': round(t_out) if t_out is not None else None,
             'estimated_cost': round(cost, 6) if cost is not None else None,
-            'basis': 'measured from completed groups' if latencies else 'no completed group yet'}
+            'basis': 'measured from completed groups' if sec is not None else 'no completed group yet'}
 
 
 def _last_error(group):

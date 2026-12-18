@@ -2049,6 +2049,7 @@
             else if (p.layout === 'opencv') { koharuOrder.value = false; magiOrder.value = false; }
             var accelMap = {auto: 0, cpu: 1, coreml: 2, cuda: 3};
             if (accelMap[p.accel] !== undefined) hwChoice.selection = accelMap[p.accel];
+            if (p.lang && !lang.selection) { var foundLang = lang.find(p.lang); if (foundLang) lang.selection = foundLang; }
             if (p.engine) {
                 for (var ei = 0; ei < engines.length; ei++) {
                     if (engines[ei].id === p.engine) {
@@ -2251,7 +2252,9 @@
             var setupActions=action.add('group'), reviewActions=action.add('group');
             var saveProfile=setupActions.add('button',undefined,'Lưu profile');var previewPrompt=setupActions.add('button',undefined,'Xem prompt');var previewGroup=setupActions.add('button',undefined,'Xem context nhóm');var sampleProfile=setupActions.add('button',undefined,'Mẫu Mayonaka');
             var indexPages=setupActions.add('button',undefined,'Scan / index trang');var newRun=setupActions.add('button',undefined,'Tạo lượt mới');
-            var runTranslation=reviewActions.add('button',undefined,'Dịch / tiếp tục');var editOcr=reviewActions.add('button',undefined,'Sửa OCR');var reviewTranslation=reviewActions.add('button',undefined,'Duyệt câu');var importFeedback=reviewActions.add('button',undefined,'Nhập sửa tay…');var applyPage=reviewActions.add('button',undefined,'Dùng trang đang mở');
+            var runTranslation=reviewActions.add('button',undefined,'Dịch / tiếp tục');var retryFailed=reviewActions.add('button',undefined,'Thử lại nhóm lỗi');
+            var hasFailedRun=false;if(stored.runs.length){var lr=stored.runs[stored.runs.length-1].groups||[];for(var rfi=0;rfi<lr.length;rfi++)if(lr[rfi].status==='failed'){hasFailedRun=true;break;}}
+            retryFailed.enabled=hasFailedRun;var editOcr=reviewActions.add('button',undefined,'Sửa OCR');var reviewTranslation=reviewActions.add('button',undefined,'Duyệt câu');var importFeedback=reviewActions.add('button',undefined,'Nhập sửa tay…');var applyPage=reviewActions.add('button',undefined,'Dùng trang đang mở');
             var draftReview=dlg.add('button',undefined,'Xem bản dịch nháp trang đang mở (chưa duyệt)');
             var oneClick=dlg.add('button',undefined,'Chạy volume: scan → OCR → dịch → PSD nháp');
             oneClick.helpTip='Xử lý các trang đã mở hoặc thư mục ảnh; tự lưu checkpoint, không tự xác nhận OCR hay bản dịch. Chữ chưa clean được giữ dạng layer ẩn; chữ không vừa có layer dự phòng và cảnh báo.';
@@ -2431,20 +2434,31 @@
                 note.text='Đã index '+sources.length+' trang. Kiểm tra OCR trước khi dịch.';
             }catch(e){alert(e.message);}};
             newRun.onClick=function(){try{rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:project,profile:profile()}));var r=rpc({operation:'translation_prepare',project:project}).data;note.text='Đã tạo lượt mới: '+r.groups.length+' nhóm, '+r.blocked_ids.length+' vùng thiếu nguồn.';}catch(e){alert(e.message);}};
-            runTranslation.onClick=function(){try{
+            function executeAutopilot(retryParked){try{
                 rpc((function(q){var pk=(typeof workflowPresetChoice!=='undefined'&&workflowPresetChoice&&workflowPresetChoice.selection&&typeof workflowPresetKeys!=='undefined')?workflowPresetKeys[workflowPresetChoice.selection.index]:'';if(pk)q.preset=pk;return q;})({operation:'translation_profile',project:project,profile:profile()}));
                 var data=loadProject(), run=data.runs.length?data.runs[data.runs.length-1]:null;
                 var incomplete=false;if(run)for(var k=0;k<run.groups.length;k++)if(run.groups[k].status!=='completed')incomplete=true;
-                var rep=null,runId=(run&&incomplete)?run.id:null;
+                var rep=null,runId=(run&&incomplete)?run.id:null,first=true;
                 do{
                     var req={operation:'translation_autopilot',project:project,budget_seconds:140};
                     if(runId)req.run_id=runId;
+                    if(retryParked && first)req.retry_parked=true;
+                    first=false;
                     rep=rpc(req);runId=rep.run_id;
                     note.text='Đang dịch: '+rep.completed+'/'+rep.total+' nhóm'+(rep.parked.length?' — '+rep.parked.length+' nhóm lỗi':'');dlg.update();
                 }while(!rep.done && !rep.aborted);
                 var finalRun=loadProject();finalRun=finalRun.runs[finalRun.runs.length-1];
-                note.text=(rep.aborted?'Dừng: '+rep.abort_reason+'. ':'Dịch xong. ')+(rep.parked.length?rep.parked.length+' nhóm lỗi nhiều lần, cần dịch lại. ':'')+(rep.auto_excluded&&rep.auto_excluded.count?'Đã tự loại '+rep.auto_excluded.count+' vùng không phải hội thoại. ':'')+finalRun.blocked_ids.length+' vùng chưa đọc được; duyệt trước khi dùng.';
-            }catch(e){alert(e.message);}};
+                var parkedCount=rep.parked?rep.parked.length:0;
+                retryFailed.enabled=parkedCount>0;
+                var parkedIds=[];
+                for(var pi=0;pi<parkedCount && pi<5;pi++)parkedIds.push(rep.parked[pi].group_id);
+                var head=rep.aborted?('Dừng: '+rep.abort_reason+'. ')
+                    :(parkedCount?('Chạy hết hàng đợi — CHƯA ĐỦ ('+rep.completed+'/'+rep.total+' nhóm). Nhóm lỗi: '+parkedIds.join(', ')+(parkedCount>5?'…':'')+'. Bấm "Thử lại nhóm lỗi". ')
+                    :('Dịch đủ '+rep.completed+'/'+rep.total+' nhóm. '));
+                note.text=head+(rep.auto_excluded&&rep.auto_excluded.count?'Đã tự loại '+rep.auto_excluded.count+' vùng không phải hội thoại. ':'')+finalRun.blocked_ids.length+' vùng chưa đọc được; duyệt trước khi dùng.';
+            }catch(e){alert(e.message);}}
+            runTranslation.onClick=function(){executeAutopilot(false);};
+            retryFailed.onClick=function(){executeAutopilot(true);};
             editOcr.onClick=function(){try{
                 var data=loadProject(),items=[];for(var p=0;p<data.pages.length;p++)for(var s=0;s<data.pages[p].segments.length;s++)items.push(data.pages[p].segments[s]);
                 if(!items.length)throw Error('Chưa index trang');var d=new Window('dialog','Kiểm tra và sửa OCR');d.orientation='column';d.alignChildren='fill';

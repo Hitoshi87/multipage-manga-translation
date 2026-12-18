@@ -16,4 +16,13 @@ button.primary{background:var(--accent);color:#fff}button:disabled{opacity:.46;c
 #pages label{display:flex;gap:4px;align-items:center;font-size:13px}
 #results{overflow-wrap:anywhere;max-height:270px;overflow:auto;padding-left:20px;font-size:13px}#results li{margin-bottom:8px}
 #message{grid-column:1/-1;margin:0;overflow-wrap:anywhere}
+.env{grid-column:1/-1;padding:12px 18px}
+.env summary{cursor:pointer;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.env-title{font-weight:700}#envSummary{font-size:13px;color:#4a6058}
+.env[data-ready="false"] #envSummary{color:#9a2b2b;font-weight:600}
+.env[data-ready="true"] #envSummary{color:#175740}
+#envIssues{margin:8px 0 0;padding-left:20px;font-size:13px;overflow-wrap:anywhere}
+.actions{flex-wrap:wrap}
+.target-badge{font-size:13px;color:#5a6e66;padding:4px 9px;border:1px dashed var(--border);border-radius:999px;background:#f7faf8;overflow-wrap:anywhere}
+.target-badge[data-loaded="true"]{color:#124231;border-style:solid;border-color:#9fc9b3;background:#eaf6ef;font-weight:600}
 @media(max-width:730px){main{grid-template-columns:1fr;padding:12px}header{padding:16px}}

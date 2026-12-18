@@ -355,7 +355,8 @@ def _dispatch_inner(request):
                 max_pages_per_call=request.get('max_pages_per_call'))
         if action == 'estimate':
             from .translation import autopilot
-            return autopilot.estimate(request['project'], request.get('run_id'))
+            return autopilot.estimate(request['project'], request.get('run_id'),
+                                      preset=request.get('preset'), profile_override=request.get('profile'))
         if action == 'auto_exclude':
             from .translation import triage
             return triage.auto_exclude(request['project'], dry_run=request.get('dry_run') is True)
@@ -432,8 +433,11 @@ def _dispatch_inner(request):
             preset_cfg = workflow_preset(request['preset'])
         if 'accel' not in request and preset_cfg.get('accel'):
             os.environ['MANGA_ACCEL'] = preset_cfg['accel']
-        return analyse(request["input"], request["out"], request.get("lang", "eng"),
-                       request.get("rtl", True), int(request.get("psm", 11)), request.get("cancel"),
+        lang = request.get("lang") if request.get("lang") is not None else preset_cfg.get("lang", "eng")
+        default_psm = preset_cfg.get("psm", 5 if lang == "jpn_vert" else 11) if "lang" not in request else (5 if lang == "jpn_vert" else 11)
+        psm = int(request["psm"]) if request.get("psm") is not None else int(default_psm)
+        return analyse(request["input"], request["out"], lang,
+                       request.get("rtl", True), psm, request.get("cancel"),
                        request.get('detector', preset_cfg.get('detector', 'opencv')),
                        request.get('layout', preset_cfg.get('layout', 'opencv')),
                        request.get('detail', preset_cfg.get('detail', 'standard')),
@@ -442,11 +446,14 @@ def _dispatch_inner(request):
         from .input_memory import inspect_inputs
         return {'items': inspect_inputs(request['paths'], int(request.get('requested_channels', 0)))}
     if operation == 'list_presets':
-        from .ui_capabilities import WORKFLOW_PRESETS
-        return {'presets': {k: dict(v) for k, v in WORKFLOW_PRESETS.items()}, 'default': 'balanced'}
+        from .ui_capabilities import ENTRYPOINT_DEFAULTS, WORKFLOW_PRESETS
+        return {'presets': {k: dict(v) for k, v in WORKFLOW_PRESETS.items()}, 'default': 'balanced',
+                'entrypoint_defaults': ENTRYPOINT_DEFAULTS}
     if operation == 'get_preset':
         from .ui_capabilities import workflow_preset
         return {'name': request['name'], 'preset': workflow_preset(request['name'])}
+    if operation == 'desktop_environment':
+        return desktop_environment(fonts=request.get('fonts'))
     if operation == 'list_engines':
         from .engines import list_engines
         return list_engines()
@@ -470,6 +477,75 @@ def _dispatch_inner(request):
     raise ValueError("Thao tác không được hỗ trợ: " + str(operation))
 
 
+def _norm_font_key(name):
+    text = re.sub(r'[^a-z0-9]', '', str(name or '').lower())
+    return re.sub(r'(?:mt|psmt|ps|regular|bold|italic)$', '', text) or text
+
+
+def desktop_environment(fonts=None):
+    """Fast local readiness report for the desktop exporter (Python, models, Photoshop, fonts)."""
+    from .engines import list_engines
+    info = doctor()
+    eng = list_engines()
+    missing = []
+    warnings = []
+    if not info.get('venv'):
+        missing.append('Python không chạy trong .venv của MMT')
+    bad_pkgs = [k for k, ok in (info.get('packages') or {}).items() if not ok]
+    if bad_pkgs:
+        missing.append('Thiếu thư viện Python: ' + ', '.join(bad_pkgs))
+    if not info.get('tesseract'):
+        missing.append('Chưa tìm thấy Tesseract OCR')
+    elif info.get('missing_languages'):
+        warnings.append('Tesseract thiếu gói ngôn ngữ: ' + ', '.join(info['missing_languages']))
+    engines = eng.get('engines') or []
+    ready_engines = [e for e in engines if e.get('ready')]
+    for e in engines:
+        if e.get('missing_models'):
+            warnings.append(f"Engine {e['id']} thiếu weights: " + ', '.join(e['missing_models']))
+    photoshop_apps = []
+    if sys.platform == 'darwin':
+        from .desktop_export import _photoshop_sort_key
+        cands = list(Path('/Applications').glob('Adobe Photoshop*/Adobe Photoshop*.app'))
+        cands += [p for p in Path('/Applications').glob('Adobe Photoshop*.app') if p not in cands]
+        photoshop_apps = [str(p) for p in sorted(cands, key=_photoshop_sort_key, reverse=True)]
+        if not photoshop_apps:
+            missing.append('Chưa tìm thấy Adobe Photoshop trong /Applications')
+    else:
+        missing.append('Cầu nối xuất Photoshop hiện chỉ hỗ trợ macOS')
+    missing_fonts = []
+    wanted = [str(f).strip() for f in (fonts or ()) if isinstance(f, str) and f.strip()]
+    if wanted:
+        font_dirs = [Path('/System/Library/Fonts'), Path('/Library/Fonts'), Path.home() / 'Library' / 'Fonts',
+                     Path('/usr/share/fonts'), Path.home() / '.local' / 'share' / 'fonts']
+        stems = set()
+        for fdir in font_dirs:
+            if not fdir.is_dir():
+                continue
+            try:
+                for item in fdir.rglob('*'):
+                    if item.suffix.lower() in ('.ttf', '.otf', '.ttc', '.dfont'):
+                        stems.add(_norm_font_key(item.stem))
+            except OSError:
+                continue
+        if stems:
+            for name in dict.fromkeys(wanted):
+                if _norm_font_key(name) not in stems:
+                    missing_fonts.append(name)
+            if missing_fonts:
+                warnings.append('Chưa thấy file font khớp tên (hãy kiểm tra trong Font Book/Photoshop): ' + ', '.join(missing_fonts))
+    return {
+        'ready': not missing,
+        'missing': missing,
+        'warnings': warnings,
+        'engines_ready': len(ready_engines),
+        'engines_total': len(engines),
+        'photoshop_apps': photoshop_apps,
+        'missing_fonts': missing_fonts,
+        'doctor': info,
+    }
+
+
 def natural_key(path):
     return [int(s) if s.isdigit() else s.casefold() for s in re.split(r"(\d+)", path.name)]
 
@@ -482,7 +558,7 @@ def main(argv=None):
                         help="Chế độ tăng tốc phần cứng: auto, cpu, coreml, cuda hoặc mps")
     sub = parser.add_subparsers(dest="command")
     from .model_registry import PROFILES
-    from .ui_capabilities import WORKFLOW_PRESETS
+    from .ui_capabilities import ENTRYPOINT_DEFAULTS, WORKFLOW_PRESETS
     sub.add_parser("presets", help="Hiển thị các workflow preset (fast/balanced/quality)")
     health = sub.add_parser("doctor")
     health.add_argument('--profile', choices=PROFILES)
@@ -498,15 +574,20 @@ def main(argv=None):
                            help="Áp dụng preset dịch (fast/balanced/quality) vào profile trước khi chạy")
     translate.add_argument("--max-attempts", type=int, default=3)
     translate.add_argument("--no-exclude", action="store_true", help="Không tự loại banner, tựa, bản quyền, chữ ngoài bubble")
-    translate.add_argument("--estimate-only", action="store_true")
+    translate.add_argument("--estimate-only", action="store_true",
+                           help="Chỉ ước tính trong bộ nhớ (không ghi thay đổi vào file project)")
+    translate.add_argument("--retry-parked", action="store_true",
+                           help="Thử lại các nhóm đã từng bị parked sau lỗi tạm thời")
     translate.add_argument("--no-shorten", action="store_true", help="Không tự rút gọn các dòng làm chữ bị bé")
     translate.add_argument("--no-cast", action="store_true", help="Không tự phân tích nhân vật và xưng hô trước khi dịch")
     scan = sub.add_parser("scan", help="Tiền xử lý độc lập; JSX nhập manifest.json")
     scan.add_argument("input", type=Path)
     scan.add_argument("--out", type=Path, required=True)
-    scan.add_argument("--lang", default="eng")
+    scan.add_argument("--lang", default=None,
+                      help="Ngôn ngữ OCR (mặc định jpn_vert khi dùng --preset; eng khi chạy không preset)")
     scan.add_argument("--order", choices=("rtl", "ltr"), default="rtl")
-    scan.add_argument("--psm", type=int, default=11)
+    scan.add_argument("--psm", type=int, default=None,
+                      help="Tesseract PSM (mặc định 5 cho jpn_vert, 11 cho ngôn ngữ khác)")
     scan.add_argument('--preset', choices=tuple(WORKFLOW_PRESETS), default=None,
                       help="Áp dụng preset quét (fast/balanced/quality)")
     scan.add_argument('--detector', choices=('opencv', 'ai'), default=None)
@@ -522,7 +603,8 @@ def main(argv=None):
         os.environ["MANGA_ACCEL"] = args.accel
     if args.command == "presets":
         import json
-        print(json.dumps({'presets': WORKFLOW_PRESETS, 'default': 'balanced'}, ensure_ascii=False, indent=2))
+        print(json.dumps({'presets': WORKFLOW_PRESETS, 'default': 'balanced',
+                          'entrypoint_defaults': ENTRYPOINT_DEFAULTS}, ensure_ascii=False, indent=2))
         return 0
     if args.command == "daemon":
         from .project_lock import project_lock
@@ -582,23 +664,55 @@ def main(argv=None):
                               'error': info['error']}, ensure_ascii=False), flush=True)
         # Automatic cast lookahead is disabled until facts can be retrieved
         # with a verified temporal boundary; --no-cast remains accepted.
-        with project_lock(args.project):
+        if args.estimate_only:
+            # Read-only: never touch or lock the project file, and simulate --preset in memory.
+            est = autopilot.estimate(args.project, preset=args.preset)
             if args.preset:
-                from .translation import service
+                print(f"[MMT] Ước tính tạm trong bộ nhớ cho preset={args.preset} (chưa lưu vào project).", file=sys.stderr, flush=True)
+            print(json.dumps(est, ensure_ascii=False, indent=2))
+            return 0
+        with project_lock(args.project):
+            from .translation import service
+            if args.preset:
                 from .ui_capabilities import apply_preset_to_profile
                 state = service.load(args.project)
                 base = state['profiles'][-1]['values'] if state.get('profiles') else None
                 service.save_profile(args.project, apply_preset_to_profile(args.preset, None, base_profile=base))
-            if args.estimate_only:
-                print(json.dumps(autopilot.estimate(args.project), ensure_ascii=False, indent=2))
-                return 0
+            cur_state = service.load(args.project)
+            prof_vals = cur_state['profiles'][-1]['values'] if cur_state.get('profiles') else {}
+            mem_vals = prof_vals.get('series_memory') if isinstance(prof_vals.get('series_memory'), dict) else {}
+            effective_cfg = {
+                'preset': args.preset or 'none',
+                'model': prof_vals.get('model'),
+                'vision_mode': prof_vals.get('vision_mode', 'off'),
+                'dialogue_review': bool(prof_vals.get('dialogue_review', False)),
+                'group_size': prof_vals.get('group_size'),
+                'context_segments': prof_vals.get('context_segments'),
+                'max_input_chars': prof_vals.get('max_input_chars'),
+                'temperature': prof_vals.get('temperature'),
+                'story_mode': mem_vals.get('story_mode', 'off'),
+                'context_qa': bool(mem_vals.get('context_qa', False)),
+                'retry_parked': bool(args.retry_parked),
+            }
+            print('[MMT] Cấu hình dịch thực tế: ' + ' | '.join(f'{k}={v}' for k, v in effective_cfg.items()),
+                  file=sys.stderr, flush=True)
             report = autopilot.autopilot(args.project, max_attempts=args.max_attempts,
-                                         auto_exclude=not args.no_exclude, progress=show)
-            if report['done'] and not args.no_shorten:
+                                         auto_exclude=not args.no_exclude,
+                                         retry_parked=args.retry_parked, progress=show)
+            report['effective_config'] = effective_cfg
+            if report['all_completed'] and not args.no_shorten:
                 from .translation import shorten
                 report['shorten'] = shorten.auto_shorten(args.project, report['run_id'])
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report['done'] else 3
+        if report['all_completed']:
+            return 0
+        if report['done'] and report['parked']:
+            ids = ', '.join(item['group_id'] for item in report['parked'][:10])
+            print(f"[MMT] Chạy hết hàng đợi nhưng CHƯA ĐỦ ({report['completed']}/{report['total']} nhóm). "
+                  f"Còn {len(report['parked'])} nhóm lỗi (parked): {ids}. Chạy lại với --retry-parked.",
+                  file=sys.stderr, flush=True)
+            return 4
+        return 3
     if args.command == "doctor":
         import json
         report = doctor()
@@ -647,11 +761,27 @@ def main(argv=None):
         preset_cfg = workflow_preset(args.preset) if args.preset else {}
         if not args.accel and preset_cfg.get('accel'):
             os.environ["MANGA_ACCEL"] = preset_cfg['accel']
+        lang = args.lang or preset_cfg.get('lang', 'eng')
+        if args.psm is not None:
+            psm = args.psm
+        elif args.lang is None and 'psm' in preset_cfg:
+            psm = int(preset_cfg['psm'])
+        else:
+            psm = 5 if lang == 'jpn_vert' else 11
         detector = args.detector or preset_cfg.get('detector', 'opencv')
         layout = args.layout or preset_cfg.get('layout', 'opencv')
         detail = args.detail or preset_cfg.get('detail', 'standard')
+        accel = os.environ.get('MANGA_ACCEL', 'auto')
+        engine_hint = preset_cfg.get('engine', 'baseline')
         if not args.input.exists():
             parser.error("Đầu vào không tồn tại")
+        print(f"[MMT] Cấu hình quét thực tế: preset={args.preset or 'none'} | lang={lang} | psm={psm} | "
+              f"order={args.order} | detector={detector} | layout={layout} | detail={detail} | "
+              f"accel={accel} | clean_engine={engine_hint}", flush=True)
+        if not args.preset and (args.lang is None or args.detector is None):
+            print("[MMT] Lưu ý: chưa chọn --preset nên đang chạy mặc định nhẹ (opencv/standard/eng). "
+                  "Với manga Nhật, thêm --preset balanced (hoặc --lang jpn_vert --psm 5).",
+                  file=sys.stderr, flush=True)
         supported = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"}
         sources = sorted((p for p in args.input.iterdir() if p.suffix.lower() in supported and not re.search(r'_(clean|typeset)(?:_\d+)?\.[^.]+$',p.name,re.I)), key=natural_key) if args.input.is_dir() else [args.input]
         if not sources:
@@ -666,7 +796,7 @@ def main(argv=None):
         for index, source in enumerate(sources, 1):
             try:
                 target = run / f"{index:03d}_{source.stem}"
-                result = analyse(source, target, args.lang, args.order == "rtl", args.psm,
+                result = analyse(source, target, lang, args.order == "rtl", psm,
                                  detector=detector, layout=layout, detail=detail)
                 if translations:
                     number = re.search(r'(\d+)$', source.stem)

@@ -43,6 +43,10 @@ fn lease(folder: &Path) -> Result<Option<File>, String> {
 
 impl Jobs {
     pub fn start(&self, base: &Path, config: Value) -> Result<String, String> {
+        self.start_at(base, config, &mmt_worker::root())
+    }
+
+    pub fn start_at(&self, base: &Path, config: Value, root: &Path) -> Result<String, String> {
         fs::create_dir_all(base).map_err(|e| e.to_string())?;
         let folder = tempfile::Builder::new()
             .prefix("export")
@@ -55,16 +59,20 @@ impl Jobs {
             .to_string_lossy()
             .into_owned();
         fs::write(folder.path().join("job.json"), config.to_string()).map_err(|e| e.to_string())?;
-        self.launch(folder.path(), &name)?;
+        self.launch(folder.path(), &name, root)?;
         let _persisted_path = folder.keep();
         Ok(name)
     }
 
     pub fn resume(&self, base: &Path, id: &str) -> Result<(), String> {
-        self.launch(&path(base, id)?, id)
+        self.resume_at(base, id, &mmt_worker::root())
     }
 
-    fn launch(&self, folder: &Path, id: &str) -> Result<(), String> {
+    pub fn resume_at(&self, base: &Path, id: &str, root: &Path) -> Result<(), String> {
+        self.launch(&path(base, id)?, id, root)
+    }
+
+    fn launch(&self, folder: &Path, id: &str, root: &Path) -> Result<(), String> {
         let mut slot = self.0.lock().map_err(|e| e.to_string())?;
         if let Some((_, child)) = slot.as_mut() {
             if child.try_wait().map_err(|e| e.to_string())?.is_none() {
@@ -80,7 +88,7 @@ impl Jobs {
         let log = File::create(folder.join("worker.log")).map_err(|e| e.to_string())?;
         let stderr = log.try_clone().map_err(|e| e.to_string())?;
         drop(lock);
-        let child = mmt_worker::python()
+        let child = mmt_worker::python_at(root)
             .args(["-m", "manga_ai.desktop_export"])
             .arg(folder.join("job.json"))
             .stdin(Stdio::null())

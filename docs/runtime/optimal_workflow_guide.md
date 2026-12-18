@@ -1,6 +1,8 @@
 # Hướng dẫn sử dụng tối ưu & khai thác tối đa sức mạnh MMT (V7)
 
-Tài liệu này tổng hợp **cấu hình mạnh nhất, quy trình chuẩn cho cả tập dài (180–220 trang) và khuôn mẫu văn phong dịch thuật** giúp Multipage Manga Translation (MMT V7) đạt đồng thời 4 mục tiêu: **nhận diện bóng sạch nhất, tự động clean ~96% bóng thoại, dàn chữ dáng kim cương/oval ôm khít bóng và bản dịch tiếng Việt tự nhiên như dịch giả lâu năm**.
+Tài liệu này tổng hợp **cấu hình đề xuất, quy trình chuẩn cho tập dài (180–220 trang) và khuôn mẫu văn phong dịch thuật** cho Multipage Manga Translation (MMT V7) hướng tới 4 mục tiêu: **nhận diện bóng sạch, giảm bóng phải clean tay, dàn chữ dáng kim cương/oval ôm khít bóng và bản dịch tiếng Việt tự nhiên**.
+
+> **Lưu ý phạm vi kiểm chứng:** Các mốc thời gian/tỷ lệ dưới đây là **kết quả tham khảo từ các phép đo cục bộ** (xem thêm `docs/implementation/P7_BENCHMARK_REPORT.md`), **chưa** phải benchmark xác nhận trọn gói từ ảnh gốc tới bản biên tập cuối trên toàn bộ một tập. Trước khi phân phối bản cài kèm model ra bên ngoài (ngoài mục đích nội bộ), cần xử lý mục giấy phép `balloon.onnx` trong `docs/implementation/LICENSE_RESOLUTION_REPORT.md`.
 
 ---
 
@@ -31,22 +33,24 @@ bash setup_macos.command --install
 
 ## 2. Chọn cấu hình "Điểm ngọt" (Sweet Spot) mạnh & hiệu quả nhất
 
-MMT V7 cung cấp 3 Preset nhanh (**Nhanh**, **Cân bằng**, **Chất lượng tối đa**) ở tab **1. Nguồn & nhận diện**, hoặc chọn trực tiếp ở tab **Tự động (khuyên dùng)**.
+MMT V7 cung cấp 3 Preset nhanh (**`fast` — Nhanh**, **`balanced` — Cân bằng**, **`quality` — Chất lượng tối đa**) ở tab **1. Nguồn & nhận diện**, hoặc qua CLI (`--preset`). Mặc định khuyến nghị là **`balanced`** (với manga Nhật dọc `jpn_vert`, `psm=5`).
 
-Dựa trên kết quả benchmark thực tế trên manga dài kỳ (*The Chef* Vol 35, trang `3000×4320`), dưới đây là cách chọn cấu hình tối ưu theo từng nhu cầu:
+- **Lối vào CLI `scan` không truyền `--preset`:** giữ mặc định nhẹ không cần tải weights AI (`opencv` / `standard` / `eng` / `psm=11`). Với manga Nhật, luôn truyền `--preset balanced` (hoặc `--lang jpn_vert --psm 5`). Trước khi chạy, CLI luôn in cấu hình thực tế sẽ dùng.
+- **Lối vào `Photoshop_Typeset.jsx`:** mở ở chế độ `Tùy chỉnh` (giữ nguyên profile đã lưu); chọn `Preset:` để áp đồng bộ detector/detail/layout/engine/accel và các khóa dịch thuật (nếu thiếu model của engine `1107` hoặc `HighRes`, UI tự giữ fallback và ghi rõ thông báo).
 
-| Thành phần | Cấu hình Khuyên dùng số 1 (Sản xuất chuẩn) | Cấu hình Tối đa cho trang nền cực khó | Ghi chú kỹ thuật |
-| :--- | :--- | :--- | :--- |
-| **Mức quét (`Detail`)** | **`Koharu HighRes 1920`** | **`Koharu HighRes 1920`** | Bắt trọn chữ nhỏ, loại bỏ bóng ma trên mặt nhân vật và sinh `room_shape` sạch cho dàn chữ kim cương. |
-| **OCR** | **`jpn_vert` + Baberu OCR** | **`jpn_vert` + Baberu OCR + Visual OCR** | Tự định tuyến các bóng khó (tên riêng, số, furigana mờ) qua Vision theo `max_token_cost`. |
-| **Engine xoá chữ (`Clean`)** | **`1107-shadow-0.5`** | **`art-draft-0.1`** | `1107` tự động clean sạch **~96% bóng thoại**, giảm gần **60%** bóng phải sửa tay so với `Baseline` mà không mạo hiểm xóa lẹm nét vẽ mặt/tóc. Chỉ bật `Art Draft` khi truyện có rất nhiều chữ đè trực tiếp lên screentone phức tạp. |
-| **Chế độ ảnh gửi Dịch** | **`target_crop` (Preset Cân bằng)** hoặc **`page` (Chất lượng)** | **`page` (Ảnh cả trang)** | `target_crop` tiết kiệm 50–60% token ảnh mà vẫn đọc chuẩn vùng khó; `page` giúp model nhìn toàn cảnh hành động nhân vật trên trang để chia vai chuẩn nhất. |
-| **Kiểm tra sau dịch** | **Bật `dialogue_review`** | **Bật `dialogue_review` + `Context QA` + `Story RAG`** | Gọi thêm 1 lượt biên tập ngữ cảnh sau mỗi nhóm để sửa xưng hô, giọng điệu và nghĩa lệch. |
-| **Tốc độ & RAM (Mac M-series)** | **~22–23 giây/trang** (cả tập 185 trang ~70 phút) | **~25–28 giây/trang** | Nhanh gấp **~1,85×** so với V6, đỉnh RAM Photoshop < 1,5 GiB nhờ cơ chế tự recycle theo lô. |
+| Preset / Thành phần | `fast` (Nhanh) | `balanced` (Cân bằng — khuyên dùng) | `quality` (Chất lượng tối đa) | Ghi chú kỹ thuật |
+| :--- | :--- | :--- | :--- | :--- |
+| **OCR & PSM** | `jpn_vert` (`psm=5`) | `jpn_vert` (`psm=5`) | `jpn_vert` (`psm=5`) | Trong luồng dịch tự động có thêm Baberu OCR + định tuyến Visual OCR theo `max_token_cost`. |
+| **Detector / Layout / Detail** | `ai` / `koharu` / `standard` | `ai` / `koharu` / `koharu_highres` | `ai` / `koharu` / `koharu_highres` | `koharu_highres` (1920) bắt chữ nhỏ, lọc bóng ma trên mặt và sinh `room_shape` sạch cho dàn chữ kim cương. |
+| **Engine xoá chữ (`Clean`)** | `baseline` | **`1107`** (`1107-shadow-0.5`) | **`art_draft`** (`art-draft-0.1`) | `1107` cần `animeheadsv3.onnx` (`download-models --profile 1107` hoặc `all`); cân bằng giữa tỷ lệ tự clean và an toàn nét vẽ. `art_draft` dùng khi nhiều chữ đè lên screentone phức tạp (nháp cần rà ảnh sau clean). |
+| **Chế độ ảnh gửi Dịch** | `off` | `target_crop` | `page` | `target_crop` gửi ảnh crop cận vùng thoại; `page` gửi cả trang để nhìn toàn cảnh hành động/vai. |
+| **Cỡ nhóm / Ngữ cảnh / Max chars** | `25` / `6` / `24000` | `20` / `8` / `36000` | `15` / `12` / `48000` | Dùng `translate --preset <tên> --estimate-only` để mô phỏng tạm trong bộ nhớ mà không sửa file project. |
+| **Kiểm tra sau dịch & RAG** | Tắt | Bật `dialogue_review` | Bật `dialogue_review` + `context_qa` + `story_mode=semantic` | `dialogue_review` gọi thêm 1 lượt biên tập ngữ cảnh sau mỗi nhóm. |
+| **Tốc độ & RAM (tham khảo Mac M-series)** | Nhanh nhất | Phụ thuộc ảnh/máy *(đỉnh RAM Photoshop thấp nhờ recycle theo lô)* | Chậm hơn do ảnh `page` & `art_draft` | Trên phép thử P7, một đoạn chuyển cửa sổ giảm từ `26,37s → 24,01s` (API phát lại). Hãy tự đo thời gian thực và số phút sửa tay/trang trên 20–30 trang mẫu của bộ truyện bạn đang làm. |
 
 ---
 
-## 3. Bí quyết thiết lập "Văn phong / Xưng hô" để dịch như dịch giả thật (9.5/10)
+## 3. Bí quyết thiết lập "Văn phong / Xưng hô" cho bản dịch tự nhiên
 
 Chất lượng bản dịch phụ thuộc rất lớn vào hồ sơ bộ truyện. Trước khi dịch tập đầu tiên của một bộ, tại tab **Tự động**, nhập đúng **`Tên bộ truyện`** (giữ y hệt tên này cho mọi tập sau), bấm **`Văn phong / xưng hô`** và điền theo khuôn mẫu thực chiến dưới đây:
 
