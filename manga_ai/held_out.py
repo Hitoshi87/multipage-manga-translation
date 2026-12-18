@@ -2,9 +2,11 @@
 from pathlib import Path
 import hashlib
 import json
+import unicodedata
 
 DEFAULT_EVAL_PAGES_PATH = Path(__file__).resolve().parents[1] / 'tools/eval_pages.json'
 SPLIT_SHA256 = 'b064fc44d8f80d23ad98a0fbd553fdeb7eef88105dead95e8304dcd82f8fdfbf'
+_DEFAULT_SPLIT_SERIES = frozenset({'ザ・シェフ', 'the chef', 'ザ・シェフ (the chef)'})
 
 
 def _unique_keys(pairs):
@@ -43,9 +45,17 @@ def load_held_out_pages(path=None):
     return pages
 
 
-def protected_pages(extra=None, path=None):
-    result = load_held_out_pages()
-    if path is not None and Path(path).resolve() != DEFAULT_EVAL_PAGES_PATH.resolve():
+def protected_pages(extra=None, path=None, *, series=None):
+    # The frozen default eval_pages.json belongs to The Chef; skip it when the
+    # caller explicitly identifies a different series so other manga volumes
+    # (e.g. Vol 31-33) are not inadvertently blocked.
+    if series is not None:
+        norm = unicodedata.normalize('NFKC', str(series)).casefold().strip()
+        use_default = not norm or norm in _DEFAULT_SPLIT_SERIES
+    else:
+        use_default = True
+    result = load_held_out_pages() if use_default else {}
+    if path is not None and (not use_default or Path(path).resolve() != DEFAULT_EVAL_PAGES_PATH.resolve()):
         additional = load_held_out_pages(path)
         for volume, pages in additional.items():
             result.setdefault(volume, set()).update(pages)

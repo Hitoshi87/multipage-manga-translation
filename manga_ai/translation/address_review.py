@@ -119,11 +119,17 @@ def prepare(project, run_id, profile=None, rules=None, group_size=40):
                 break
             trial = chosen + [item]
             # Include both neighbours: hindsight is useful in a finished volume.
-            context = segments[max(0, offset - 12):offset] + segments[offset + len(trial):offset + len(trial) + 12]
-            group = {'ids': [r['id'] for r in trial], 'context': [r['id'] for r in context],
+            before = segments[max(0, offset - 12):offset]
+            after = segments[offset + len(trial):offset + len(trial) + 12]
+            group = {'ids': [r['id'] for r in trial], 'context': [r['id'] for r in before + after],
                      'status': 'pending', 'changes': [], 'attempts': []}
-            while context and len(SYSTEM) + len(json.dumps(_payload(audit, group), ensure_ascii=False)) > values['max_input_chars']:
-                context.pop(); group['context'] = [r['id'] for r in context]
+            while (before or after) and len(SYSTEM) + len(json.dumps(_payload(audit, group), ensure_ascii=False)) > values['max_input_chars']:
+                # Drop whichever neighbour is farthest from the target span.
+                if len(before) > len(after):
+                    before.pop(0)
+                else:
+                    after.pop()
+                group['context'] = [r['id'] for r in before + after]
             if len(SYSTEM) + len(json.dumps(_payload(audit, group), ensure_ascii=False)) > values['max_input_chars']:
                 if not chosen:
                     raise ValueError('Một câu hoặc bộ quy tắc vượt giới hạn đầu vào API')
@@ -163,7 +169,8 @@ def status(project):
 
 
 def _validate(raw, audit, group):
-    obj = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip()))
+    from .transport_ids import extract_json_text
+    obj = json.loads(extract_json_text(raw))
     if not isinstance(obj, dict) or set(obj) != {'changes'} or not isinstance(obj['changes'], list):
         raise ValueError('API trả sai cấu trúc changes')
     sources = {s['id']: s for s in audit['segments']}
@@ -183,7 +190,8 @@ def _validate(raw, audit, group):
             if Counter(PLACEHOLDER.findall(source['vi'])) != Counter(PLACEHOLDER.findall(item['vi'])):
                 raise ValueError('Đề xuất làm mất placeholder bản dịch')
             validate_response(json.dumps({'translations': [{'id': item['id'], 'vi': item['vi'], 'flags': []}]}),
-                              [{'id': item['id'], 'jp': source['jp']}])
+                              [{'id': item['id'], 'jp': source['jp']}],
+                              check_honorifics=audit['profile'].get('strip_honorifics', True))
             # Formatting instructions are not dialogue. Do not bulk-apply an
             # API suggestion such as *sound effect* into a Photoshop text layer.
             if set(re.findall(r'[*_`#]', item['vi'])) - set(re.findall(r'[*_`#]', source['vi'])):
@@ -211,8 +219,22 @@ def step(project, cancel=None):
     payload = _payload(audit, group)
     if plan:
         payload['image_context'] = public_plan(plan)
-    if len(SYSTEM) + len(json.dumps(payload, ensure_ascii=False)) > audit['profile']['max_input_chars']:
+    limit = int(audit['profile']['max_input_chars'])
+    if len(SYSTEM) + len(json.dumps(payload, ensure_ascii=False)) > limit:
         raise ValueError('Nhóm kèm thông tin ảnh vượt giới hạn đầu vào; giảm kích thước nhóm')
+    ledger = []
+    for prev in audit['groups']:
+        if prev is group or prev.get('status') != 'completed':
+            continue
+        for c in prev.get('changes', []):
+            if c.get('vi') is not None and c.get('decision') != 'rejected' and c.get('confidence') in ('high', 'medium'):
+                ledger.append({'id': c['id'], 'before': c['before'], 'vi': c['vi'], 'reason': c['reason'][:160]})
+    if ledger:
+        tail = ledger[-24:]
+        while tail and len(SYSTEM) + len(json.dumps({**payload, 'prior_address_changes': tail}, ensure_ascii=False)) > limit:
+            tail = tail[1:]
+        if tail:
+            payload['prior_address_changes'] = tail
     meta = {}
     try:
         raw, meta = service.call_provider({**audit['profile'], 'retries': 0, '_vision_images': image_parts(plan)}, SYSTEM, payload)

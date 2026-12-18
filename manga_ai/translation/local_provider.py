@@ -8,7 +8,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError
+from .providers import API_DEADLINE_SECONDS, ProviderJSONError, ProviderResponseError, ProviderTimeoutError, _STOP_FINISH_REASONS, models_match
 
 
 MAX_RESPONSE = 8 * 1024 * 1024
@@ -150,6 +150,10 @@ def complete(profile, system, payload):
     model = profile['model']
     if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9_.:/@-]{1,160}', model):
         raise ValueError('Invalid local model identifier')
+    mapping = None
+    if profile.get('_compact_target_ids') or (isinstance(payload, dict) and 'output_ids' in payload):
+        from .transport_ids import compact
+        payload, mapping = compact(payload)
     content = json.dumps(payload, ensure_ascii=False)
     if len(system) + len(content) > int(profile.get('max_input_chars', 24000)):
         raise ValueError('Local model input exceeds profile character budget')
@@ -157,6 +161,8 @@ def complete(profile, system, payload):
     body = {'model': model, 'messages': [{'role': 'system', 'content': system},
                                          {'role': 'user', 'content': content}],
             'max_tokens': int(profile['max_tokens']), 'stream': streaming}
+    if profile.get('temperature') is not None:
+        body['temperature'] = float(profile['temperature'])
     if profile.get('json_mode'):
         body['response_format'] = {'type': 'json_object'}
     if streaming:
@@ -176,7 +182,7 @@ def complete(profile, system, payload):
     output, result, finish = _request(profile, 'chat/completions',
                                       body=json.dumps(body, ensure_ascii=False).encode(), consume=read)
     returned = result.get('model')
-    if returned != model:
+    if not returned or not models_match(model, returned):
         raise ProviderJSONError('Local model response does not identify the requested model')
     usage = result.get('usage')
     if isinstance(usage, dict):
@@ -185,6 +191,12 @@ def complete(profile, system, payload):
                  and type(value) is int and value >= 0}
     meta = {'backend': 'local_openai_compatible', 'model_returned': returned, 'usage': usage if isinstance(usage, dict) else None,
             'latency_ms': round((time.monotonic() - started) * 1000), 'finish_reason': finish}
-    if finish != 'stop' or not isinstance(output, str) or not output.strip():
+    if finish not in _STOP_FINISH_REASONS or not isinstance(output, str) or not output.strip():
         raise ProviderResponseError('Local model returned an incomplete translation', meta)
+    if mapping is not None:
+        from .transport_ids import restore
+        try:
+            output = restore(output, mapping)
+        except ValueError as exc:
+            raise ProviderJSONError(str(exc)) from exc
     return output, meta

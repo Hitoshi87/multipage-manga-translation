@@ -180,7 +180,8 @@ def _context(project, state, profile, page, segments):
     settings = profile.get('series_memory')
     if not settings:
         return {}, {}, {}
-    current = {s['id']: s for p in state['pages'] for s in p['segments']}
+    ordered_pages = sorted(state['pages'], key=lambda p: p.get('ordinal', 0))
+    current = {s['id']: s for p in ordered_pages for s in p['segments']}
     snapshot = series_context.snapshot(project, {**settings, 'context_qa': True},
                                        {'targets': segments}, current, service.load)
     if snapshot is None:
@@ -252,7 +253,8 @@ def _inputs(state, run_id, segment_id):
     if (profile['provider_kind'] != 'openai_compatible' or url.scheme != 'https'
             or not url.hostname or url.username is not None or url.password is not None or url.query or url.fragment):
         raise ValueError('Visual QA cần profile API HTTPS hỗ trợ ảnh.')
-    all_segments = [s for p in state['pages'] for s in p['segments']]
+    ordered_pages = sorted(state['pages'], key=lambda p: p.get('ordinal', 0))
+    all_segments = [s for p in ordered_pages for s in p['segments']]
     sources = {s['id']: s for s in all_segments}
     if len(sources) != len(all_segments) or segment_id not in sources:
         raise ValueError('Nguồn thiếu hoặc trùng ID.')
@@ -281,13 +283,14 @@ def review(request):
     project = Path(request['project']).resolve()
     state = service.load(project)
     profile, page, segments, rows = _inputs(state, request['run_id'], request['segment_id'])
+    ordered_pages = sorted(state['pages'], key=lambda p: p.get('ordinal', 0))
     following_by_id = {}
-    for index, source_page in enumerate(state['pages']):
+    for index, source_page in enumerate(ordered_pages):
         if source_page['page_id'] != page['page_id']:
             continue
         chain = list(source_page['segments'])
-        if index+1 < len(state['pages']):
-            other = state['pages'][index+1]
+        if index+1 < len(ordered_pages):
+            other = ordered_pages[index+1]
             if other.get('ordinal', -2) == source_page.get('ordinal', -1)+1:
                 chain.extend(other['segments'][:3])
         following_by_id = {s['id']: chain[i+1:i+4] for i,s in enumerate(source_page['segments'])}
@@ -396,9 +399,10 @@ def review(request):
             if new_flags - previous_flags:
                 warnings.append('Đề xuất có thể xung đột với dữ kiện đã duyệt.')
             for fact in all_facts:
+                cue = fact.get('subject', '') if fact['kind'] in ('term', 'glossary') else fact.get('object', '')
                 if (fact['kind'] in ('character', 'alias', 'term', 'glossary') and sid in fact['target_ids']
-                        and term_matches(fact.get('object', ''), fact['value'], segment['jp'], draft)
-                        and not term_matches(fact.get('object', ''), fact['value'], segment['jp'], fix)):
+                        and term_matches(cue, fact['value'], segment['jp'], draft)
+                        and not term_matches(cue, fact['value'], segment['jp'], fix)):
                     warnings.append('Đề xuất bỏ tên hoặc thuật ngữ đã duyệt.')
                     break
         info['issues'].append(dict(issue, segment_id=sid, region_id=segment['region_id'],

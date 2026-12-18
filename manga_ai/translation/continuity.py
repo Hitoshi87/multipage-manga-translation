@@ -257,7 +257,12 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     check = lambda: cancel and Path(cancel).exists()
     if check():
         raise ValueError('Đã hủy')
-    review_system = system + '\n\n' + (INTEGRATED_REVIEW if integrated else REVIEW_INSTRUCTION)
+    from .prompts import LEDGER_OUTPUT
+    clean_system = system.replace('\n\n' + LEDGER_OUTPUT, '').replace(LEDGER_OUTPUT, '')
+    marker = '\n\nFor each translation you may additionally include source_evidence:'
+    if marker in clean_system:
+        clean_system = clean_system.split(marker, 1)[0]
+    review_system = clean_system.strip() + '\n\n' + (INTEGRATED_REVIEW if integrated else REVIEW_INSTRUCTION)
     review_payload = {**payload, 'draft_translations': [{'id': r['id'], 'vi': r['vi'], 'flags': list(r['flags'])} for r in rows]}
     meaning_checks = []
     focus = set()
@@ -277,6 +282,7 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
             codes = [warning] if warning else []
             if enhanced:
                 codes.extend(context_warnings(target, row['vi'], payload.get('series_memory', {}).get('facts', []),
+                                              checks=cues.get(target['id'], ()),
                                               enhanced=context_qa_version >= 3))
                 codes.extend(cues.get(target['id'], []))
                 if target['id'] in sent:
@@ -298,7 +304,7 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
                     if context_qa_version >= 11:
                         from . import turn_review
                         codes.extend(turn_review.warnings(sent[target['id']], row['vi']))
-            for code in codes:
+            for code in dict.fromkeys(codes):
                 meaning_checks.append({'id': target['id'], 'check': SEMANTIC_REVIEW_CHECKS[code]})
                 if enhanced and context_qa_version >= 2:
                     focus.add(code)
@@ -341,6 +347,12 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
             review_payload.pop(field, None)
     if not fits():
         review_payload.pop('causal_ledger', None)
+    if rules and not fits():
+        # Drop supplementary review guidance before cutting story/series memory or images.
+        review_system = base_review_system
+        rules = []
+        omitted.append({'item': 'review_focus', 'target_ids': list(dict.fromkeys(c['id'] for c in meaning_checks)),
+                        'reason': 'review_budget'})
     if not fits():
         review_profile, review_payload = _compact_review(review_profile, review_payload)
     while priorities and review_payload.get('context_only') and not fits():
@@ -363,12 +375,6 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
                     del review_payload['series_memory']
     while review_payload.get('context_only') and not fits():
         _drop_context_item(review_payload, 'context_only', priorities)
-    if rules and not fits():
-        # Keep per-target meaning checks ahead of the supplementary guidance.
-        review_system = base_review_system
-        rules = []
-        omitted.append({'item': 'review_focus', 'target_ids': list(dict.fromkeys(c['id'] for c in meaning_checks)),
-                        'reason': 'review_budget'})
     if enhanced:
         while review_payload.get('meaning_checks') and not fits():
             removed = review_payload['meaning_checks'].pop()

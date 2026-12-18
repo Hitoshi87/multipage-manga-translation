@@ -128,12 +128,12 @@ def save(path, obj):
     write_json(path, obj)
 
 
-SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_terms', 'style_examples'})
+SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_terms', 'style_examples', 'address_policy'})
 
 
 def save_profile(path, profile):
     allowed = ('series_name', 'general_prompt', 'style_prompt', 'style_examples', 'localization_policy', 'glossary',
-               'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'key_env', 'group_size',
+               'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'temperature', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
                'address_policy', 'dialogue_review', 'scene_context', 'forbidden_terms', 'series_memory', 'local_stream', 'local_base_url', 'local_model', 'allow_cloud_fallback')
@@ -208,6 +208,10 @@ def save_profile(path, profile):
         raise ValueError('Giới hạn API hoặc nhóm không hợp lệ')
     if defaults['thinking'] not in ('default', 'disabled', 'enabled', 'adaptive', 'adaptive_max') or type(defaults['json_mode']) is not bool:
         raise ValueError('Capability API không hợp lệ')
+    if 'temperature' in defaults:
+        temp = defaults['temperature']
+        if temp is not None and (type(temp) not in (int, float) or not 0.0 <= float(temp) <= 2.0):
+            raise ValueError('Nhiệt độ temperature cần từ 0 đến 2 hoặc null')
     if type(defaults['auto_accept']) is not bool:
         raise ValueError('Cấu hình tự chấp nhận không hợp lệ')
     if 'strip_honorifics' in defaults and type(defaults['strip_honorifics']) is not bool:
@@ -1223,6 +1227,8 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
         from .continuity import turn_checks
         cues = turn_checks(payload, positions)
     sent = {s['id']: s for s in (payload or {}).get('segments', [])}
+    sent_all = {s['id']: s for s in (payload or {}).get('context_only', [])}
+    sent_all.update(sent)
     v3 = enhanced and run.get('context_qa_version', 1) >= 3
     if v3:
         from .qa import duplicate_regions
@@ -1230,7 +1236,9 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
 
     def speaker_id(sid):
         if enhanced:
-            return sent.get(sid, {}).get('speaker', {}).get('id')
+            found = sent_all.get(sid, {}).get('speaker', {}).get('id')
+            if found:
+                return found
         return _confirmed(sources[sid], 'speaker')
 
     terms = profile.get('forbidden_terms', [])
@@ -1356,8 +1364,19 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
     payload=payload_for_group({**group, 'context': visible})
     mode=profile.get('vision_mode','off')
     plan = None
+    limit = int(profile.get('max_input_chars', 24000))
+    use_compact_budget = bool(run.get('compact_fact_budget') and run.get('context_qa_version') in (10, 11) and mode == 'off')
     def fits(candidate):
-        return len(run['compiled_system'])+len(json.dumps(candidate,ensure_ascii=False)) <= int(profile.get('max_input_chars',24000))
+        if len(run['compiled_system'])+len(json.dumps(candidate,ensure_ascii=False)) <= limit:
+            return True
+        if use_compact_budget:
+            try:
+                from .transport_ids import compact
+                compacted, _ = compact(candidate)
+                return len(run['compiled_system'])+len(json.dumps(compacted,ensure_ascii=False)) <= limit
+            except ValueError:
+                return False
+        return False
 
     if not fits(payload):
         raise ValueError('Payload dịch vượt giới hạn ký tự; giảm độ dài profile hoặc kích thước nhóm')
@@ -1379,6 +1398,9 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
             for segment in payload['segments']:
                 for field, identity in memory['roles'][segment['id']].items():
                     segment[field] = {'status': 'confirmed', 'id': identity}
+            for ctx in payload.get('context_only', []):
+                for field, identity in (memory['roles'].get(ctx['id']) or {}).items():
+                    ctx[field] = {'status': 'confirmed', 'id': identity}
             series_context.add_context(payload, memory['facts'], fits, prioritize=True, compact_ids=compact_ids)
     # Older projects retain their compiled prompt while gaining the request
     # instructions for the new optional output and image annotations.
@@ -1410,9 +1432,8 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
         if switches:
             from . import turn_review
             turn_review.attach(payload, fits)
-    # Reserve approved story evidence before optional past drafts in scene mode.
-    if scene:
-        story_inspection = add_story()
+    # Reserve approved series memory and story evidence before optional past drafts.
+    story_inspection = add_story()
     readings=prior_readings(state,run,group)
     if readings:
         trial_payload={**payload,'prior_readings':readings}
@@ -1456,8 +1477,6 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
             if fits(trial):
                 selected=[item]+selected
         if selected:payload['dialogue_memory']=selected
-    if not scene:
-        story_inspection = add_story()
     if run.get('context_qa_version', 1) >= 3 and 'series_memory' in payload:
         guidance = ('Resolve each turn by its own speaker → addressee and target_ids. '
                     'Track who acts, who receives the action and who is merely mentioned. '
@@ -1497,7 +1516,8 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
                 if fits({**payload, 'segments': linked}):
                     payload['segments'] = linked
                 if run.get('context_qa_version', 1) >= 6:
-                    turn_context.attach(payload, fits, check_names=run['context_qa_version'] >= 7)
+                    turn_context.attach(payload, fits, check_names=run['context_qa_version'] >= 7,
+                                        allow_unverified=bool((memory_settings or {}).get('allow_unverified_context', False)))
                 if run['context_qa_version'] >= 8:
                     from . import verified_terms
                     verified_terms.attach(payload, fits)
@@ -1834,6 +1854,8 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False):
         group['attempts'].append(attempt)
         if rereview_only and review_meta['status'] != 'completed':
             save(path, latest)
+            if review_meta['status'] == 'failed':
+                raise ValueError(review_meta.get('error') or 'Rà lại nhóm thất bại')
             return envelope('translation', 'review_required', group, job_id=run_id)
         for row in rows:
             if row['id'] not in repaired_rows:
@@ -1944,8 +1966,9 @@ def review_group(path, run_id, group_id, cancel=None):
         raise ValueError('Nhóm QA vượt giới hạn ký tự đầu vào; chia nhóm hoặc tăng giới hạn')
     meta=None
     try:
+        from .transport_ids import extract_json_text
         raw,meta=call_provider(profile,system,payload)
-        try: result=json.loads(raw)
+        try: result=json.loads(extract_json_text(raw))
         except (TypeError,ValueError) as exc: raise ValueError('QA trả JSON không hợp lệ') from exc
         if not isinstance(result,dict) or set(result)!={'issues'} or not isinstance(result['issues'],list):
             raise ValueError('Schema QA không hợp lệ')
@@ -2111,6 +2134,8 @@ def accept(path, run_id, edits):
     run=next(r for r in state['runs'] if r['id']==run_id)
     if state['profiles'][-1]['revision'] != run['profile_revision']:
         raise ValueError('Profile đã thay đổi; cần tạo lượt dịch mới')
+    run_profile=next((p['values'] for p in state['profiles'] if p['revision']==run['profile_revision']), {})
+    check_hon=run_profile.get('strip_honorifics', True)
     current={s['id']:s for p in state['pages'] for s in p['segments']}
     rows={v['id']:v for g in run['groups'] for v in g['results']}
     owners={v['id']:g for g in run['groups'] for v in g['results']}
@@ -2125,7 +2150,7 @@ def accept(path, run_id, edits):
         if score is not None and (type(score) is not int or not 1 <= score <= 5):
             raise ValueError('Điểm chất lượng cần từ 1 đến 5')
         flags = [flag for flag in row['flags'] if flag != 'no_dialogue']
-        validate_response(json.dumps({'translations':[{'id':row['id'],'vi':text,'flags':flags}]}),[{'id':row['id'],'jp':segment['jp']}])
+        validate_response(json.dumps({'translations':[{'id':row['id'],'vi':text,'flags':flags}]}),[{'id':row['id'],'jp':segment['jp']}],check_honorifics=check_hon)
         row.setdefault('history',[]).append({'text':row['semantic_translation'],'status':row['status'],'at':now()})
         row.update(semantic_translation=text,flags=flags,status='human_approved',approved_at=now())
         row.pop('lettering_translation',None);row.pop('lettering_status',None)
@@ -2140,13 +2165,15 @@ def approve_lettering(path, run_id, segment_id, text):
     state=load(path);run=next(r for r in state['runs'] if r['id']==run_id)
     if state['profiles'][-1]['revision'] != run['profile_revision']:
         raise ValueError('Profile đã thay đổi; cần tạo lượt dịch mới')
+    run_profile=next((p['values'] for p in state['profiles'] if p['revision']==run['profile_revision']), {})
+    check_hon=run_profile.get('strip_honorifics', True)
     current={s['id']:s for p in state['pages'] for s in p['segments']}
     group=next((g for g in run['groups'] if any(r['id']==segment_id for r in g['results'])),None)
     if not group: raise ValueError('Không tìm thấy bản dịch')
     row=next(r for r in group['results'] if r['id']==segment_id);segment=current.get(segment_id)
     if not same_source(row,segment) or any(not same_source(c,current.get(c['id']),allow_model_exclusion=True) for c in group['context']):
         raise ValueError('Nguồn hoặc ngữ cảnh đã thay đổi')
-    validate_response(json.dumps({'translations':[{'id':segment_id,'vi':text,'flags':[]}]}),[{'id':segment_id,'jp':segment['jp']}])
+    validate_response(json.dumps({'translations':[{'id':segment_id,'vi':text,'flags':[]}]}),[{'id':segment_id,'jp':segment['jp']}],check_honorifics=check_hon)
     row['lettering_translation']=text;row['lettering_status']='human_approved';row['lettering_approved_at']=now()
     row['qa_warnings']=[w for w in row.get('qa_warnings',[]) if w!='lettering_needs_review']
     save(path,state)

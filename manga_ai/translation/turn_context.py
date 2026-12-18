@@ -42,8 +42,15 @@ CHECKS = {
     'meaning_register': 'Preserve an angry request to leave without adding an insult that is absent from the Japanese.',
 }
 _QUOTE = re.compile('[「」『』“”"]')
-_PAIR = re.compile(r'([^\W\d_]+) *→ *([^\W\d_]+)')
-_FORMS = {'anh','em','con','mẹ','bố','cha','ba','má','tôi','tớ','cậu','ông','bà','cháu','chú','cô','chị','bạn','tao','mày','ta','ngài','thầy'}
+_PAIR = re.compile(r'([^\W\d_]+(?: [^\W\d_]+){0,2}) *(?:→|->) *([^\W\d_]+(?: [^\W\d_]+){0,2})')
+_FORMS = {
+    'anh','em','con','mẹ','bố','cha','ba','má','tôi','tớ','mình','cậu','ông','bà','cụ',
+    'cháu','chú','bác','cô','dì','dượng','thím','mợ','chị','bạn','tao','mày','ta','ngươi',
+    'mi','chàng','nàng','ngài','thầy','sếp','huynh','đệ','tỷ','muội',
+    'bác sĩ','quý khách','ông chủ','bà chủ','cô giáo','thầy giáo','mọi người',
+    'cậu chủ','tiểu thư','cô chủ','sư phụ','đại ca','lão gia','phu nhân','chủ nhân',
+    'anh trai','chị gái','em trai','em gái','trưởng phòng','giám đốc',
+}
 
 
 def _role(turn, field):
@@ -51,9 +58,10 @@ def _role(turn, field):
     return value.get('id') if value.get('status') == 'confirmed' else None
 
 
-def project_turn(turn, facts):
+def project_turn(turn, facts, *, allow_unverified=False):
     """Project only facts already selected for this turn by the causal filters."""
-    if turn.get('source_status') != 'verified' or _QUOTE.search(turn['jp']):
+    unverified = turn.get('source_status') != 'verified'
+    if (unverified and not allow_unverified) or _QUOTE.search(turn['jp']):
         return {}
     speaker, listener = _role(turn, 'speaker'), _role(turn, 'addressee')
     out = {}
@@ -78,6 +86,8 @@ def project_turn(turn, facts):
         match = _PAIR.fullmatch(next(iter(pairs)))
         if match and set(match.groups()) <= _FORMS:
             out.update(self=match[1], other=match[2])
+    if out and unverified:
+        out['source_unverified'] = True
     return out
 
 
@@ -101,12 +111,12 @@ def given_name(turn, facts):
     return next(iter(readings)) if len(readings) == 1 else None
 
 
-def attach(payload, fits, *, check_names=False):
+def attach(payload, fits, *, check_names=False, allow_unverified=False):
     """Leave the full facts and their index maps intact if there is no spare budget."""
     facts = payload.get('series_memory', {}).get('facts', [])
     turns = []
     for turn in payload['segments']:
-        context = project_turn(turn, facts)
+        context = project_turn(turn, facts, allow_unverified=allow_unverified)
         if check_names:
             name = given_name(turn, facts)
             if name:

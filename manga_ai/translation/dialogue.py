@@ -8,13 +8,23 @@ PROTECTED = re.compile(r'\{\{[^{}]+\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|%\([^)]+\)[a-
 ADDRESS = re.compile(r'\b(?:tôi|tớ|tao|mày|mình|bạn|anh|chị|em|cậu|ông|bà|thầy|cô|chú|bác|con|cháu)\b', re.I)
 
 
+_KINSHIP_STEMS = frozenset({
+    'onii', 'onee', 'obaa', 'ojii', 'okaa', 'otoo', 'otou', 'oyaji',
+    'okyaku', 'oka', 'oji', 'oba', 'nii', 'nee', 'baa', 'jii', 'kaa', 'tou', 'an',
+})
+_STEM_BEFORE = re.compile(r'([^\W\d_]+)$')
+
+
 def strip_honorifics(text):
-    """Dashes only; do not remove Vietnamese words or edit placeholders."""
+    """Dashes only; do not remove Vietnamese words, kinship stems, or edit placeholders."""
     spans = [m.span() for m in PROTECTED.finditer(text)]
     removed = 0
     def replace(match):
         nonlocal removed
         if any(match.start() < end and match.end() > start for start, end in spans):
+            return match.group()
+        stem = _STEM_BEFORE.search(text[:match.start()])
+        if stem and stem.group(1).casefold() in _KINSHIP_STEMS:
             return match.group()
         removed += 1
         return ''

@@ -115,9 +115,7 @@ def _reconcile(rows, segments, info, peak, faces, prior, recent):
     seen = strong | visible
     # Multiple confirmed views can recover profiles facing away from the camera.
     supported = seen | {k for k in recent if peak.get(k, 0) >= .75}
-    if not strong:
-        supported.clear()
-    if prior and not set(prior) & strong:
+    if prior and not set(prior) & seen:
         prior = ()
     evidence = [r.get('smart_evidence', {}).get('suggested', ('', '')) for r in rows]
     magi = [tuple(_magi(r, k) for k in ROLES) for r in rows]
@@ -194,9 +192,9 @@ def _resolve(i, rows, evidence, magi, views, strong, visible, supported, recent,
         return
     s, a = [remap.get(name, name) for name in raw]
     before = tuple((r['hints'][k] or {}).get('id', '') for k in ROLES)
-    if s not in supported:
+    if s not in supported and s not in recent:
         s = ''
-    if a not in supported:
+    if a not in supported and a not in recent:
         a = ''
     if local[0]:
         if a == local[0] and s and s != local[0]:

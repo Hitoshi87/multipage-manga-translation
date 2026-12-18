@@ -39,19 +39,22 @@ class TransportIdsTests(unittest.TestCase):
         self.assertEqual(sent['draft_translations'][0], {'id': 'T001', 'vi': self.ids[5]})
         self.assertEqual(sent['meaning_checks'][0], {'id': 'T006', 'check': self.ids[0]})
 
-    def test_reject_duplicates_mixed_ids_and_reordered_responses(self):
+    def test_reject_duplicates_mixed_ids_and_reorder_complete_responses(self):
         _, ids = compact(self.payload)
         def response(keys):
-            return json.dumps({'translations': [{'id': k, 'vi': 'T002'} for k in keys]})
+            return json.dumps({'translations': [{'id': k, 'vi': f'text-{k}'} for k in keys]})
         rows = json.loads(restore(response(ids), ids))['translations']
         self.assertEqual([r['id'] for r in rows], self.ids)
-        self.assertEqual(rows[0]['vi'], 'T002')
+        self.assertEqual(rows[0]['vi'], 'text-T001')
+        reversed_rows = json.loads(restore(response(list(ids)[::-1]), ids))['translations']
+        self.assertEqual([r['id'] for r in reversed_rows], self.ids)
+        self.assertEqual([r['vi'] for r in reversed_rows], [f'text-T{i:03}' for i in range(1, 9)])
         for wrong in ('T002', 'T099', self.ids[5], self.ids[5][:12] + self.ids[1][12:]):
             keys = list(ids)
             keys[5] = wrong
             with self.assertRaises(ValueError):
                 restore(response(keys), ids)
-        for wrong in (list(ids)[1:], list(ids)[::-1], list(ids) + ['T009']):
+        for wrong in (list(ids)[1:], list(ids) + ['T009']):
             with self.assertRaises(ValueError):
                 restore(response(wrong), ids)
 

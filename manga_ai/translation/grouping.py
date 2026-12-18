@@ -207,6 +207,19 @@ def build_groups(ready, *, version, system, group_size, context_segments, max_in
         # window allows; long links remain unresolved rather than unbounded.
         for start,finish,_ in links:
             if offset<=start<end<=finish and finish-offset<group_size+12:end=finish+1
+        # Avoid splitting mid-panel or mid-sentence when a small lookahead fits.
+        if group_size >= 4:
+            max_end = min(len(ready), offset + group_size + 3)
+            while offset < end < max_end:
+                prev_item, next_item = ready[end - 1], ready[end]
+                same_panel = (prev_item.get('panel_id') and prev_item.get('panel_id') == next_item.get('panel_id')
+                              and prev_item.get('page_id') == next_item.get('page_id')
+                              and prev_item.get('panel_status') in ('confirmed', 'verified', 'predicted'))
+                open_end = bool(_OPEN_END.search(unicodedata.normalize('NFKC', prev_item.get('jp') or '').strip()))
+                if same_panel or open_end:
+                    end += 1
+                else:
+                    break
         for item in ready[offset:end]:
             if max_pages and len({s['page_id'] for s in targets}|{item['page_id']})>max_pages:break
             trial=targets+[snap(item)];remaining=context[:]

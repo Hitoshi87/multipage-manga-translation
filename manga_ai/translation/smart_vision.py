@@ -44,7 +44,7 @@ def _history(state, binding, page):
         if old['ordinal'] >= page['ordinal']:
             break
         where = binding['pages'][old['page_id']]['position']
-        if where[0] != pos[0] or where >= pos:
+        if where >= pos:
             continue
         for item in vr._samples(old, binding):
             samples.append((old, item))
@@ -66,7 +66,7 @@ def _plan(state, binding, page, batch):
         raise ValueError('Cần lưu profile API trước khi dùng Smart Vision.')
     profile = state['profiles'][-1]['values']
     url = urlsplit(profile['base_url'])
-    if (profile['provider_kind'] != 'openai_compatible' or url.scheme != 'https'
+    if (profile['provider_kind'] not in ('openai_compatible', 'hybrid_openai_compatible') or url.scheme != 'https'
             or not url.hostname or url.username or url.password or url.query or url.fragment):
         raise ValueError('Smart Vision cần profile API HTTPS hỗ trợ ảnh.')
     segments = {s['id']: s for s in page['segments']}
@@ -82,8 +82,19 @@ def _plan(state, binding, page, batch):
         vr.checked_image(previous)
         prior = [s['jp'] for s in previous['segments']
                  if s['source_status'] != 'excluded' and not is_sentinel(s.get('jp'))][-6:]
-    payload = dict(cast=list(cast), previous=prior, targets=targets,
-                   dialogue=[dict(id=i, jp=r['text']) for i, r in enumerate(rows, 1)])
+    inv_cast = {name: label for label, name in cast.items()}
+    dialogue = []
+    for i, r in enumerate(rows, 1):
+        seg = segments[r['segment_id']]
+        entry = dict(id=i, jp=r['text'])
+        if seg.get('panel_id') is not None:
+            entry['panel_id'] = seg['panel_id']
+        if r.get('speaker'):
+            entry['confirmed_s'] = inv_cast.get(r['speaker'], r['speaker'])
+        if r.get('addressee'):
+            entry['confirmed_a'] = inv_cast.get(r['addressee'], r['addressee'])
+        dialogue.append(entry)
+    payload = dict(cast=list(cast), previous=prior, targets=targets, dialogue=dialogue)
     if len(rows) > 48 or len(json.dumps(payload, ensure_ascii=False)) > 12000:
         raise ValueError('Trang vượt giới hạn Smart Vision.')
     context = dict(page=page['page_id'], visual=batch['visual_revision'], memory=batch['revision'],
@@ -104,7 +115,7 @@ def _sheet(page, rows, previous, gallery, cast, code):
     segments = {s['id']:s for s in page['segments']}
     with Image.open(vr.checked_image(page)) as original:
         scale = min(1190/original.width, 1720/original.height)
-        canvas.paste(original.resize((round(original.width*scale), round(original.height*scale))), (600, 65))
+        canvas.paste(original.resize((round(original.width*scale), round(original.height*scale)), Image.Resampling.LANCZOS), (600, 65))
     for i, r in enumerate(rows, 1):
         x, y, w, h = segments[r['segment_id']]['box']
         left, top = 600+round(x*scale), 65+round(y*scale)
@@ -124,7 +135,10 @@ def _sheet(page, rows, previous, gallery, cast, code):
         l, t, r, b = ref['box']
         if not (0 <= l < r <= source.width and 0 <= t < b <= source.height):
             raise ValueError('Mẫu nhân vật nằm ngoài ảnh.')
-        tile = ImageOps.contain(source.crop((l, t, r, b)), (188, 257))
+        # Focus on head/upper body when a reference box captures a full tall figure.
+        bw, bh = r - l, b - t
+        cb = t + round(bh * .55) if bh > bw * 1.4 else b
+        tile = ImageOps.contain(source.crop((l, t, r, cb)), (188, 257), Image.Resampling.LANCZOS)
         x, y = (i%3)*195, 45+(i//3)*290
         canvas.paste(tile, (x, y))
         draw.text((x, y+257), aliases[ref['identity']], font=font, fill='blue')
@@ -140,9 +154,10 @@ def _sheet(page, rows, previous, gallery, cast, code):
 
 
 def parse(raw, code, payload):
+    from .transport_ids import extract_json_text
     if not isinstance(raw, str):
         raise ValueError('Thiếu phản hồi Smart Vision.')
-    obj = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip()), object_pairs_hook=series_context._object)
+    obj = json.loads(extract_json_text(raw), object_pairs_hook=series_context._object)
     if not isinstance(obj, dict) or str(obj.get('code')) != code:
         raise ValueError('Không xác minh được mã trên ảnh Smart Vision.')
     found = {}

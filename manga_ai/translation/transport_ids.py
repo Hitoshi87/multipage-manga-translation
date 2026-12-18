@@ -47,14 +47,42 @@ def compact(payload):
     return result, {short: key for key, short in aliases.items()}
 
 
+def extract_json_text(raw):
+    """Strip markdown fences or leading/trailing prose around a JSON object."""
+    if not isinstance(raw, str):
+        return ''
+    stripped = raw.strip()
+    fence = re.search(r'```(?:json)?\s*(\{.*\})\s*```', stripped, flags=re.I | re.S)
+    if fence:
+        return fence.group(1).strip()
+    if stripped.startswith('{') and stripped.endswith('}'):
+        return stripped
+    start = stripped.find('{')
+    end = stripped.rfind('}')
+    if start != -1 and end > start:
+        return stripped[start:end + 1].strip()
+    return stripped
+
+
 def restore(raw, mapping):
     if not isinstance(raw, str):
         raise ValueError('Empty translation response')
-    obj = json.loads(re.sub(r'^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$', '', raw.strip()))
+    obj = json.loads(extract_json_text(raw))
     rows = obj.get('translations') if isinstance(obj, dict) else None
-    if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
-            or [row.get('id') for row in rows] != list(mapping)):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError('Target IDs missing, duplicated, unexpected or out of order')
+    by_id = {}
     for row in rows:
-        row['id'] = mapping[row['id']]
+        rid = row.get('id')
+        if not isinstance(rid, str) or rid not in mapping or rid in by_id:
+            raise ValueError('Target IDs missing, duplicated, unexpected or out of order')
+        by_id[rid] = row
+    if len(by_id) != len(mapping):
+        raise ValueError('Target IDs missing, duplicated, unexpected or out of order')
+    reordered = []
+    for short, original in mapping.items():
+        row = by_id[short]
+        row['id'] = original
+        reordered.append(row)
+    obj['translations'] = reordered
     return json.dumps(obj, ensure_ascii=False)

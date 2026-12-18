@@ -334,9 +334,10 @@ def ledger_terms(notes, targets, rows):
 
 
 def validate_response(raw, targets, *, notes=None, check_honorifics=True):
+    from .transport_ids import extract_json_text
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError('Empty translation response')
-    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip())
+    cleaned = extract_json_text(raw)
     try:
         obj = json.loads(cleaned)
     except (ValueError, TypeError) as exc:
@@ -374,8 +375,14 @@ def validate_response(raw, targets, *, notes=None, check_honorifics=True):
            or (r['vi'] != '' and not r['vi'].strip())
            or any(not isinstance(f, str) or f not in FLAGS for f in r['flags']) for r in rows):
         raise ValueError('Invalid translation entry')
-    if [r['id'] for r in rows] != expected:
+    by_id = {}
+    for r in rows:
+        if r['id'] in by_id:
+            raise ValueError('Target IDs missing, duplicated, unexpected or out of order')
+        by_id[r['id']] = r
+    if set(by_id) != set(expected):
         raise ValueError('Target IDs missing, duplicated, unexpected or out of order')
+    rows = [by_id[eid] for eid in expected]
     for target, row in zip(targets, rows):
         if Counter(PLACEHOLDER.findall(target['jp'])) != Counter(PLACEHOLDER.findall(row['vi'])):
             raise ValueError('Placeholder or markup mismatch: ' + target['id'])

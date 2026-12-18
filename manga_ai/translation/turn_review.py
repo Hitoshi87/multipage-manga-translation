@@ -78,6 +78,11 @@ def hints(turn, payload):
     if frame.get('switch_at'):
         out['switch_at'] = frame['switch_at']
         out['second_listener'] = frame['second_listener']
+        from .turn_context import project_turn
+        second_turn = {**turn, 'addressee': {'status': 'confirmed', 'id': frame['second_listener']}}
+        second_ctx = project_turn(second_turn, payload.get('series_memory', {}).get('facts', []))
+        if second_ctx:
+            out['second_listener_context'] = second_ctx
     elif frame.get('mode') not in ('thought', 'narration'):
         call = _CALL.search(jp)
         if call and jp[:call.start()].strip(' …、。!?！？.') and jp.count(call[1]) == 1:

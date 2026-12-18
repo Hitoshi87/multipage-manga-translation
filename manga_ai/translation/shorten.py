@@ -47,8 +47,8 @@ def _regions_and_gray(page):
     gray = None
     image = Path(page['manifest']).parent / 'original.png'
     try:
-        import cv2
-        gray = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
+        from ..runtime.resources import read_gray
+        gray = read_gray(image) if image.is_file() else None
     except Exception:
         gray = None
     return manifest, regions, gray
@@ -126,16 +126,19 @@ def assess(path, run_id=None, font_path=None, page_ids=None, *, timings=None):
 
 
 def _parse(raw):
-    text = (raw or '').strip()
-    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text)
-    data = json.loads(text)
+    from .transport_ids import extract_json_text
+    data = json.loads(extract_json_text(raw))
     rows = data['items']
     if not isinstance(rows, list):
         raise ValueError('items')
     return {r['id']: r['vi'] for r in rows if isinstance(r, dict) and isinstance(r.get('id'), str) and isinstance(r.get('vi'), str)}
 
 
-def acceptable(old, new, source, budget):
+_NEGATION = re.compile(r'\b(?:không|chẳng|chả|chưa|đừng|chớ)\b', re.I)
+_NEG_ALT = re.compile(r'\b(?:đâu|mất|thôi|ngừng|khỏi|vô|sai|hết|chẳng lẽ|nào)\b', re.I)
+
+
+def acceptable(old, new, source, budget, *, check_honorifics=True):
     """A rewrite must be clearly shorter, near the budget, clean and placeholder-safe."""
     new = new.strip()
     if not new or len(new) > len(old) * .92 or len(new) > budget * 1.15:
@@ -143,9 +146,13 @@ def acceptable(old, new, source, budget):
     from .dialogue import adds_address_terms, HONORIFIC
     if adds_address_terms(old,new):
         return False
-    if HONORIFIC.search(new) and not HONORIFIC.search(old):
+    if check_honorifics and HONORIFIC.search(new) and not HONORIFIC.search(old):
         return False
-    if 'japanese_left' in qa_warnings(source, new) or 'odd_symbols' in qa_warnings(source, new):
+    old_neg, new_neg = bool(_NEGATION.search(old)), bool(_NEGATION.search(new))
+    if old_neg != new_neg and not (_NEG_ALT.search(old) or _NEG_ALT.search(new)):
+        return False
+    warnings = qa_warnings(source, new, check_honorifics=check_honorifics)
+    if 'japanese_left' in warnings or 'odd_symbols' in warnings:
         return False
     return sorted(PLACEHOLDER.findall(source)) == sorted(PLACEHOLDER.findall(new))
 
@@ -183,6 +190,25 @@ def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, bu
                 break
             processed_pages += 1
             payload = {'items': [{'id': c['segment_id'], 'jp': c['jp'], 'vi': c['vi'], 'max_chars': c['budget']} for c in group]}
+            limit = int(profile.get('max_input_chars', 24000))
+            policy = (profile.get('address_policy') or '').strip()
+            if policy and len(SYSTEM) + len(json.dumps({**payload, 'address_policy': policy}, ensure_ascii=False)) <= limit:
+                payload['address_policy'] = policy
+            page_obj = next((p for p in state['pages'] if p['page_id'] == page_id), None)
+            if page_obj:
+                rows_map = {v['id']: v.get('semantic_translation', '') for g in run['groups'] if g['status'] == 'completed' for v in g['results']}
+                target_ids = {c['segment_id'] for c in group}
+                segs = [s for s in page_obj['segments'] if s.get('source_status') != 'excluded' and s['id'] in rows_map]
+                neighbors = []
+                seen_n = set()
+                for idx, seg in enumerate(segs):
+                    if seg['id'] in target_ids:
+                        for j in (idx - 1, idx + 1):
+                            if 0 <= j < len(segs) and segs[j]['id'] not in target_ids and segs[j]['id'] not in seen_n:
+                                seen_n.add(segs[j]['id'])
+                                neighbors.append({'id': segs[j]['id'], 'jp': segs[j].get('jp', ''), 'vi': rows_map[segs[j]['id']]})
+                if neighbors and len(SYSTEM) + len(json.dumps({**payload, 'context_only': neighbors[:12]}, ensure_ascii=False)) <= limit:
+                    payload['context_only'] = neighbors[:12]
             started = time.monotonic()
             try:
                 raw, _meta = service.call_provider({**profile, 'thinking':'disabled'}, SYSTEM, payload)
@@ -198,9 +224,10 @@ def auto_shorten(path, run_id=None, font_path=None, *, rounds=2, cancel=None, bu
                 timings = report['timings']
                 timings[page_id] = timings.get(page_id, 0) + time.monotonic() - started
             attempted.update(c['segment_id'] for c in group)
+            check_hon = profile.get('strip_honorifics', True)
             for c in group:
                 new = answers.get(c['segment_id'])
-                if new and acceptable(c['vi'], new, c['jp'], c['budget']):
+                if new and acceptable(c['vi'], new, c['jp'], c['budget'], check_honorifics=check_hon):
                     accepted[c['segment_id']] = new.strip()
                 else:
                     report['rejected'].append({'segment_id': c['segment_id'], 'reason': 'not shorter/clean enough'})
