@@ -63,6 +63,28 @@ def _acceptable(crop, where, expected, noise):
     return True
 
 
+def restore_flat(rgb, mask, interior=None):
+    """Return a copy filled with a verified uniform RGB tone (e.g. gray/cream/dark), or None."""
+    context = _context(rgb, mask, interior)
+    if context is None:
+        return None
+    crop, hole, train, check, ys, xs = context
+    samples = crop[train].astype(float)
+    if np.max(np.std(samples, axis=0)) > 6.0:
+        return None
+    color = np.median(samples, axis=0)
+    train_fit = np.broadcast_to(color, samples.shape)
+    noise = _noise_floor(np.abs(samples - train_fit).max(axis=1))
+    if not _acceptable(crop, train, train_fit, noise):
+        return None
+    check_fit = np.broadcast_to(color, (int(check.sum()), 3))
+    if not _acceptable(crop, check, check_fit, noise):
+        return None
+    result = rgb.copy()
+    result[ys, xs][hole] = np.rint(color).clip(0, 255).astype(np.uint8)
+    return result
+
+
 def restore_gradient(rgb, mask, interior=None):
     """Return a copy with an affine RGB gradient restored, or None."""
     context = _context(rgb, mask, interior)

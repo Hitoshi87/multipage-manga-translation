@@ -15,7 +15,8 @@ def text_window(box, width, height):
 
 def complete_glyphs(rgb, mask, detections, *, dilate=True):
     """Extend detected strokes to full connected glyphs, never long borders."""
-    result = (mask > 0).astype(np.uint8)
+    source = (mask > 0).astype(np.uint8)
+    result = source.copy()
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape
     for d in detections:
@@ -23,26 +24,35 @@ def complete_glyphs(rgb, mask, detections, *, dilate=True):
             continue
         x0, y0, x1, y1 = text_window(d['box'], w, h)
         local = gray[y0:y1, x0:x1]
+        if not local.size:
+            continue
         seed = result[y0:y1, x0:x1]
-        evidence = seed.copy()
-        n, labels, stats, _ = cv2.connectedComponentsWithStats((local < 235).astype(np.uint8), 8)
+        evidence = source[y0:y1, x0:x1]
+        bright = local[local >= 180]
+        paper = float(np.median(bright)) if bright.size else float(np.median(local))
+        thresh = min(235.0, max(140.0, paper - 20.0))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((local < thresh).astype(np.uint8), 8)
         ids, hits = np.unique(labels[evidence > 0], return_counts=True)
         # In balloon text windows, discard broad model blobs and rebuild from
         # actual glyph components so a mask cannot shave off balloon outlines.
         rebuilt = np.zeros_like(seed)
+        lh, lw = local.shape
         for label, count in zip(ids, hits):
             if label == 0:
                 continue
             xx, yy, ww, hh, area = stats[label]
             if area < 2 or count/area < .12:
                 continue
-            # Long connected marks are usually balloon borders or artwork.
-            if ww > local.shape[1]*.85 or hh > local.shape[0]*.85 or area > local.size*.2:
+            touches = xx == 0 or yy == 0 or xx+ww == lw or yy+hh == lh
+            elongated = max(ww, hh) > max(12, min(ww, hh) * 3.0)
+            # Long/border-touching marks are usually balloon outlines or artwork;
+            # keep compact single-glyph boxes that happen to fill a tight window.
+            if area > local.size*.35 or ((ww > lw*.85 or hh > lh*.85) and (touches or elongated)):
                 continue
-            if (xx == 0 or yy == 0 or xx+ww == local.shape[1] or yy+hh == local.shape[0]) and max(ww, hh) > min(local.shape)*.55:
+            if touches and max(ww, hh) > min(local.shape)*.55:
                 continue
             rebuilt[labels == label] = 1
-        if d['kind'] == 'in_bubble' and np.mean(local >= 220) > .65:
+        if d['kind'] == 'in_bubble' and np.mean(local >= max(160.0, thresh - 15.0)) > .65:
             seed[:] = rebuilt
         else:
             seed[:] |= rebuilt
@@ -198,26 +208,72 @@ def local_inpaint(rgb, mask, infer, cancel=None):
     right, bottom = min(w, left+width+reach), min(h, top+height+reach)
     cluster = cv2.dilate(mask[oy:bottom, ox:right], np.ones((2*reach+1, 2*reach+1), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(cluster, 8)
+    def _tile_starts(start, length, tile=512, overlap=64):
+        if length <= tile:
+            return [start]
+        step = tile - overlap
+        starts = list(range(start, start + length - tile, step))
+        starts.append(start + length - tile)
+        return starts
+
+    def _run_tile(cx, cy, ex, ey):
+        x0, y0, x1, y1 = max(0, cx-96), max(0, cy-96), min(w, ex+96), min(h, ey+96)
+        crop, local_mask = rgb[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+        # AOT reflection padding needs >=68 pixels in either axis.
+        ph = max(0, 80-crop.shape[0]); pw = max(0, 80-crop.shape[1])
+        ph += (-(crop.shape[0]+ph)) % 8; pw += (-(crop.shape[1]+pw)) % 8
+        border = cv2.BORDER_REFLECT_101 if min(crop.shape[:2]) >= 2 else cv2.BORDER_REFLECT
+        padded = cv2.copyMakeBorder(crop, 0, ph, 0, pw, border)
+        padded_mask = cv2.copyMakeBorder(local_mask, 0, ph, 0, pw, border)
+        reconstructed = infer(padded, padded_mask)
+        return reconstructed[cy-y0:ey-y0, cx-x0:ex-x0]
+
     for label in range(1, count):
         x, y, bw, bh, _ = map(int, stats[label])
         x, y = x + ox, y + oy
-        for cy in range(y, y+bh, 512):
-            for cx in range(x, x+bw, 512):
-                ey, ex = min(cy+512, y+bh), min(cx+512, x+bw)
+        ys = _tile_starts(y, bh)
+        xs = _tile_starts(x, bw)
+        if len(ys) == 1 and len(xs) == 1:
+            ey, ex = min(y+512, y+bh), min(x+512, x+bw)
+            core = (mask[y:ey, x:ex] > 0) & (labels[y-oy:ey-oy, x-ox:ex-ox] == label)
+            if not np.any(core):
+                continue
+            check_cancel(cancel)
+            patch = _run_tile(x, y, ex, ey)
+            result[y:ey, x:ex][core] = patch[core]
+            continue
+        accum = np.zeros((bh, bw, 3), dtype=np.float32)
+        weights = np.zeros((bh, bw, 1), dtype=np.float32)
+        for yi, cy in enumerate(ys):
+            ey = min(cy+512, y+bh)
+            wy = np.ones((ey - cy,), dtype=np.float32)
+            if yi > 0:
+                ramp = min(64, len(wy))
+                wy[:ramp] *= np.linspace(1.0 / (ramp + 1), 1.0, ramp, dtype=np.float32)
+            if yi + 1 < len(ys):
+                ramp = min(64, len(wy))
+                wy[-ramp:] *= np.linspace(1.0, 1.0 / (ramp + 1), ramp, dtype=np.float32)
+            for xi, cx in enumerate(xs):
+                ex = min(cx+512, x+bw)
                 core = (mask[cy:ey, cx:ex] > 0) & (labels[cy-oy:ey-oy, cx-ox:ex-ox] == label)
                 if not np.any(core):
                     continue
                 check_cancel(cancel)
-                x0, y0, x1, y1 = max(0, cx-96), max(0, cy-96), min(w, ex+96), min(h, ey+96)
-                crop, local_mask = rgb[y0:y1, x0:x1], mask[y0:y1, x0:x1]
-                # AOT reflection padding needs >=68 pixels in either axis.
-                ph = max(0, 80-crop.shape[0]); pw = max(0, 80-crop.shape[1])
-                ph += (-(crop.shape[0]+ph)) % 8; pw += (-(crop.shape[1]+pw)) % 8
-                padded = cv2.copyMakeBorder(crop, 0, ph, 0, pw, cv2.BORDER_REFLECT_101)
-                padded_mask = cv2.copyMakeBorder(local_mask, 0, ph, 0, pw, cv2.BORDER_CONSTANT, value=0)
-                reconstructed = infer(padded, padded_mask)
-                target = result[cy:ey, cx:ex]
-                target[core] = reconstructed[cy-y0:ey-y0, cx-x0:ex-x0][core]
+                patch = _run_tile(cx, cy, ex, ey).astype(np.float32)
+                wx = np.ones((ex - cx,), dtype=np.float32)
+                if xi > 0:
+                    ramp = min(64, len(wx))
+                    wx[:ramp] *= np.linspace(1.0 / (ramp + 1), 1.0, ramp, dtype=np.float32)
+                if xi + 1 < len(xs):
+                    ramp = min(64, len(wx))
+                    wx[-ramp:] *= np.linspace(1.0, 1.0 / (ramp + 1), ramp, dtype=np.float32)
+                w2d = (wy[:, None] * wx[None, :])[:, :, None]
+                accum[cy-y:ey-y, cx-x:ex-x] += patch * w2d
+                weights[cy-y:ey-y, cx-x:ex-x] += w2d
+        cluster_core = (mask[y:y+bh, x:x+bw] > 0) & (labels[y-oy:y+bh-oy, x-ox:x+bw-ox] == label) & (weights[:, :, 0] > 0)
+        if np.any(cluster_core):
+            blended = np.clip(np.rint(accum[cluster_core] / weights[cluster_core]), 0, 255).astype(np.uint8)
+            result[y:y+bh, x:x+bw][cluster_core] = blended
     return result
 
 

@@ -45,7 +45,22 @@ def detect(rgb, threshold=.8):
             continue
         found.append({'box': [x1, y1, x2-x1, y2-y1], 'confidence': float(confidence),
                       'kind': 'in_bubble' if int(kind) == 1 else 'free_text'})
-    return found
+    if len(found) <= 1:
+        return found
+    kept = []
+    for item in sorted(found, key=lambda q: -q['confidence']):
+        x, y, bw, bh = item['box']
+        dup = False
+        for prev in kept:
+            px, py, pw, ph = prev['box']
+            inter = max(0, min(x+bw, px+pw)-max(x, px)) * max(0, min(y+bh, py+ph)-max(y, py))
+            union = bw*bh + pw*ph - inter
+            if union > 0 and inter / union >= .65:
+                dup = True
+                break
+        if not dup:
+            kept.append(item)
+    return kept
 
 
 def detect_multiscale(rgb, threshold=.8, cancel=None):

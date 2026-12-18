@@ -214,11 +214,12 @@ def panel_rectangles(gray):
     return [a for a in boxes if not any(b!=a and b[2]*b[3]>a[2]*a[3] and contains(b,a) for b in boxes)]
 
 
-def panel_order(boxes, rtl):
+def panel_order(boxes, rtl, *, page_size=None):
     """Recursive gutter cuts handle a tall panel beside multiple stacked panels."""
     if len(boxes)<2:
         return boxes
-    for axis in (1,0):
+    axes = (0, 1) if (page_size and page_size[0] > page_size[1] * 1.1) else (1, 0)
+    for axis in axes:
         ordered=sorted(boxes,key=lambda b:b[axis]); end=ordered[0][axis]+ordered[0][axis+2]
         groups=[];group=[ordered[0]]
         for b in ordered[1:]:
@@ -229,25 +230,69 @@ def panel_order(boxes, rtl):
         if len(groups)>1:
             if axis==0 and rtl:groups.reverse()
             return [b for group in groups for b in panel_order(group,rtl)]
-    return sorted(boxes,key=lambda b:(b[1],-b[0] if rtl else b[0]))
+    return sorted(boxes,key=lambda b:(b[1],-(b[0]+b[2]) if rtl else b[0]))
 
 
-def reading_order(regions, rtl, panels=None, panels_sorted=False):
+def _panel_overlap(box, panel):
+    x, y, w, h = box
+    px, py, pw, ph = panel
+    inter = max(0, min(x+w, px+pw) - max(x, px)) * max(0, min(y+h, py+ph) - max(y, py))
+    return inter / max(1, w * h)
+
+
+def reading_order(regions, rtl, panels=None, panels_sorted=False, *, page_size=None):
     if panels:
-        ordered_panels=panels if panels_sorted else panel_order(panels,rtl); buckets=[[] for _ in ordered_panels];outside=[]
+        ordered_panels=panels if panels_sorted else panel_order(panels,rtl,page_size=page_size)
+        buckets=[[] for _ in ordered_panels];outside=[]
         for r in regions:
             x,y,w,h=r['box'];cx=x+w/2;cy=y+h/2
             owners=[i for i,b in enumerate(ordered_panels) if b[0]-3<=cx<=b[0]+b[2]+3 and b[1]-3<=cy<=b[1]+b[3]+3]
-            if owners:buckets[min(owners,key=lambda i:ordered_panels[i][2]*ordered_panels[i][3])].append(r)
-            else:outside.append(r)
-        # Incomplete panel detection must not move unassigned dialogue after
-        # every detected panel. Fall back to spatial ordering for the whole page.
-        if not panels_sorted and any(r.get('detector')=='ai_balloon' and r.get('auto_clean') for r in outside):
-            return reading_order(regions,rtl)
-        return [r for group in buckets for r in reading_order(group,rtl)]+reading_order(outside,rtl)
+            if owners:
+                buckets[min(owners,key=lambda i:ordered_panels[i][2]*ordered_panels[i][3])].append(r)
+            else:
+                overlaps=[(i, _panel_overlap(r['box'], b)) for i, b in enumerate(ordered_panels)]
+                best_i, best_ov = max(overlaps, key=lambda item: item[1])
+                if best_ov >= .25:
+                    buckets[best_i].append(r)
+                else:
+                    outside.append(r)
+        if outside and not panels_sorted:
+            # Order populated panels alongside non-overlapping outside bubbles so
+            # one missed panel neither dumps dialogue to the end nor discards all panels.
+            nodes = []
+            for idx, b in enumerate(ordered_panels):
+                if buckets[idx]:
+                    nodes.append((b, reading_order(buckets[idx], rtl)))
+            for r in outside:
+                nodes.append((r['box'], [r]))
+            box_to_items = {}
+            boxes = []
+            for b, items in nodes:
+                key = tuple(b)
+                if key not in box_to_items:
+                    box_to_items[key] = []
+                    boxes.append(list(b))
+                box_to_items[key].extend(items)
+            ordered_boxes = panel_order(boxes, rtl, page_size=page_size)
+            out = []
+            for b in ordered_boxes:
+                out.extend(box_to_items.pop(tuple(b), []))
+            return out
+        if outside and panels_sorted:
+            # Attach non-overlapping stray bubbles to the spatially nearest panel.
+            for r in outside:
+                rx, ry, rw, rh = r['box']
+                rcx, rcy = rx + rw / 2, ry + rh / 2
+                def _dist(b):
+                    px, py, pw, ph = b
+                    dx = max(px - rcx, 0.0, rcx - (px + pw))
+                    dy = max(py - rcy, 0.0, rcy - (py + ph))
+                    return (dx * dx + dy * dy, pw * ph)
+                buckets[min(range(len(ordered_panels)), key=lambda i: _dist(ordered_panels[i]))].append(r)
+        return [r for group in buckets for r in reading_order(group,rtl)]
     """Group vertically overlapping bubbles into rows, then sort within each row."""
     rows = []
-    for region in sorted(regions, key=lambda r: (r["box"][1], r["box"][0])):
+    for region in sorted(regions, key=lambda r: (r["box"][1], -(r["box"][0] + r["box"][2]) if rtl else r["box"][0])):
         x, y, w, h = region["box"]
         target = None
         for row in rows:
@@ -263,7 +308,7 @@ def reading_order(regions, rtl, panels=None, panels_sorted=False):
             target["top"], target["bottom"] = max(target["top"], y), min(target["bottom"], y+h)
     ordered = []
     for row in sorted(rows, key=lambda r: r["top"]):
-        ordered.extend(sorted(row["items"], key=lambda r: r["box"][0], reverse=rtl))
+        ordered.extend(sorted(row["items"], key=lambda r: r["box"][0] + (r["box"][2] if rtl else 0), reverse=rtl))
     return ordered
 
 
@@ -317,6 +362,30 @@ def _cached_ocr_reader(executable, lang):
         return words
 
     return read
+
+
+def _paper_fill(rgb_crop, mask=None):
+    gray = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2GRAY) if rgb_crop.ndim == 3 else rgb_crop
+    sel = gray >= 220
+    if mask is not None:
+        sel = sel & (mask > 0)
+    if np.any(sel):
+        med = np.median(rgb_crop[sel], axis=0)
+        return [int(round(v)) for v in med] if np.ndim(med) else [int(round(float(med)))] * 3
+    return [255, 255, 255]
+
+
+def _masks_match(mask, expected, min_iou=0.99):
+    if expected is None or mask.shape != expected.shape:
+        return False
+    if np.array_equal(mask, expected):
+        return True
+    a = mask > 0
+    b = expected > 0
+    union = int(np.count_nonzero(a | b))
+    if union == 0:
+        return True
+    return int(np.count_nonzero(a & b)) / union >= min_iou
 
 
 def region_ocr(rgb, candidate, lang, cancel=None, *, word_reader=None):
@@ -582,6 +651,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         read_region = partial(region_ocr, word_reader=_cached_ocr_reader(executable, lang))
     words = [] if regional else ocr_words(rgb, lang, psm, 45)
     region_calls = 0
+    lobe_calls = 0
     regions = []
     ignored = len(words)
     def retain_unread(candidate, group):
@@ -617,7 +687,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                                 'source':'…' if kind=='ellipsis' else kind,'confidence':0,
                                 'ocr_status':'punctuation_geometry','punctuation_kind':kind,
                                 'clean_method':'punctuation_components','auto_clean':True,'warnings':[],
-                                'fill':[255,255,255],'detector':'ai_balloon',
+                                'fill':_paper_fill(rgb[y:y+h,x:x+w], polygon),'detector':'ai_balloon',
                                 'detector_confidence':candidate['detector_confidence'],'_mask':mask})
                 continue
         group = []
@@ -626,7 +696,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
             candidate_words = candidate.pop('_words')
         elif regional:
             # Bound cost and exclude large panel backgrounds from regional OCR.
-            if w*h > gray.size*.16 or region_calls >= 32 or time.monotonic()-started > 90:
+            if w*h > gray.size*.16 or region_calls >= 64 or time.monotonic()-started > 90:
                 retain_unread(candidate, [])
                 continue
             region_calls += 1
@@ -646,7 +716,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         if not group:
             retain_unread(candidate, [])
             continue
-        if _has_japanese(lang) and region_calls <= 29 and time.monotonic()-started < 75:
+        if _has_japanese(lang) and lobe_calls < 32 and region_calls < 64 and time.monotonic()-started < 75:
             base_confidence = sum(v['confidence'] for v in group)/len(group)
             # Several separate text groups in one silhouette also signals a chain
             # of joined bubbles, even when OCR confidence is high.
@@ -667,9 +737,10 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
                             kept = []
                             break
                         cx,cy,_,_ = child['box']; child['safe']=[cx+rect[0],cy+rect[1],rect[2],rect[3]]
-                        if region_calls >= 31:
+                        if lobe_calls >= 32 or region_calls >= 64:
                             kept = []
                             break
+                        lobe_calls += 1
                         region_calls += 1
                         try:
                             child_words = read_region(rgb, child, lang, cancel)
@@ -748,9 +819,11 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
             clean_method = "japanese_bubble_components"
             if np.any(recognized_ink & (glyph_mask == 0)):
                 reasons.append('Mask chưa phủ hết chữ đã nhận diện')
-            if candidate.get('detector') == 'hybrid_closed_balloon' and confidence >= 85:
-                # The independently closed white contour supplies a complete
-                # component mask; OCR boxes may miss a dash or an entire glyph.
+            if ((candidate.get('detector') == 'hybrid_closed_balloon'
+                 or (candidate.get('detector') == 'ai_balloon' and candidate.get('detector_confidence', 0) >= .95 and not touches_edge))
+                    and confidence >= 85):
+                # The complete component mask covers every isolated glyph inside
+                # the flat-white interior; OCR boxes may miss a dash or a glyph.
                 ink = (crop_gray < 210) & (inner > 0)
                 if np.any(ink) and not np.any(ink & (glyph_mask == 0)):
                     reasons = [reason for reason in reasons if reason != 'Nền/chi tiết chưa đủ tin cậy']
@@ -790,7 +863,9 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
             for region in unresolved:
                 proof=supported_mask(rgb,region,*evidence)
                 if proof is not None:
-                    region.update(_mask=proof,clean_method='model_supported_text',auto_clean=True,warnings=[],fill=[255,255,255])
+                    rx, ry, rw, rh = region['box']
+                    fill = _paper_fill(rgb[ry:ry+rh, rx:rx+rw], (proof == 0).astype(np.uint8))
+                    region.update(_mask=proof,clean_method='model_supported_text',auto_clean=True,warnings=[],fill=fill)
     if layout not in ('opencv','koharu','magi'):raise ValueError('Model bố cục không hợp lệ')
     if layout == 'koharu' and highres is not None:
         panels = [p['box'] for p in highres['panel']]
@@ -814,7 +889,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         panels=magi_panels(rgb)
     else:panels = panel_rectangles(gray) if detector == 'ai' else []
     if highres is None:
-        regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl)
+        regions = reading_order(regions, rtl, panels, panels_sorted=layout=='magi' and rtl, page_size=analysis_size)
     project_regions(regions,analysis_size,original_size)
     if highres is None or layout != 'koharu' or not highres['panel']:
         panels=[project_box(box,analysis_size,original_size) for box in panels]
@@ -931,7 +1006,7 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
             proof=supported_mask(proof_rgb,geometry,*model_proof)
             expected=project_mask(proof,region['box']) if proof is not None else None
             if (project_box(geometry['box'],size,[manifest['width'],manifest['height']])!=region['box'] or
-                expected is None or not np.array_equal(mask,expected)):
+                not _masks_match(mask,expected,min_iou=0.99)):
                 skipped.append(region['id']);blocked[region['id']]='Không xác minh được mask chữ và vùng bảo vệ mặt';continue
         if region.get('detector') == 'hybrid_closed_balloon':
             from .bubble_refinement import closed_interior

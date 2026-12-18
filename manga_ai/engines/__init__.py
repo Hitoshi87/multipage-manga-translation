@@ -58,6 +58,8 @@ def run_engine(engine_id, manifest, mapping, cancel=None, preview=False, version
         # One Photoshop layer per cleaned bubble instead of a single page-wide layer.
         from ..clean_layers import attach_from_manifest
         attach_from_manifest(result, manifest, experimental_p5=experimental_p5)
+        if result.get('geometry_clipped'):
+            result = normalize_result(result, mapping)
         if experimental_p5:
             result['experimental_p5'] = True
     if preview:

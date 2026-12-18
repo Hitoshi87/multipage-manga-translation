@@ -367,7 +367,8 @@ def annotate(page, regions, rgb):
         if texts[0]['owner'] == texts[1]['owner']:
             continue
         rooms = split_rooms(balloon, texts)
-        if rooms and all(coverage(shape['box'], by_id[rid]['box']) == 1
+        if rooms and all((coverage(shape['box'], by_id[rid]['box']) >= .95
+                          or coverage(by_id[rid]['box'], shape['box']) >= .90)
                          and not by_id[rid].get('room_shape') for rid, shape in rooms.items()):
             for rid, shape in rooms.items():
                 by_id[rid]['room_shape'] = shape

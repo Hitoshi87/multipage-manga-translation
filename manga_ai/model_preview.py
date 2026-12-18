@@ -59,7 +59,7 @@ def ctd_mask(rgb):
     nw, nh = max(1, round(w*scale)), max(1, round(h*scale))
     padded = np.zeros((1024,1024,3), np.uint8)
     # The upstream CTD preprocessing uses BGR channel order and bottom/right padding.
-    padded[:nh,:nw] = cv2.resize(rgb, (nw,nh))[:,:,::-1]
+    padded[:nh,:nw] = cv2.resize(rgb, (nw,nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)[:,:,::-1]
     tensor = np.ascontiguousarray(padded.transpose(2,0,1)[None], dtype=np.float32) / 255
     _, mask = ort_session('ctd').run(None, {'image':tensor})
     return (cv2.resize(mask[0,0,:nh,:nw], (w,h), interpolation=cv2.INTER_LINEAR) > .3).astype(np.uint8)
@@ -219,7 +219,7 @@ def koharu_mask(rgb, tensors=None):
 
 def lama_infer(rgb, mask):
     image = np.ascontiguousarray(rgb.transpose(2,0,1)[None], dtype=np.float32)/255
-    tensor_mask = np.ascontiguousarray(mask[None,None], dtype=np.float32)
+    tensor_mask = np.ascontiguousarray((mask > 0)[None,None], dtype=np.float32)
     output = ort_session('lama').run(None, {'image':image, 'mask':tensor_mask})[0][0].transpose(1,2,0)
     return np.clip(output*255, 0, 255).astype(np.uint8)
 

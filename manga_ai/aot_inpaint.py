@@ -98,7 +98,7 @@ def infer(rgb, mask):
     from .hardware import get_torch_device
     device = get_torch_device()
     image = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])).float()/127.5-1
-    tensor_mask = torch.from_numpy(np.ascontiguousarray(mask[None, None])).float()
+    tensor_mask = torch.from_numpy(np.ascontiguousarray((mask > 0)[None, None])).float()
     model = session()
     if device != 'cpu':
         if next(model.parameters()).device.type != device:

@@ -23,17 +23,33 @@ MARGIN = 10
 MAX_REGIONS = 120          # beyond this a per-bubble split is slower than useful
 
 
-def _polygon(region, shape, margin):
-    mask = np.zeros(shape, np.uint8)
+def _polygon_roi(region, shape, margin):
+    h, w = shape
     points = np.asarray(region.get('outline') or [], np.int32)
     if len(points) >= 3:
-        cv2.fillPoly(mask, [points], 1)
+        px0, py0 = int(points[:, 0].min()), int(points[:, 1].min())
+        px1, py1 = int(points[:, 0].max()) + 1, int(points[:, 1].max()) + 1
     else:
-        x, y, w, h = region['box']
-        mask[max(0, y):y + h, max(0, x):x + w] = 1
+        x, y, bw, bh = region['box']
+        px0, py0, px1, py1 = int(x), int(y), int(x + bw), int(y + bh)
+    x0 = max(0, px0 - margin)
+    y0 = max(0, py0 - margin)
+    x1 = min(w, px1 + margin)
+    y1 = min(h, py1 + margin)
+    if x1 <= x0 or y1 <= y0:
+        return x0, y0, np.zeros((0, 0), dtype=bool)
+    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    if len(points) >= 3:
+        shifted = points.copy()
+        shifted[:, 0] -= x0
+        shifted[:, 1] -= y0
+        cv2.fillPoly(mask, [shifted], 1)
+    else:
+        x, y, bw, bh = region['box']
+        mask[max(0, y - y0):max(0, y + bh - y0), max(0, x - x0):max(0, x + bw - x0)] = 1
     if margin:
         mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1, 2 * margin + 1)))
-    return mask > 0
+    return x0, y0, mask > 0
 
 
 def assign_pixels(alpha, regions, margin=MARGIN):
@@ -41,13 +57,16 @@ def assign_pixels(alpha, regions, margin=MARGIN):
     painted = alpha > 0
     labels = np.full(alpha.shape, -1, np.int32)
     labels[painted] = -2
-    # Compute the exact old order without retaining one full-page mask per
-    # region: large scans otherwise use O(page pixels * bubble count) RAM.
-    areas = [int(_polygon(r, alpha.shape, margin).sum()) for r in regions]
-    order = sorted(range(len(regions)), key=lambda i: areas[i])
+    # Compute the exact smallest-first order using ROI masks (never full-page
+    # masks per region) to cut both memory and allocation time on large scans.
+    rois = [_polygon_roi(r, alpha.shape, margin) for r in regions]
+    order = sorted(range(len(regions)), key=lambda i: int(rois[i][2].sum()))
     for index in order:
-        take = _polygon(regions[index], alpha.shape, margin) & (labels == -2)
-        labels[take] = index
+        x0, y0, mask = rois[index]
+        if not mask.size:
+            continue
+        sub = labels[y0:y0 + mask.shape[0], x0:x0 + mask.shape[1]]
+        sub[mask & (sub == -2)] = index
     left = (labels == -2)
     if left.any():
         count, comp = cv2.connectedComponents(left.astype(np.uint8), connectivity=8)
@@ -85,7 +104,7 @@ def split_overlay(overlay_path, regions, out_dir, margin=MARGIN):
         crop = rgba[y0:y1, x0:x1].copy()
         crop[~mine[y0:y1, x0:x1]] = 0
         path = out / f"clean_{region['id']}.png"
-        Image.fromarray(crop, 'RGBA').save(path)
+        Image.fromarray(crop, 'RGBA').save(path, compress_level=3)
         layers.append({'id': region['id'], 'file': str(path), 'x': x0, 'y': y0, 'w': x1 - x0, 'h': y1 - y0,
                        'pixels': int(mine.sum())})
     unassigned = int((labels == -2).sum())
@@ -97,7 +116,7 @@ def split_overlay(overlay_path, regions, out_dir, margin=MARGIN):
         crop = rgba[y0:y1, x0:x1].copy()
         crop[~mine[y0:y1, x0:x1]] = 0
         path = out / 'clean_REST.png'
-        Image.fromarray(crop, 'RGBA').save(path)
+        Image.fromarray(crop, 'RGBA').save(path, compress_level=3)
         layers.append({'id': 'REST', 'file': str(path), 'x': x0, 'y': y0, 'w': x1 - x0, 'h': y1 - y0, 'pixels': unassigned})
     return layers
 
@@ -326,9 +345,12 @@ def protect_opaque_balloons(result, manifest_path, regions_by_id, *, experimenta
                 ink_clipped.append(rid)
             clipped[rid]=int(outside.sum());target[outside]=0
     if clipped or restored:
-        Image.fromarray(overlay,'RGBA').save(overlay_path)
+        Image.fromarray(overlay,'RGBA').save(overlay_path, compress_level=3)
     if clipped:
+        clipped_set=set(clipped)
         result['geometry_clipped']=clipped
+        if 'applied' in result:
+            result['applied']=[rid for rid in result['applied'] if rid not in clipped_set]
         result['review_ids']=list(dict.fromkeys(result.get('review_ids',[])+list(clipped)))
     if ink_clipped:
         result['ink_clipped_ids'] = ink_clipped
