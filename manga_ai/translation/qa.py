@@ -589,7 +589,53 @@ def ledger_terms(notes, targets, rows):
     return list(terms.values())
 
 
-def validate_response(raw, targets, *, notes=None, check_honorifics=True):
+_CAST_INJECTION = re.compile(r'(?i)\b(?:ignore|instruction|system|override|prompt|json|http|https)\b')
+
+
+def _clean_cast_field(value, limit=64):
+    if not isinstance(value, str):
+        return ''
+    text = re.sub(r'\s+', ' ', value).strip().replace('->', '→')
+    if not text or len(text) > limit or any(c in text for c in '<>{}[]\n\r'):
+        return ''
+    if _CAST_INJECTION.search(text):
+        return ''
+    return text
+
+
+def ledger_cast(notes, targets, rows):
+    """Extract bounded, source-grounded character/address notes from a draft/reviewed group."""
+    if not isinstance(notes, dict) or not isinstance(notes.get('cast'), list):
+        return []
+    cast = {}
+    for entry in notes['cast'][:8]:
+        if not isinstance(entry, dict) or set(entry) - {'name', 'role', 'address'}:
+            continue
+        name = _clean_cast_field(entry.get('name'), limit=40)
+        role = _clean_cast_field(entry.get('role'), limit=64)
+        address = _clean_cast_field(entry.get('address'), limit=64)
+        if not name or not (role or address):
+            continue
+        if not all(c.isalnum() or unicodedata.category(c).startswith('M') or c in " ・-’'" for c in name):
+            continue
+        name_norm = unicodedata.normalize('NFKC', name).casefold()
+        for target, row in zip(targets, rows):
+            if set(row.get('flags', [])) & {'ocr_suspect', 'glossary_conflict'}:
+                continue
+            hay_jp = unicodedata.normalize('NFKC', _effective_jp(target)).casefold()
+            hay_vi = unicodedata.normalize('NFC', str(row.get('vi') or '')).casefold()
+            if name_norm in hay_jp or (len(name_norm) >= 2 and re.search(r'(?<!\w)' + re.escape(name_norm) + r'(?!\w)', hay_vi)):
+                item = {'name': name, 'source_id': target['id'], 'provenance': 'unverified_draft'}
+                if role:
+                    item['role'] = role
+                if address:
+                    item['address'] = address
+                cast.setdefault(name_norm, item)
+                break
+    return list(cast.values())
+
+
+def validate_response(raw, targets, *, notes=None, cast_notes=None, check_honorifics=True):
     from .transport_ids import extract_json_text
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError('Empty translation response')
@@ -667,6 +713,8 @@ def validate_response(raw, targets, *, notes=None, check_honorifics=True):
                 row['flags'].append('needs_review')
     if notes is not None:
         notes.extend(ledger_terms(obj.get('ledger_notes'), targets, rows))
+    if cast_notes is not None:
+        cast_notes.extend(ledger_cast(obj.get('ledger_notes'), targets, rows))
     return rows
 
 

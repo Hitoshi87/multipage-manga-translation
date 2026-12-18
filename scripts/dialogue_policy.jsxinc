@@ -9,7 +9,9 @@ var MTADialogue=(function(){
     }
     function entry(value){
         if(value.dialogue_review!==undefined&&typeof value.dialogue_review!=='boolean')throw Error('Cấu hình kiểm tra ngữ cảnh cần bật hoặc tắt.');
+        if(value.preserve_custom_names!==undefined&&typeof value.preserve_custom_names!=='boolean')throw Error('Cấu hình giữ tên nhân vật tự đặt cần bật hoặc tắt.');
         var out={name:name(value.name),dialogue_review:value.dialogue_review!==false};
+        if(value.preserve_custom_names!==undefined)out.preserve_custom_names=value.preserve_custom_names;
         if(!out.name||out.name.length>200)throw Error('Nhập tên bộ truyện (tối đa 200 ký tự).');
         for(var i=0;i<fields.length;i++){
             var key=fields[i],limit=key==='glossary'?12000:6000,text=value[key]===undefined?'':value[key];
@@ -40,7 +42,9 @@ var MTADialogue=(function(){
         var out={},k;for(k in prior)out[k]=prior[k];
         if(!hasRun){if(saved){for(var i=0;i<fields.length;i++)out[fields[i]]=saved[fields[i]];out.dialogue_review=saved.dialogue_review;
                 if(saved.style_examples!==undefined)out.style_examples=saved.style_examples;else delete out.style_examples;
-                if(saved.forbidden_terms!==undefined)out.forbidden_terms=saved.forbidden_terms.slice(0);else delete out.forbidden_terms;}
+                if(saved.forbidden_terms!==undefined)out.forbidden_terms=saved.forbidden_terms.slice(0);else delete out.forbidden_terms;
+                if(saved.preserve_custom_names===true||(saved.preserve_custom_names!==false&&/(?:→|->)/.test(saved.glossary||'')))out.preserve_custom_names=true;
+                else delete out.preserve_custom_names;}
             else if(out.dialogue_review===undefined)out.dialogue_review=true;}
         return out;
     }
@@ -57,10 +61,11 @@ var MTADialogue=(function(){
         forbidden.helpTip='Để tự thay từ cấm, ghi trong glossary một dòng dạng Tên cũ / Tên khác → Tên đã chốt.';
         var examples=field('Mẫu thoại trước → sau (tối đa 1500 ký tự)',current.style_examples||'',true);
         var review=d.add('checkbox',undefined,'Kiểm tra nghĩa, văn phong và xưng hô sau mỗi nhóm (1 lượt API kiểm tra)');review.value=current.dialogue_review;
+        var preserveNames=d.add('checkbox',undefined,'Giữ nguyên tên nhân vật tự đặt trong từ điển (không tự ghi đè theo bộ)');preserveNames.value=current.preserve_custom_names!==false;
         d.add('statictext',undefined,'Lưu cho vol/project mới. Lượt đang tiếp tục giữ quy tắc cũ để tránh thay cấu hình giữa chừng.');
         var message=d.add('statictext',undefined,'');message.characters=85;
         var buttons=d.add('group');buttons.alignment='right';var ok=buttons.add('button',undefined,'Lưu');buttons.add('button',undefined,'Hủy',{name:'cancel'});
-        ok.onClick=function(){try{var result=entry({name:series.text,general_prompt:context.text,style_prompt:style.text,address_policy:policy.text,glossary:glossary.text,localization_policy:current.localization_policy,dialogue_review:review.value,forbidden_terms:parseTerms(forbidden.text),style_examples:examples.text});save(result);d.close(1);}catch(e){message.text=String(e.message||e);}};
+        ok.onClick=function(){try{var result=entry({name:series.text,general_prompt:context.text,style_prompt:style.text,address_policy:policy.text,glossary:glossary.text,localization_policy:current.localization_policy,dialogue_review:review.value,preserve_custom_names:preserveNames.value,forbidden_terms:parseTerms(forbidden.text),style_examples:examples.text});save(result);d.close(1);}catch(e){message.text=String(e.message||e);}};
         d.show();
     }
     return {entry:entry,library:library,find:find,merge:merge,edit:edit,parseTerms:parseTerms};

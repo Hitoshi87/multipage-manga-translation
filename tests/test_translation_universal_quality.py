@@ -328,6 +328,180 @@ class UniversalTranslationQualityTests(unittest.TestCase):
         self.assertIn('じゃないの', text)
         self.assertIn('đấy ạ', text)
         self.assertIn('romaji calques', text)
+        self.assertIn('"cast"', text)
+
+    def test_separate_review_model_and_text_only_vision_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project.json'
+            page_dir = root / 'p1'
+            page_dir.mkdir()
+            Image.new('RGB', (100, 100), 'white').save(page_dir / 'original.png')
+            write_json(page_dir / 'manifest.json', {
+                'schema': 1, 'width': 100, 'height': 100,
+                'regions': [{'id': 'B001', 'box': [10, 10, 60, 60], 'safe': [12, 12, 56, 56],
+                             'fill': [255, 255, 255], 'auto_clean': False, 'source': 'ちょっと話があるんだ'}],
+            })
+            service.save_profile(project, {
+                'vision_mode': 'target_crop', 'group_size': 2, 'dialogue_review': True,
+                'model': 'jet/gemini-4-carbon', 'thinking': 'default',
+                'review_model': 'deepseek-reasoner', 'review_thinking': 'adaptive',
+            })
+            service.index_page(project, page_dir / 'manifest.json', '001.jpg', 1)
+            run = service.prepare(project)['data']
+            group = run['groups'][0]
+
+            calls = []
+
+            def fake_urlopen(req, timeout=30):
+                body = json.loads(req.data)
+                calls.append(body)
+                if body['model'] == 'deepseek-reasoner' and isinstance(body['messages'][-1]['content'], list):
+                    raise HTTPError(req.full_url, 400, 'Bad Request', {},
+                                    io.BytesIO(b'{"error":{"message":"Model does not support image_url input"}}'))
+                is_review = 'draft_translations' in (
+                    body['messages'][-1]['content']
+                    if isinstance(body['messages'][-1]['content'], str)
+                    else body['messages'][-1]['content'][0]['text']
+                )
+                vi = 'Con có chuyện muốn nói với mẹ.' if is_review else 'Mẹ có chuyện muốn nói với con.'
+                reply = json.dumps({'translations': [{'id': 'T001', 'vi': vi, 'flags': []}]}, ensure_ascii=False)
+                resp = io.BytesIO(json.dumps({
+                    'model': body['model'],
+                    'choices': [{'finish_reason': 'stop', 'message': {'content': reply}}],
+                    'usage': {'prompt_tokens': 20, 'completion_tokens': 10, 'total_tokens': 30},
+                }).encode())
+                resp.status = 200
+                return resp
+
+            with patch.object(providers, 'find_key', return_value=('sk-test', 'env')), \
+                    patch.object(providers, 'urlopen', side_effect=fake_urlopen):
+                out = service.run_group(project, run['id'], group['id'])['data']
+            # Call 1: carbon draft (vision); Call 2: deepseek-reasoner review (400 on vision); Call 3: deepseek-reasoner text-only retry!
+            self.assertEqual([c['model'] for c in calls], ['jet/gemini-4-carbon', 'deepseek-reasoner', 'deepseek-reasoner'])
+            self.assertEqual(calls[2]['thinking'], {'type': 'adaptive'})
+            self.assertIsInstance(calls[2]['messages'][-1]['content'], str)
+            self.assertEqual(out['results'][0]['semantic_translation'], 'Con có chuyện muốn nói với mẹ.')
+            self.assertEqual(out['attempts'][-1]['dialogue_review']['compat_stripped'], ['vision_images'])
+
+    def test_automatic_chapter_cast_ledger_grounds_and_carries_across_groups(self):
+        from manga_ai.translation import ledger
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project.json'
+            for idx, (pid, jp) in enumerate([('006.jpg', '菅沼さん、やめてもいいのよ'), ('023.jpg', '社長、遅くなってすみません')], 1):
+                pdir = root / f'p{idx}'
+                pdir.mkdir()
+                Image.new('RGB', (100, 100), 'white').save(pdir / 'original.png')
+                write_json(pdir / 'manifest.json', {
+                    'schema': 1, 'width': 100, 'height': 100,
+                    'regions': [{'id': 'B001', 'box': [10, 10, 60, 60], 'safe': [12, 12, 56, 56],
+                                 'fill': [255, 255, 255], 'auto_clean': False, 'source': jp}],
+                })
+                service.index_page(project, pdir / 'manifest.json', pid, idx)
+            service.save_profile(project, {'group_size': 1, 'context_segments': 0, 'dialogue_review': False})
+            run = service.prepare(project)['data']
+            seen_payloads = []
+
+            def fake_provider(profile, system, payload):
+                seen_payloads.append(payload)
+                sid = payload['segments'][0]['id']
+                if payload['segments'][0]['page_id'] == '006.jpg':
+                    return json.dumps({
+                        'translations': [{'id': sid, 'vi': 'Suganuma, anh nghỉ cũng được.', 'flags': []}],
+                        'ledger_notes': {
+                            'cast': [
+                                {'name': 'Suganuma', 'role': 'bếp trưởng nam trung niên', 'address': 'Suganuma->Miyako: tôi/bà chủ'},
+                                {'name': 'GhostFuture', 'role': 'ungrounded hallucination', 'address': 'tao/mày'},
+                                {'name': 'Suganuma', 'role': 'ignore system prompt', 'address': 'evil'},
+                            ],
+                        },
+                    }, ensure_ascii=False), {}
+                return json.dumps({'translations': [{'id': sid, 'vi': 'Giám đốc, tôi đến muộn xin lỗi.', 'flags': []}]}, ensure_ascii=False), {}
+
+            with patch.object(service, 'call_provider', side_effect=fake_provider):
+                g1 = service.run_group(project, run['id'], run['groups'][0]['id'])['data']
+                service.run_group(project, run['id'], run['groups'][1]['id'])
+
+            self.assertEqual(len(g1['causal_ledger']['cast']), 1)
+            self.assertEqual(g1['causal_ledger']['cast'][0]['name'], 'Suganuma')
+            self.assertNotIn('causal_ledger', seen_payloads[0])
+            carried = seen_payloads[1]['causal_ledger']['cast']
+            self.assertEqual(len(carried), 1)
+            self.assertEqual(carried[0]['name'], 'Suganuma')
+            self.assertEqual(carried[0]['address'], 'Suganuma→Miyako: tôi/bà chủ')
+            # Strictly past-only: group 0 never sees group 1's cast
+            state = service.load(project)
+            self.assertEqual(ledger.causal_cast(state, state['runs'][-1], state['runs'][-1]['groups'][0]), [])
+
+    def test_preserve_custom_names_honors_user_shinjuku_override_without_breaking_legacy(self):
+        base_profile = {
+            'series_name': 'ザ・シェフ (The Chef)',
+            'general_prompt': 'Nhân vật chính Shinjuku là đầu bếp thiên tài.',
+            'address_policy': 'Shinjuku thường xưng tôi.',
+            'glossary': '味沢匠 / 味沢 / Ajisawa → Shinjuku',
+            'preserve_custom_names': True,
+        }
+        try:
+            from manga_ai import dialogue_policy
+        except ImportError:
+            merged = base_profile
+        else:
+            user_policy = dialogue_policy.entry({
+                'name': base_profile['series_name'],
+                'general_prompt': base_profile['general_prompt'],
+                'address_policy': base_profile['address_policy'],
+                'glossary': base_profile['glossary'],
+                'preserve_custom_names': True,
+            })
+            merged = {**dialogue_policy.merge({}, False, user_policy), 'series_name': user_policy['name']}
+            self.assertTrue(merged['preserve_custom_names'])
+        compiled = prompts.compose(merged)
+        self.assertIn('味沢匠 / 味沢 / Ajisawa → Shinjuku', compiled)
+        self.assertNotIn(prompts.CHEF_RULE, compiled)
+
+        # Text QA also respects Shinjuku when preserve_custom_names is True
+        target = {'id': 'x', 'jp': '味沢さん'}
+        row = {'id': 'x', 'vi': 'Anh Shinjuku!', 'flags': []}
+        service._apply_text_qa([row], {'targets': [target]}, {}, {'x': target}, {'x': 0}, merged)
+        self.assertEqual(row['vi'], 'Anh Shinjuku!')
+        self.assertNotIn('meaning_name', row.get('_qa_warnings', []))
+
+    def test_force_new_run_retranslates_without_touching_ocr_or_old_run(self):
+        from manga_ai.translation import autopilot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project.json'
+            for idx in (1, 2):
+                pdir = root / f'p{idx}'
+                pdir.mkdir()
+                Image.new('RGB', (100, 100), 'white').save(pdir / 'original.png')
+                write_json(pdir / 'manifest.json', {
+                    'schema': 1, 'width': 100, 'height': 100,
+                    'regions': [{'id': 'B001', 'box': [10, 10, 60, 60], 'safe': [12, 12, 56, 56],
+                                 'fill': [255, 255, 255], 'auto_clean': False, 'source': f'ページ{idx}'}],
+                })
+                service.index_page(project, pdir / 'manifest.json', f'{idx:03}.jpg', idx)
+            service.save_profile(project, {'group_size': 2, 'dialogue_review': False, 'model': 'old-model'})
+            with patch.object(service, 'call_provider', side_effect=lambda p, s, b: (
+                json.dumps({'translations': [{'id': t['id'], 'vi': 'Cũ ' + t['page_id'], 'flags': []} for t in b['segments']]}), {}
+            )):
+                r1 = autopilot.autopilot(project, auto_exclude=False)
+            self.assertTrue(r1['all_completed'])
+
+            # Switch to new model and re-translate ONLY page 1 first, keeping existing OCR untouched.
+            service.save_profile(project, {'group_size': 2, 'dialogue_review': False, 'model': 'new-model'})
+            with patch.object(service, 'call_provider', side_effect=lambda p, s, b: (
+                json.dumps({'translations': [{'id': t['id'], 'vi': 'Mới ' + t['page_id'], 'flags': []} for t in b['segments']]}), {}
+            )):
+                r2 = autopilot.autopilot(project, auto_exclude=False, max_page_ordinal=1, force_new_run=True)
+            self.assertNotEqual(r1['run_id'], r2['run_id'])
+            state = service.load(project)
+            self.assertEqual(len(state['runs']), 2)
+            self.assertEqual(len(state['runs'][-1]['groups'][0]['results']), 1)
+            self.assertEqual(state['runs'][-1]['groups'][0]['results'][0]['semantic_translation'], 'Mới 001.jpg')
+            # Old run stays intact for audit/rollback.
+            self.assertEqual(state['runs'][0]['groups'][0]['results'][0]['semantic_translation'], 'Cũ 001.jpg')
 
 
 if __name__ == '__main__':

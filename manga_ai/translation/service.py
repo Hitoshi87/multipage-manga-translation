@@ -147,10 +147,10 @@ SOFT_PROFILE_FIELDS = frozenset({'glossary', 'localization_policy', 'forbidden_t
 
 def save_profile(path, profile):
     allowed = ('series_name', 'general_prompt', 'style_prompt', 'style_examples', 'localization_policy', 'glossary',
-               'base_url', 'model', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'temperature', 'key_env', 'group_size',
+               'base_url', 'model', 'review_model', 'review_thinking', 'max_tokens', 'timeout', 'retries', 'json_mode', 'thinking', 'temperature', 'key_env', 'group_size',
                'input_price_per_million', 'output_price_per_million', 'auto_accept',
                'provider_kind', 'max_input_chars', 'context_segments', 'vision_mode', 'cast_prompt', 'strip_honorifics',
-               'address_policy', 'dialogue_review', 'scene_context', 'forbidden_terms', 'series_memory', 'local_stream', 'local_base_url', 'local_model', 'allow_cloud_fallback')
+               'address_policy', 'dialogue_review', 'preserve_custom_names', 'scene_context', 'forbidden_terms', 'series_memory', 'local_stream', 'local_base_url', 'local_model', 'allow_cloud_fallback')
     if any(k not in allowed for k in profile):
         raise ValueError('Trường cấu hình không hợp lệ')
     state = load(path)
@@ -188,6 +188,25 @@ def save_profile(path, profile):
         if not isinstance(terms, list) or not all(isinstance(term, str) and is_latin_name(term.strip()) for term in terms):
             raise ValueError('Từ cấm phải là danh sách tên hoặc thuật ngữ viết bằng chữ Latin')
         defaults['forbidden_terms'] = list(dict.fromkeys(term.strip() for term in terms))
+    if 'review_model' in defaults:
+        rm = defaults['review_model']
+        if rm is None or (isinstance(rm, str) and not rm.strip()):
+            defaults.pop('review_model')
+        elif not isinstance(rm, str) or len(rm.strip()) > 200 or any(c.isspace() for c in rm.strip()):
+            raise ValueError('Tên model biên tập (review_model) không hợp lệ')
+        else:
+            defaults['review_model'] = rm.strip()
+    if 'review_thinking' in defaults:
+        rt = defaults['review_thinking']
+        if rt is None or (isinstance(rt, str) and not rt.strip()):
+            defaults.pop('review_thinking')
+        elif rt not in ('default', 'disabled', 'enabled', 'adaptive', 'adaptive_max'):
+            raise ValueError('Mức lý luận biên tập (review_thinking) không hợp lệ')
+    if 'preserve_custom_names' in defaults:
+        if type(defaults['preserve_custom_names']) is not bool:
+            raise ValueError('Cấu hình giữ tên nhân vật tự đặt phải là bật hoặc tắt')
+        if not defaults['preserve_custom_names']:
+            defaults.pop('preserve_custom_names')
     defaults = chef_profile(defaults)
     if (defaults.get('series_memory') or {}).get('repair_context') and (
             not defaults.get('dialogue_review') or defaults.get('vision_mode') != 'off'):
@@ -1258,8 +1277,8 @@ def refresh_stream_profile(run, profile):
     return True
 
 
-def prepare_stream(path, max_page_ordinal):
-    """Append bounded chronological groups to a frozen streaming run."""
+def prepare_stream(path, max_page_ordinal, *, force_new=False):
+    """Append bounded chronological groups to a frozen streaming run (or start a fresh one)."""
     from .grouping import build_groups
     from .vision import MAX_PAGES
     if type(max_page_ordinal) is not int or max_page_ordinal < 1:
@@ -1267,13 +1286,13 @@ def prepare_stream(path, max_page_ordinal):
     state=load(path)
     if not state['profiles'] or not state['pages']:
         raise ValueError('Cần cấu hình series và index ít nhất một trang')
-    existing=state['runs'][-1] if state['runs'] else None
+    existing = None if force_new else (state['runs'][-1] if state['runs'] else None)
     if existing and existing.get('streaming'):
         max_page_ordinal=max(max_page_ordinal,existing.get('max_page_ordinal',0))
     segments=[s for p in state['pages'] if p['ordinal']<=max_page_ordinal for s in p['segments']]
     ready=[s for s in segments if s.get('jp') and s.get('source_status')!='excluded']
     blocked=[s['id'] for s in segments if not s.get('jp') and s.get('source_status')!='excluded']
-    run=state['runs'][-1] if state['runs'] else None
+    run = existing
     if not run or not run.get('streaming'):
         profile = _profile_for_new_run(state)
         settings = profile['values']
@@ -1410,7 +1429,9 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
 
     terms = profile.get('forbidden_terms', [])
     replacements = glossary_replacements(profile.get('glossary', ''), terms) if terms else {}
-    chef = is_chef(profile.get('series_name')) and CHEF_RULE in profile.get('glossary', '')
+    chef = (is_chef(profile.get('series_name'))
+            and CHEF_RULE in profile.get('glossary', '')
+            and not profile.get('preserve_custom_names'))
     strip_suffixes = run.get('translation_quality_version', 0) >= 2 and profile.get('strip_honorifics', True)
     current_rows = {row['id']: row for row in rows}
     ordered_ids = list(sources)
@@ -1534,11 +1555,13 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
 def _group_context(path, state, run, group, current, positions, profile, *, explain=False, scene_plan=None):
     from .grouping import completed_before, payload_for_group, prior_readings
     from .dialogue import chef_conflict, prior_translations, scene_translations
-    from .ledger import causal_ledger, repeating_jp_terms
+    from .ledger import causal_cast, causal_ledger, repeating_jp_terms
     from .prompts import LEDGER_OUTPUT, VISION_LABELS
 
     scene = run.get('scene_context_version') == 1
-    chef = is_chef(profile.get('series_name')) and CHEF_RULE in profile.get('glossary', '')
+    chef = (is_chef(profile.get('series_name'))
+            and CHEF_RULE in profile.get('glossary', '')
+            and not profile.get('preserve_custom_names'))
 
     def stale_name(item):
         jp = item.get('jp') or current.get(item.get('id'), {}).get('jp', '')
@@ -1662,8 +1685,27 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
         trial = {**payload, 'causal_ledger': {'terms': selected_terms + [term]}}
         if fits(trial):
             selected_terms.append(term)
-    if selected_terms:
-        payload['causal_ledger'] = {'terms': selected_terms}
+    selected_cast = []
+    for entry in causal_cast(state, run, group):
+        if chef and any(
+            isinstance(entry.get(k), str) and re.search(r'(?i)\b(?:Shinjuku|Ajizawa)\b', entry[k])
+            for k in ('name', 'role', 'address')
+        ):
+            continue
+        ledger_obj = {}
+        if selected_terms:
+            ledger_obj['terms'] = selected_terms
+        ledger_obj['cast'] = selected_cast + [entry]
+        trial = {**payload, 'causal_ledger': ledger_obj}
+        if fits(trial):
+            selected_cast.append(entry)
+    if selected_terms or selected_cast:
+        ledger_obj = {}
+        if selected_terms:
+            ledger_obj['terms'] = selected_terms
+        if selected_cast:
+            ledger_obj['cast'] = selected_cast
+        payload['causal_ledger'] = ledger_obj
     selected_repeating = []
     for item in repeating_jp_terms(state, run, group, existing={t['jp'] for t in selected_terms},
                                    glossary=profile.get('glossary', '')):
@@ -1822,8 +1864,8 @@ def preview_group(path, run_id, group_id, *, semantic_terms=False):
 
 def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_on_memory_unavailable=False):
     from .grouping import prior_readings, reading_order
-    from .ledger import causal_ledger
-    from .qa import ledger_terms
+    from .ledger import causal_cast, causal_ledger
+    from .qa import ledger_cast, ledger_terms
     state = load(path)
     run = next((r for r in state['runs'] if r['id']==run_id),None)
     if not run: raise ValueError('Không tìm thấy run')
@@ -1939,7 +1981,9 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_
         finally:
             stage_seconds['draft_seconds'] = 0 if rereview_only else time.monotonic()-started_draft
         notes = []
-        rows = validate_response(raw, group['targets'], notes=notes, check_honorifics=profile.get('strip_honorifics', True))
+        cast_notes = []
+        rows = validate_response(raw, group['targets'], notes=notes, cast_notes=cast_notes,
+                                 check_honorifics=profile.get('strip_honorifics', True))
         draft_text={r['id']:r['vi'] for r in rows}
         meta=dict(meta or {})
         if draft_context is not None:
@@ -2087,6 +2131,11 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_
             current_terms = causal_ledger(latest, run, group)
             if any(term not in current_terms for term in selected_terms):
                 raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
+        selected_cast = (payload.get('causal_ledger') or {}).get('cast') or []
+        if selected_cast:
+            current_cast = causal_cast(latest, run, group)
+            if any(entry not in current_cast for entry in selected_cast):
+                raise ValueError('Ngữ cảnh bản dịch đã thay đổi trong khi dịch; hãy thử lại nhóm')
         if payload.get('prior_readings'):
             reading_group = group
             if scene_plan is not None:
@@ -2136,8 +2185,17 @@ def run_group(path, run_id, group_id, cancel=None, *, rereview_only=False, fail_
                     rows[index] = {'id': repaired['id'], 'vi': repaired['semantic_translation'], 'flags': repaired['flags']}
         final_terms = ledger_terms({'terms': [{'jp': note['jp'], 'vi': note['vi']} for note in notes]},
                                    group['targets'], rows)
-        if final_terms:
-            group['causal_ledger'] = {'terms': final_terms}
+        final_cast = ledger_cast(
+            {'cast': [{k: v for k, v in item.items() if k in ('name', 'role', 'address')} for item in cast_notes]},
+            group['targets'], rows,
+        )
+        if final_terms or final_cast:
+            ledger_saved = {}
+            if final_terms:
+                ledger_saved['terms'] = final_terms
+            if final_cast:
+                ledger_saved['cast'] = final_cast
+            group['causal_ledger'] = ledger_saved
         elif rereview_only:
             group.pop('causal_ledger', None)
         group['status']='completed'

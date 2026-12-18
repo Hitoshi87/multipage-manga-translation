@@ -2878,7 +2878,14 @@
         easyModelRow.add('statictext',undefined,'Lý luận:');
         var easyThinkingModes=['auto','adaptive','disabled','default','enabled','adaptive_max'];
         var easyThinking=easyModelRow.add('dropdownlist',undefined,['Tự động theo model','Bật thích ứng','Tắt','Theo mặc định API','Bật kiểu cũ','Thích ứng · Max']);easyThinking.selection=0;
-        easyThinking.helpTip='Max tăng mức lý luận và có thể tốn thêm token. Đã thử với Haiku 5.5 qua Vilao. Lượt đang chạy dùng cấu hình đã lưu.';
+        easyThinking.helpTip='Tự động bật thích ứng với model suy luận hiện đại (Gemini, Claude, GPT-5, o3, DeepSeek, Qwen3). Nếu API không hỗ trợ, công cụ tự bỏ an toàn.';
+        var easyReviewRow=easyTab.add('group');var easyReviewLabel=easyReviewRow.add('statictext',undefined,'Model biên tập:');easyReviewLabel.characters=17;
+        var easyReviewModel=easyReviewRow.add('edittext',undefined,'');easyReviewModel.characters=48;
+        easyReviewModel.helpTip='Tuỳ chọn: nhập model mạnh hơn để rà xưng hô & văn phong sau mỗi nhóm (để trống = dùng chung Tên model ở trên).';
+        easyReviewRow.add('statictext',undefined,'Lý luận:');
+        var easyReviewThinkingModes=['','adaptive','disabled','default','enabled','adaptive_max'];
+        var easyReviewThinking=easyReviewRow.add('dropdownlist',undefined,['Theo model dịch','Bật thích ứng','Tắt','Theo mặc định API','Bật kiểu cũ','Thích ứng · Max']);easyReviewThinking.selection=0;
+        easyReviewThinking.helpTip='Mức suy luận riêng cho lượt biên tập (dialogue review).';
         var easyKeyRow=easyTab.add('group');var easyKeyLabel=easyKeyRow.add('statictext',undefined,'API key:');easyKeyLabel.characters=17;
         var easyKey=easyKeyRow.add('edittext',undefined,'',{noecho:true});easyKey.characters=48;
         var easyKeyInfo=easyTab.add('statictext',undefined,'Đang kiểm tra API key…');easyKeyInfo.characters=90;
@@ -2905,7 +2912,7 @@
         var easyKeepPsd=easyTab.add('checkbox',undefined,'Lưu thêm file PSD (nặng hơn; mặc định chỉ lưu Photoshop PDF giữ layer)');easyKeepPsd.value=false;
         var easyAutoMemory=easyTab.add('checkbox',undefined,'Tự nối Series Memory đã tạo sẵn theo tên bộ truyện (ở thư mục project hoặc cha)');easyAutoMemory.value=true;
         var easyNote=easyTab.add('statictext',undefined,'',{multiline:true});easyNote.preferredSize=[740,84];
-        controls.push(easyPdfKind,easyColor,easyChoose,easyPickPages,easyOutChoose,easyEngineChoice,easyEnvButton,easyName,easyMode,easyHost,easyModelName,easyThinking,easyKey,easyStart,easyTry,easyDirect,easySupervised,easyReport,easyReview,easyKeepPsd,easyAutoMemory,easySavedDraft);
+        controls.push(easyPdfKind,easyColor,easyChoose,easyPickPages,easyOutChoose,easyEngineChoice,easyEnvButton,easyName,easyMode,easyHost,easyModelName,easyThinking,easyReviewModel,easyReviewThinking,easyKey,easyStart,easyTry,easyDirect,easySupervised,easyReport,easyReview,easyKeepPsd,easyAutoMemory,easySavedDraft);
         function easySay(text){easyNote.text=text;status.text=text;if(!supervisedPath)win.update();}
         function easyRefreshKey(){
             try{
@@ -2915,14 +2922,18 @@
         }
         // Host and model are remembered (not secret); the key goes only to the per-user key file.
         var easySettingsFile=new File('~/.manga_typesetter/easy_settings.json');
-        try{if(easySettingsFile.exists){var es=MJSON.parse(MTA.read(easySettingsFile));if(es.base_url)easyHost.text=es.base_url;if(es.model)easyModelName.text=es.model;for(var et=0;et<easyThinkingModes.length;et++)if(es.thinking===easyThinkingModes[et])easyThinking.selection=et;}}catch(_){}
+        try{if(easySettingsFile.exists){var es=MJSON.parse(MTA.read(easySettingsFile));if(es.base_url)easyHost.text=es.base_url;if(es.model)easyModelName.text=es.model;for(var et=0;et<easyThinkingModes.length;et++)if(es.thinking===easyThinkingModes[et])easyThinking.selection=et;if(es.review_model)easyReviewModel.text=es.review_model;for(var rt=0;rt<easyReviewThinkingModes.length;rt++)if(es.review_thinking===easyReviewThinkingModes[rt])easyReviewThinking.selection=rt;}}catch(_){}
         function easySaveApi(){
-            var host=easyHost.text.replace(/^\s+|\s+$/g,''),model=easyModelName.text.replace(/^\s+|\s+$/g,'');
+            var host=easyHost.text.replace(/^\s+|\s+$/g,''),model=easyModelName.text.replace(/^\s+|\s+$/g,''),rmodel=easyReviewModel.text.replace(/^\s+|\s+$/g,'');
             if(!/^https:\/\/[^\s\/]+/.test(host))throw Error('Host phải bắt đầu bằng https:// (ví dụ https://api.vilao.ai/v1).');
             if(!model)throw Error('Hãy nhập tên model.');
-            easyHost.text=host;easyModelName.text=model;
+            easyHost.text=host;easyModelName.text=model;easyReviewModel.text=rmodel;
             var dir=new Folder('~/.manga_typesetter');if(!dir.exists)dir.create();
-            MTA.write(easySettingsFile,MJSON.stringify({base_url:host,model:model,thinking:easyThinkingModes[easyThinking.selection.index]}));
+            var savedObj={base_url:host,model:model,thinking:easyThinkingModes[easyThinking.selection.index]};
+            if(rmodel)savedObj.review_model=rmodel;
+            var rthink=easyReviewThinkingModes[easyReviewThinking.selection.index];
+            if(rthink)savedObj.review_thinking=rthink;
+            MTA.write(easySettingsFile,MJSON.stringify(savedObj));
             var value=easyKey.text.replace(/^\s+|\s+$/g,'');
             if(value){
                 var keyFile=new File(dir.fsName+'/'+EASY_KEY_ENV+'.key');MTA.write(keyFile,value);
@@ -2933,7 +2944,7 @@
             if(lastEnv)easyRenderPlan(lastEnv);
         }
         easyHost.onChange=function(){try{easySaveApi();}catch(e){easySay(e.message);}};
-        easyModelName.onChange=easyThinking.onChange=easyHost.onChange;
+        easyModelName.onChange=easyThinking.onChange=easyReviewModel.onChange=easyReviewThinking.onChange=easyHost.onChange;
         easyKey.onChange=easyHost.onChange;
         var easyOutput=null, lastEnv=null, lastEnvProfile=null;
         function easyOutFolder(sourceKey){
@@ -3017,11 +3028,18 @@
             var p=MTADialogue.merge(prior,!!(st&&st.runs&&st.runs.length),saved);
             p.series_name=seriesName;
             var localOrHybrid=prior.provider_kind==='local_openai_compatible'||prior.provider_kind==='hybrid_openai_compatible';
-            if(!localOrHybrid){p.base_url=easyHost.text;p.model=easyModelName.text;}
-            p.group_size=prior.group_size||20;p.max_input_chars=prior.max_input_chars||64000;p.max_tokens=prior.max_tokens||8192;p.timeout=prior.timeout||90;p.retries=prior.retries===undefined?0:prior.retries;p.json_mode=true;p.context_segments=prior.context_segments===undefined?12:prior.context_segments;
+            if(!localOrHybrid){
+                p.base_url=easyHost.text;p.model=easyModelName.text;
+                var rm=typeof easyReviewModel!=='undefined'&&easyReviewModel?String(easyReviewModel.text||'').replace(/^\s+|\s+$/g,''):'';
+                if(rm)p.review_model=rm;else delete p.review_model;
+                var rt=typeof easyReviewThinking!=='undefined'&&easyReviewThinking&&easyReviewThinking.selection?easyReviewThinkingModes[easyReviewThinking.selection.index]:'';
+                if(rt)p.review_thinking=rt;else delete p.review_thinking;
+            }
+            p.group_size=prior.group_size||(mode===1&&!localOrHybrid?12:20);p.max_input_chars=prior.max_input_chars||64000;p.max_tokens=prior.max_tokens||8192;p.timeout=prior.timeout||90;p.retries=prior.retries===undefined?0:prior.retries;p.json_mode=true;p.context_segments=prior.context_segments===undefined?12:prior.context_segments;
             var picked=typeof easyThinking!=='undefined'&&easyThinking.selection?easyThinkingModes[easyThinking.selection.index]:'auto';
             var isAdaptiveHaiku=/(^|\/)claude-haiku-5-5$/i.test(p.model);
-            p.thinking=picked==='auto'?(isAdaptiveHaiku?'adaptive':'disabled'):picked;
+            var isReasoningModel=/(^|\/)(?:claude-|gemini-|gpt-5|o[134](?:$|-)|deepseek-(?:r|v4)|qwq|qwen3)/i.test(p.model);
+            p.thinking=picked==='auto'?(isReasoningModel?'adaptive':'disabled'):picked;
             if(isAdaptiveHaiku&&p.thinking==='enabled')throw Error('Claude Haiku 5.5 cần Bật thích ứng ở mục Lý luận.');
             p.vision_mode=localOrHybrid?'off':(mode===2?'page':(mode===1?'target_crop':'off'));p.key_env=p.key_env||EASY_KEY_ENV;p.auto_accept=false;
             if(!p.series_memory && p.series_memory!==false && seriesName && typeof easyAutoMemory!=='undefined' && easyAutoMemory && easyAutoMemory.value===true && typeof File!=='undefined'){

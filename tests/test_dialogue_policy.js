@@ -47,6 +47,18 @@ ctx.easyThinking.selection.index=4;
 assert.throws(()=>get("easyProfile('/new/project.json',0)"),/Bật thích ứng/);
 ctx.easyThinking.selection.index=5;
 assert.strictEqual(get("easyProfile('/new/project.json',0)").thinking,'adaptive_max');
+ctx.easyModelName={text:'jet/gemini-4-carbon'};
+ctx.easyThinking.selection.index=0;
+ctx.easyReviewModel={text:'claude-sonnet-4-5'};
+ctx.easyReviewThinkingModes=['','adaptive','disabled','default','enabled','adaptive_max'];
+ctx.easyReviewThinking={selection:{index:1}};
+const carbonBalanced=get("easyProfile('/new/project.json',1)");
+assert.strictEqual(carbonBalanced.thinking,'adaptive');
+assert.strictEqual(carbonBalanced.group_size,12);
+assert.strictEqual(carbonBalanced.review_model,'claude-sonnet-4-5');
+assert.strictEqual(carbonBalanced.review_thinking,'adaptive');
+const customGlossary=get("MTADialogue.merge({},false,MTADialogue.entry({name:'The Chef',glossary:'味沢匠 → Shinjuku'}))");
+assert.strictEqual(customGlossary.preserve_custom_names,true);
 
 // Editing is staged until Save; Cancel never mutates the original entry.
 function editor(saveIt){

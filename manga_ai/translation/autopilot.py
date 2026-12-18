@@ -120,7 +120,7 @@ def run_group_with_retry(path, run_id, group_id, *, max_attempts=3, deadline=Non
 def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_consecutive=5, auto_exclude=True,
               cancel=None, progress=None, sleep=time.sleep, now=time.monotonic, max_page_ordinal=None,
               max_groups=None, max_slice_attempts=None, retry_parked=False, ordered=False, before_last_group=None,
-              fail_on_memory_unavailable=False):
+              fail_on_memory_unavailable=False, force_new_run=False):
     """Translate every pending group of the latest (or given) run.
 
     Returns a report where `done` (`queue_done`) is True when nothing is left
@@ -143,7 +143,12 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
         if auto_exclude:
             from .triage import auto_exclude as triage_exclude
             excluded = triage_exclude(path, max_page_ordinal=max_page_ordinal)
-        run = (service.prepare_stream(path,max_page_ordinal) if max_page_ordinal is not None else service.resume_or_prepare(path))['data']
+        if force_new_run:
+            run = (service.prepare_stream(path, max_page_ordinal, force_new=True)
+                   if max_page_ordinal is not None else service.prepare(path))['data']
+        else:
+            run = (service.prepare_stream(path, max_page_ordinal)
+                   if max_page_ordinal is not None else service.resume_or_prepare(path))['data']
         run_id = run['id']
     state = service.load(path)
     run = next((r for r in state['runs'] if r['id'] == run_id), None)

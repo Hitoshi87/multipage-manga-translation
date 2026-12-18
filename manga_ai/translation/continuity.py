@@ -459,6 +459,10 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
                           'trước khi so với bản nháp. Giữ JSON như cũ.\n' + '\n'.join(rules))
     review_profile = {**profile, 'timeout': min(max(int(profile.get('timeout', 90)), 120), 180),
                       'retries': 1}
+    if isinstance(profile.get('review_model'), str) and profile['review_model'].strip():
+        review_profile['model'] = profile['review_model'].strip()
+    if isinstance(profile.get('review_thinking'), str) and profile['review_thinking'].strip():
+        review_profile['thinking'] = profile['review_thinking'].strip()
     limit = int(profile.get('max_input_chars', 24000))
     def fits():
         return len(review_system) + len(json.dumps(review_payload, ensure_ascii=False)) <= limit

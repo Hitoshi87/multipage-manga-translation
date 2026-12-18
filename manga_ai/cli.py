@@ -310,7 +310,8 @@ def _dispatch_inner(request):
                     max_page_ordinal=request.get('max_page_ordinal'), max_groups=request.get('max_groups'),
                     max_slice_attempts=request.get('max_slice_attempts'), retry_parked=request.get('retry_parked') is True,
                     ordered=request.get('ordered') is True, before_last_group=before_last_group,
-                    fail_on_memory_unavailable=request.get('fail_on_memory_unavailable') is True)
+                    fail_on_memory_unavailable=request.get('fail_on_memory_unavailable') is True,
+                    force_new_run=request.get('force_new_run') is True)
             if request.get('scan_ahead') and request.get('ordered') is True:
                 from .worker_daemon import with_scan_ahead
                 return with_scan_ahead(request['project'], request['scan_ahead'], request.get('max_page_ordinal'),

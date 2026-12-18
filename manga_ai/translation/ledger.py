@@ -46,6 +46,71 @@ def causal_ledger(state, run, group, limit=24):
     return list(terms.values())[:limit]
 
 
+def causal_cast(state, run, group, limit=12):
+    """Recover bounded chapter character/address notes strictly from earlier completed groups."""
+    from .service import same_source
+
+    sources, positions = reading_order(state)
+    current_parts = []
+    for t in group['targets']:
+        current_parts.append(str(t.get('jp') or ''))
+        vis = t.get('visual_ocr') or {}
+        if isinstance(vis, dict) and vis.get('main_text') and not vis.get('uncertain'):
+            current_parts.append(str(vis['main_text']))
+    current_text = unicodedata.normalize('NFKC', '\n'.join(current_parts)).casefold()
+    entries = {}
+    for previous in completed_before(run, group, positions):
+        stored = previous.get('causal_ledger')
+        if not isinstance(stored, dict) or not isinstance(stored.get('cast'), list):
+            continue
+        snapshots = {t['id']: t for t in previous['targets']}
+        rows = {r['id']: r for r in previous.get('results', [])}
+        for item in stored['cast']:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get('source_id')
+            name = item.get('name')
+            if not isinstance(sid, str) or not isinstance(name, str) or not name.strip():
+                continue
+            snapshot, row, source = snapshots.get(sid), rows.get(sid), sources.get(sid)
+            if not snapshot or not row or not same_source(snapshot, source) or not same_source(row, source):
+                continue
+            if set(row.get('flags', [])) & {'ocr_suspect', 'glossary_conflict'}:
+                continue
+            text = row.get('semantic_translation')
+            if not isinstance(text, str) or not text.strip():
+                continue
+            key = unicodedata.normalize('NFKC', name).casefold()
+            approved = row.get('status') == 'human_approved'
+            pos = positions.get(sid, 0)
+            prev = entries.get(key)
+            # Human-approved entries win over drafts; otherwise merge latest role/address.
+            if prev is not None and prev['approved'] and not approved:
+                continue
+            merged = {
+                'name': name.strip(),
+                'source_id': sid,
+                'provenance': 'human_approved' if approved else 'unverified_draft',
+            }
+            role = item.get('role') or (prev['entry'].get('role') if prev else '')
+            address = item.get('address') or (prev['entry'].get('address') if prev else '')
+            if isinstance(role, str) and role.strip():
+                merged['role'] = role.strip()
+            if isinstance(address, str) and address.strip():
+                merged['address'] = address.strip()
+            if not merged.get('role') and not merged.get('address'):
+                continue
+            entries[key] = {'entry': merged, 'pos': pos, 'approved': approved, 'mentioned': key in current_text}
+    ranked = sorted(
+        entries.values(),
+        key=lambda rec: (rec['mentioned'], rec['approved'], rec['pos']),
+        reverse=True,
+    )
+    picked = ranked[:limit]
+    picked.sort(key=lambda rec: rec['pos'])
+    return [rec['entry'] for rec in picked]
+
+
 def repeating_jp_terms(state, run, group, *, existing=(), glossary='', min_count=1, limit=8):
     """Find JP proper-noun/dish/place phrases seen >= min_count times in earlier completed groups.
 

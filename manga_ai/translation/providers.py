@@ -193,6 +193,17 @@ def _strip_unsupported_optional_params(body, err_text):
     if 'max_tokens' in updated and 'max_completion_tokens' in lower:
         updated['max_completion_tokens'] = updated.pop('max_tokens')
         stripped.append('max_tokens->max_completion_tokens')
+    # Allow pairing a vision draft model with a text-only review model seamlessly.
+    msgs = updated.get('messages')
+    if (isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict)
+            and isinstance(msgs[-1].get('content'), list)
+            and any(tok in lower for tok in ('image_url', 'multimodal', 'vision', 'image input', 'does not support image', 'images are not supported'))):
+        text_parts = [part.get('text', '') for part in msgs[-1]['content'] if isinstance(part, dict) and part.get('type') == 'text']
+        if text_parts:
+            new_msgs = list(msgs)
+            new_msgs[-1] = {**msgs[-1], 'content': text_parts[0]}
+            updated['messages'] = new_msgs
+            stripped.append('vision_images')
     if not stripped and _UNSUPPORTED_FIELD_HINT.search(err_text):
         for key in ('thinking', 'reasoning_effort'):
             if key in updated:
