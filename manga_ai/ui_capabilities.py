@@ -44,3 +44,32 @@ def ui_features(root=None, available=None):
     feature('inpaint_white')
     feature('head_guard', (head,), ('onnxruntime',))
     return features
+
+
+WORKFLOW_PRESETS = {
+    'fast': {
+        'label': 'Nhanh (scan chuẩn, dịch 1 lượt)',
+        'detector': 'ai', 'layout': 'koharu', 'detail': 'standard', 'engine': 'baseline',
+        'accel': 'auto', 'vision_mode': 'off', 'dialogue_review': False, 'group_size': 25,
+        'context_segments': 6, 'max_input_chars': 24000, 'json_mode': True, 'temperature': 0.2,
+    },
+    'balanced': {
+        'label': 'Cân bằng (HighRes, crop cận, review ngữ cảnh)',
+        'detector': 'ai', 'layout': 'koharu', 'detail': 'koharu_highres', 'engine': 'baseline',
+        'accel': 'auto', 'vision_mode': 'target_crop', 'dialogue_review': True, 'group_size': 20,
+        'context_segments': 8, 'max_input_chars': 36000, 'json_mode': True, 'temperature': 0.2,
+    },
+    'quality': {
+        'label': 'Chất lượng tối đa (HighRes, cả trang, art_draft, review + Story RAG)',
+        'detector': 'ai', 'layout': 'koharu', 'detail': 'koharu_highres', 'engine': 'art_draft',
+        'accel': 'auto', 'vision_mode': 'page', 'dialogue_review': True, 'group_size': 15,
+        'context_segments': 12, 'max_input_chars': 48000, 'json_mode': True, 'temperature': 0.15,
+        'story_mode': 'semantic', 'context_qa': True,
+    },
+}
+
+
+def workflow_preset(name):
+    if name not in WORKFLOW_PRESETS:
+        raise ValueError('Preset không hỗ trợ: ' + str(name))
+    return dict(WORKFLOW_PRESETS[name])

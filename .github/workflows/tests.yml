@@ -64,3 +64,20 @@ jobs:
       - name: Verify Unix wrapper syntax
         if: runner.os != 'Windows'
         run: bash -n setup_macos.command setup_linux.sh
+
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/mmt-desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run build
+      - run: cargo test --quiet
+        working-directory: apps/mmt-desktop/src-tauri
