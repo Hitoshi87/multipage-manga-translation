@@ -227,7 +227,7 @@ REVIEW_FOCUS = {
 }
 
 
-def turn_checks(payload, positions):
+def turn_checks(payload, positions, *, allow_unverified=False):
     previous = None
     checks = {}
     for turn in payload.get('context_only', []) + payload['segments']:
@@ -236,7 +236,7 @@ def turn_checks(payload, positions):
             continue
         adjacent = (previous and positions and turn['id'] in positions
                     and positions.get(previous['id']) == positions[turn['id']] - 1)
-        checks[turn['id']] = source_checks(turn, previous['jp'] if adjacent else '')
+        checks[turn['id']] = source_checks(turn, previous['jp'] if adjacent else '', allow_unverified=allow_unverified)
         previous = turn
     return checks
 
@@ -266,11 +266,13 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
     review_payload = {**payload, 'draft_translations': [{'id': r['id'], 'vi': r['vi'], 'flags': list(r['flags'])} for r in rows]}
     meaning_checks = []
     focus = set()
+    from .series_context import allow_unverified as _allow_unverified
     enhanced = integrated and (profile.get('series_memory') or {}).get('context_qa')
+    draft_ctx = _allow_unverified(profile.get('series_memory')) if enhanced else False
     strict = enhanced and profile['series_memory'].get('require_context')
     cues = {}
     if enhanced and context_qa_version >= 2:
-        cues = turn_checks(payload, positions)
+        cues = turn_checks(payload, positions, allow_unverified=draft_ctx)
         for section in ('segments', 'context_only'):
             if section in payload:
                 review_payload[section] = [_review_turn(s) for s in payload[section]]
@@ -283,27 +285,30 @@ def review(profile, system, payload, rows, targets, call, cancel=None, integrate
             if enhanced:
                 codes.extend(context_warnings(target, row['vi'], payload.get('series_memory', {}).get('facts', []),
                                               checks=cues.get(target['id'], ()),
-                                              enhanced=context_qa_version >= 3))
+                                              enhanced=context_qa_version >= 3, allow_unverified=draft_ctx))
                 codes.extend(cues.get(target['id'], []))
                 if target['id'] in sent:
                     from .qa import grounded_warnings
-                    codes.extend(grounded_warnings(sent[target['id']], row['vi'], payload, positions))
+                    codes.extend(grounded_warnings(sent[target['id']], row['vi'], payload, positions,
+                                                   allow_unverified=draft_ctx))
                     if context_qa_version >= 5:
                         from .qa import turn_warnings
-                        codes.extend(turn_warnings(sent[target['id']], row['vi'], payload, positions))
+                        codes.extend(turn_warnings(sent[target['id']], row['vi'], payload, positions,
+                                                   allow_unverified=draft_ctx))
                     if context_qa_version >= 6:
                         from . import turn_context
                         codes.extend(turn_context.warnings(sent[target['id']], row['vi'], payload, positions,
-                                                           extended=context_qa_version >= 7))
+                                                           extended=context_qa_version >= 7, allow_unverified=draft_ctx))
                     if context_qa_version >= 8:
                         from . import verified_terms
-                        codes.extend(verified_terms.warnings(sent[target['id']], row['vi'], payload))
+                        codes.extend(verified_terms.warnings(sent[target['id']], row['vi'], payload,
+                                                             allow_unverified=draft_ctx))
                     if context_qa_version >= 10:
                         from . import utterance
-                        codes.extend(utterance.warnings(sent[target['id']], row['vi']))
+                        codes.extend(utterance.warnings(sent[target['id']], row['vi'], allow_unverified=draft_ctx))
                     if context_qa_version >= 11:
                         from . import turn_review
-                        codes.extend(turn_review.warnings(sent[target['id']], row['vi']))
+                        codes.extend(turn_review.warnings(sent[target['id']], row['vi'], allow_unverified=draft_ctx))
             for code in dict.fromkeys(codes):
                 meaning_checks.append({'id': target['id'], 'check': SEMANTIC_REVIEW_CHECKS[code]})
                 if enhanced and context_qa_version >= 2:

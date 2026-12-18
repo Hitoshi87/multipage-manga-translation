@@ -309,6 +309,36 @@ def edit_source(path, segment_id, text, verified=False, based_on='manual'):
     raise ValueError('Không tìm thấy segment')
 
 
+def verify_sources(path, *, page_ids=None, segment_ids=None):
+    """Promote eligible non-sentinel unreviewed/user_corrected segments to verified in bulk."""
+    from .evidence import is_sentinel
+    state = load(path)
+    want_pages = set(page_ids) if page_ids is not None else None
+    want_segs = set(segment_ids) if segment_ids is not None else None
+    updated = []
+    skipped = 0
+    stamp = now()
+    for page in state['pages']:
+        if want_pages is not None and page['page_id'] not in want_pages:
+            continue
+        for segment in page['segments']:
+            if want_segs is not None and segment['id'] not in want_segs:
+                continue
+            status = segment.get('source_status')
+            if (status in ('unreviewed', 'user_corrected')
+                    and not is_sentinel(segment.get('jp'))
+                    and not segment.get('exclusion')
+                    and segment.get('source_revision') == revision(segment['jp'])):
+                segment['source_status'] = 'verified'
+                segment['verified_at'] = stamp
+                updated.append(segment['id'])
+            else:
+                skipped += 1
+    if updated:
+        save(path, state)
+    return envelope('source_verify_bulk', 'completed', {'verified': len(updated), 'skipped': skipped, 'segment_ids': updated})
+
+
 def edit_ruby(path, segment_id, entries, confirmed=False):
     """Attach user-supplied readings; never derive or approve them automatically."""
     if not isinstance(entries,list) or len(entries)>32 or type(confirmed) is not bool:
@@ -1219,13 +1249,15 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
     from .dialogue import chef_name, glossary_replacements, replace_glossary_aliases, strip_honorifics
     from .grouping import completed_before
     from .qa import SEMANTIC_REVIEW_CHECKS, context_warnings, grounded_warnings, qa_warnings
-    from .series_context import _confirmed
+    from .evidence import eligible_source_status
+    from .series_context import _confirmed, allow_unverified as _allow_unverified
 
     enhanced = (profile.get('series_memory') or {}).get('context_qa')
+    draft_ctx = _allow_unverified(profile.get('series_memory')) if enhanced else False
     cues = {}
     if enhanced and payload and run.get('context_qa_version', 1) >= 2:
         from .continuity import turn_checks
-        cues = turn_checks(payload, positions)
+        cues = turn_checks(payload, positions, allow_unverified=draft_ctx)
     sent = {s['id']: s for s in (payload or {}).get('segments', [])}
     sent_all = {s['id']: s for s in (payload or {}).get('context_only', [])}
     sent_all.update(sent)
@@ -1256,7 +1288,8 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
         glossary_changed = bool(adjustments)
         if (run.get('context_qa_version') in (9, 10, 11) and enhanced and profile['series_memory'].get('repair_context')
                 and row.get('_review_completed') and row['id'] in sent and row['id'] not in duplicates
-                and target.get('source_status') == 'verified' and target['jp'] == sent[row['id']]['jp']
+                and eligible_source_status(target.get('source_status'), allow_unverified=draft_ctx)
+                and target['jp'] == sent[row['id']]['jp']
                 and 'ocr_suspect' not in row['flags'] and 'no_dialogue' not in row['flags']
                 and 'glossary_conflict' not in row['flags'] and not adjustments):
             from .context_repair import repair
@@ -1264,7 +1297,8 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
             checks = turn.get('turn_checks', {})
             change = None
             if not ('switch_at' in checks or 'possible_switch_at' in checks):
-                clean, change = repair(turn, clean, payload, positions, row.get('_repair_draft'))
+                clean, change = repair(turn, clean, payload, positions, row.get('_repair_draft'),
+                                       allow_unverified=draft_ctx)
             if change:
                 adjustments.append(change)
                 if 'needs_review' not in row['flags']:
@@ -1307,25 +1341,29 @@ def _apply_text_qa(rows, group, run, sources, positions, profile, payload=None):
             warnings.append('meaning_name')
         if enhanced:
             warnings.extend(context_warnings(target, clean, (payload or {}).get('series_memory', {}).get('facts', []),
-                                             checks=cues.get(row['id'], ()), enhanced=v3))
+                                             checks=cues.get(row['id'], ()), enhanced=v3, allow_unverified=draft_ctx))
             if run.get('context_qa_version', 1) >= 4 and row['id'] in sent:
-                warnings.extend(grounded_warnings(sent[row['id']], clean, payload, positions))
+                warnings.extend(grounded_warnings(sent[row['id']], clean, payload, positions,
+                                                  allow_unverified=draft_ctx))
                 if run.get('context_qa_version', 1) >= 5:
                     from .qa import turn_warnings
-                    warnings.extend(turn_warnings(sent[row['id']], clean, payload, positions))
+                    warnings.extend(turn_warnings(sent[row['id']], clean, payload, positions,
+                                                  allow_unverified=draft_ctx))
                 if run.get('context_qa_version', 1) >= 6:
                     from . import turn_context
                     warnings.extend(turn_context.warnings(sent[row['id']], clean, payload, positions,
-                                                          extended=run['context_qa_version'] >= 7))
+                                                          extended=run['context_qa_version'] >= 7,
+                                                          allow_unverified=draft_ctx))
                 if run['context_qa_version'] >= 8:
                     from . import verified_terms
-                    warnings.extend(verified_terms.warnings(sent[row['id']], clean, payload))
+                    warnings.extend(verified_terms.warnings(sent[row['id']], clean, payload,
+                                                            allow_unverified=draft_ctx))
                 if run['context_qa_version'] >= 10:
                     from . import utterance
-                    warnings.extend(utterance.warnings(sent[row['id']], clean))
+                    warnings.extend(utterance.warnings(sent[row['id']], clean, allow_unverified=draft_ctx))
                 if run['context_qa_version'] >= 11:
                     from . import turn_review
-                    warnings.extend(turn_review.warnings(sent[row['id']], clean))
+                    warnings.extend(turn_review.warnings(sent[row['id']], clean, allow_unverified=draft_ctx))
             if v3 and row['id'] in duplicates:
                 warnings.append('duplicate_region')
                 if 'needs_review' not in row['flags']:
@@ -1440,13 +1478,15 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
                        semantic=use_semantic,
                        cuts=memory.get('cuts') if scoped_turns else None,
                        compact_ids=compact_ids)
+    draft_ctx = series_context.allow_unverified(memory_settings) if memory_settings else False
     if scoped_turns and memory_snapshot:
         from . import utterance
         switches = run['context_qa_version'] == 11
-        utterance.attach(payload, memory_snapshot[0].get('frames', {}), fits, switches=switches)
+        utterance.attach(payload, memory_snapshot[0].get('frames', {}), fits, switches=switches,
+                         allow_unverified=draft_ctx)
         if switches:
             from . import turn_review
-            turn_review.attach(payload, fits)
+            turn_review.attach(payload, fits, allow_unverified=draft_ctx)
     # Reserve approved series memory and story evidence before optional past drafts.
     story_inspection = add_story()
     readings=prior_readings(state,run,group)
@@ -1532,10 +1572,10 @@ def _group_context(path, state, run, group, current, positions, profile, *, expl
                     payload['segments'] = linked
                 if run.get('context_qa_version', 1) >= 6:
                     turn_context.attach(payload, fits, check_names=run['context_qa_version'] >= 7,
-                                        allow_unverified=bool((memory_settings or {}).get('allow_unverified_context', False)))
+                                        allow_unverified=draft_ctx)
                 if run['context_qa_version'] >= 8:
                     from . import verified_terms
-                    verified_terms.attach(payload, fits)
+                    verified_terms.attach(payload, fits, allow_unverified=draft_ctx)
                 if run['context_qa_version'] >= 7:
                     ids = [s['id'] for s in payload['segments']]
                     if fits({**payload, 'output_ids': ids}):

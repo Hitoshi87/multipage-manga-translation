@@ -44,9 +44,9 @@ def _reading(turn, text, payload, listener, memory):
     return text[:hit.start(1)] + name + text[hit.end(1):]
 
 
-def _address(turn, jp, text, memory):
+def _address(turn, jp, text, memory, *, allow_unverified=False):
     # Recompute the direction from approved facts. A visual suggestion or story alone is insufficient.
-    pair = turn_context.project_turn(turn, memory)
+    pair = turn_context.project_turn(turn, memory, allow_unverified=allow_unverified)
     if 'self' not in pair:
         return text
     if re.match(r'^(?:行ってきま|(?:私|僕|あたし|俺)[がは])', jp) and not re.search('あなた|キミ|お前|君|たち|達', jp):
@@ -74,10 +74,10 @@ def _nickname(jp, vi, memory, listener):
     return re.sub(r'\b' + re.escape(first) + r'(?:-chan)?\b', name, vi)
 
 
-def _edits(turn, jp, vi, payload, memory, story, codes, draft):
+def _edits(turn, jp, vi, payload, memory, story, codes, draft, *, allow_unverified=False):
     speaker = turn_context._role(turn, 'speaker')
     listener = turn_context._role(turn, 'addressee')
-    pair = turn_context.project_turn(turn, memory)
+    pair = turn_context.project_turn(turn, memory, allow_unverified=allow_unverified)
     if 'meaning_mixed_language' in codes and '本気で' in jp and '思' in jp:
         if re.search(r'\bnghĩ\b[^.!?]*\bthật\b', vi, re.I):
             yield 'meaning_mixed_language', _single(vi, r'\bseriously nghĩ\b', 'nghĩ')
@@ -113,7 +113,7 @@ def _edits(turn, jp, vi, payload, memory, story, codes, draft):
     if 'meaning_reading' in codes:
         yield 'meaning_reading', _reading(turn, vi, payload, listener, memory)
     if speaker and listener and speaker != listener:
-        yield 'meaning_address_pair', _address(turn, jp, vi, memory)
+        yield 'meaning_address_pair', _address(turn, jp, vi, memory, allow_unverified=allow_unverified)
         if 'meaning_nickname' in codes:
             yield 'meaning_nickname', _nickname(jp, vi, memory, listener)
     # Review can turn a tentative question into an accusation. Reuse the same ID's draft
@@ -163,9 +163,11 @@ def _edits(turn, jp, vi, payload, memory, story, codes, draft):
         yield 'meaning_species', _single(vi, r'\bthịt bò\b', 'thịt lợn')
 
 
-def repair(turn, text, payload, positions, draft=None):
-    """Use verified source and delivered evidence only. Ambiguity leaves the warning intact."""
-    if (turn.get('source_status') != 'verified' or not text or PROTECTED.search(text)
+def repair(turn, text, payload, positions, draft=None, *, allow_unverified=False):
+    """Use eligible source and delivered evidence only. Ambiguity leaves the warning intact."""
+    from .evidence import eligible_source_status
+    if (not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified)
+            or not text or PROTECTED.search(text)
             or turn_context._QUOTE.search(turn['jp'] + text) or payload.get('image_context')):
         return text, None
     sid = turn['id']
@@ -179,13 +181,14 @@ def repair(turn, text, payload, positions, draft=None):
     if any(f['kind'] in ('alias', 'character') and f.get('object') and f['object'] in jp
            and not qa.term_matches(f['object'], f['value'], jp, text) for f in memory):
         return text, None
-    codes = set(qa.turn_warnings(turn, text, payload, positions))
-    codes.update(qa.grounded_warnings(turn, text, payload, positions))
-    codes.update(turn_context.warnings(turn, text, payload, positions, extended=True))
-    codes.update(verified_terms.warnings(turn, text, payload))
+    codes = set(qa.turn_warnings(turn, text, payload, positions, allow_unverified=allow_unverified))
+    codes.update(qa.grounded_warnings(turn, text, payload, positions, allow_unverified=allow_unverified))
+    codes.update(turn_context.warnings(turn, text, payload, positions, extended=True, allow_unverified=allow_unverified))
+    codes.update(verified_terms.warnings(turn, text, payload, allow_unverified=allow_unverified))
     if 'meaning_reading_conflict' in codes or len(codes) > 1:
         return text, None
-    changes = [(code, value) for code, value in _edits(turn, jp, text, payload, memory, story, codes, draft)
+    changes = [(code, value) for code, value in _edits(turn, jp, text, payload, memory, story, codes, draft,
+                                                       allow_unverified=allow_unverified)
                if value != text]
     if len(changes) != 1:
         return text, None

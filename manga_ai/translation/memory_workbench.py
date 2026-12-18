@@ -5,14 +5,15 @@ from uuid import uuid4
 from ..held_out import is_held_out, protected_pages
 from ..io import write_json
 from . import series_context as context, service
-from .evidence import is_sentinel, revision
+from .evidence import eligible_source_status, is_sentinel, revision
 from .series_memory import Evidence, Fact, Position, Scope, SeriesMemory, STORY_KINDS
 
 
-def _registered(root, binding, reference):
+def _registered(root, binding, reference, *, allow_unverified=False):
     entry = binding['sources'][reference]
     if 'learning' in entry and reference not in context._evidence_revisions(
-            root, {'sources': {reference: entry}}, service.load, verified_only=True):
+            root, {'sources': {reference: entry}}, service.load,
+            verified_only=not allow_unverified, allow_unverified=allow_unverified):
         raise ValueError('Phản hồi hoặc nguồn đã đổi. Cần tạo lại đề xuất.')
     path, _, expected = context._source_entry(root, entry)
     if expected != reference or is_held_out(protected_pages(series=binding.get('series')), entry['position'][0], entry['source_page']):
@@ -44,7 +45,7 @@ def _project_binding(path, request):
     return binding
 
 
-def _register(project, binding, request, root):
+def _register(project, binding, request, root, *, allow_unverified=False):
     scope = _scope(binding)
     track = Position(request['volume'], request['chapter'], 0)
     if not track.volume or not track.chapter:
@@ -74,7 +75,10 @@ def _register(project, binding, request, root):
         targets[page_id] = {'ordinal': page['ordinal'], 'position': pos, 'source_page': page_id,
                             'revisions': {row['id']: row['source_revision'] for row in page['segments']}}
         for row in page['segments']:
-            if not eligible or row.get('source_status') != 'verified' or is_sentinel(row['jp']):
+            if (not eligible
+                    or not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
+                    or is_sentinel(row['jp']) or row.get('exclusion')
+                    or row.get('source_revision') != revision(row['jp'])):
                 continue
             reference = context.source_reference(root_project, page_id, row['id'], page['ordinal'], position, page_id)
             references[reference] = {'project': root_project, 'page_id': page_id, 'segment_id': row['id'],
@@ -84,7 +88,7 @@ def _register(project, binding, request, root):
         prior = context._binding(context._resolve(root, imported))[0]
         if _scope(prior) != scope:
             raise ValueError('Binding nhập cần cùng series, edition và order revision')
-        available = context._evidence_revisions(root, prior, service.load)
+        available = context._evidence_revisions(root, prior, service.load, allow_unverified=allow_unverified)
         for key, entry in prior['sources'].items():
             if key in available and entry['project'] != root_project and not is_held_out(
                 policy, entry['position'][0], entry['source_page']
@@ -93,7 +97,7 @@ def _register(project, binding, request, root):
     return {**binding, 'pages': targets, 'sources': references}
 
 
-def _auto_link_sources(store, project, binding_path, root, binding):
+def _auto_link_sources(store, project, binding_path, root, binding, *, allow_unverified=False):
     """Recover earlier source locators for this SQLite and scope from sibling bindings."""
     scope = _scope(binding)
     earliest = min(Position(*page['position']) for page in binding['pages'].values())
@@ -123,11 +127,11 @@ def _auto_link_sources(store, project, binding_path, root, binding):
                     candidates[reference] = entry
             except context.UNAVAILABLE:
                 continue
-    live = context._evidence_revisions(root, {'sources': candidates}, service.load)
+    live = context._evidence_revisions(root, {'sources': candidates}, service.load, allow_unverified=allow_unverified)
     return {reference: candidates[reference] for reference in live}
 
 
-def _list(store, binding, root, query):
+def _list(store, binding, root, query, *, allow_unverified=False):
     scope = _scope(binding)
     clean_query = str(query or '').strip()[:120]
     pattern = '%' + str(query or '')[:120] + '%'
@@ -173,8 +177,8 @@ def _list(store, binding, root, query):
                 if sources:
                     fact['object'] = sources[0]['cue']
                     fact['story_source_count'] = len(sources)
-    # Load the few source projects once, then expose only their verified OCR metadata.
-    active = context._evidence_revisions(root, binding, service.load)
+    # Load the few source projects once, then expose only their eligible OCR metadata.
+    active = context._evidence_revisions(root, binding, service.load, allow_unverified=allow_unverified)
     timeline = {tuple(page['position'][:2]) for page in binding['pages'].values()}
     return {'revision': revision, 'counts': counts, 'facts': facts, 'scope': vars(scope),
             'volume_chapter': list(next(iter(timeline))) if len(timeline) == 1 else None,
@@ -182,7 +186,7 @@ def _list(store, binding, root, query):
             'pages': sorted(binding['pages'], key=lambda key: binding['pages'][key]['ordinal'])}
 
 
-def _candidates(root, binding, project, page_id):
+def _candidates(root, binding, project, page_id, *, allow_unverified=False):
     from .utterance import confirmed
     path = context._resolve(root, project)
     page = next((p for p in service.load(path)['pages'] if p['page_id'] == page_id), None)
@@ -192,11 +196,15 @@ def _candidates(root, binding, project, page_id):
                if 'learning' not in entry and entry['project'] == path.relative_to(root).as_posix() and entry['page_id'] == page_id}
     return [{'reference': entries[row['id']][0], 'segment_id': row['id'], 'page_id': page_id,
              'text': row['jp'], 'region_id': row['region_id'], 'revision': row['source_revision'],
-             'speaker': context._confirmed(row, 'speaker', scope=_scope(binding)),
-             'addressee': context._confirmed(row, 'addressee', scope=_scope(binding)),
-             'utterance': confirmed(row, _scope(binding)),
+             'source_status': row.get('source_status'),
+             'source_unverified': row.get('source_status') != 'verified',
+             'speaker': context._confirmed(row, 'speaker', scope=_scope(binding), allow_unverified=allow_unverified),
+             'addressee': context._confirmed(row, 'addressee', scope=_scope(binding), allow_unverified=allow_unverified),
+             'utterance': confirmed(row, _scope(binding), allow_unverified=allow_unverified),
              'position': entries[row['id']][1]['position']}
-            for row in page['segments'] if row['id'] in entries and row.get('source_status') == 'verified'][:150]
+            for row in page['segments']
+            if row['id'] in entries
+            and eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)][:150]
 
 
 def _changes(request):
@@ -204,7 +212,7 @@ def _changes(request):
             'actor': request['editor'], 'expected_revision': request['revision']}
 
 
-def _propose(store, root, binding, request):
+def _propose(store, root, binding, request, *, allow_unverified=False):
     scope = _scope(binding)
     change = _changes(request)
     if store.revision != change['expected_revision']:
@@ -218,8 +226,9 @@ def _propose(store, root, binding, request):
     visual_source = None
     for source in references + supporting:
         reference = source['reference']
-        entry, row = _registered(root, binding, reference)
-        if (row['source_status'] != 'verified' or row['source_revision'] != source['revision']
+        entry, row = _registered(root, binding, reference, allow_unverified=allow_unverified)
+        if (not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
+                or row['source_revision'] != source['revision']
                 or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
             raise ValueError('Cần xác nhận lại OCR trước khi tạo đề xuất')
         decision = row.get('visual_decision')
@@ -227,7 +236,7 @@ def _propose(store, root, binding, request):
                 and decision.get('scope') == [scope.series, scope.edition, scope.order_revision]
                 and decision.get('source_revision') == row['source_revision']
                 and decision.get('confirmed') == [request['subject'], request.get('object')]
-                == [context._confirmed(row, k, scope=scope) for k in ('speaker', 'addressee')]):
+                == [context._confirmed(row, k, scope=scope, allow_unverified=allow_unverified) for k in ('speaker', 'addressee')]):
             visual_source = (decision['key'], decision['image_sha256'], decision['model'])
         position = Position(*entry['position'])
         evidence_id = service.digest([reference, row['source_revision'], vars(scope)])
@@ -253,7 +262,7 @@ def _propose(store, root, binding, request):
                                       **change), 'fact_id': fact.id}
 
 
-def _alter(store, root, binding, request):
+def _alter(store, root, binding, request, *, allow_unverified=False):
     scope = _scope(binding)
     fact = store.db.execute("""
         SELECT e.source_ref,e.source_revision FROM facts f JOIN evidence e ON e.id=f.evidence_id
@@ -264,8 +273,9 @@ def _alter(store, root, binding, request):
     action = request['action']
     if action in {'approved', 'edit'}:
         for source in store.story_sources(request['fact_id']) or [fact]:
-            _, row = _registered(root, binding, source['source_ref'])
-            if (row['source_revision'] != source['source_revision'] or row['source_status'] != 'verified'
+            _, row = _registered(root, binding, source['source_ref'], allow_unverified=allow_unverified)
+            if (row['source_revision'] != source['source_revision']
+                    or not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
                     or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
                 raise ValueError('Evidence không còn đủ điều kiện')
     change = _changes(request)
@@ -279,13 +289,14 @@ def _alter(store, root, binding, request):
 
 
 
-def _assign_roles(project, binding, request):
+def _assign_roles(project, binding, request, *, allow_unverified=False):
     state = service.load(project)
     page = next((row for row in state['pages'] if row['page_id'] == request['page_id']), None)
     if page is None:
         raise ValueError('Không tìm thấy trang để gán vai')
     row = _segment(page, request['segment_id'])
-    if (row['source_revision'] != request['source_revision'] or row.get('source_status') != 'verified'
+    if (row['source_revision'] != request['source_revision']
+            or not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
             or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
         raise ValueError('OCR đã đổi hoặc chưa được xác nhận')
     location = binding['pages'][page['page_id']]
@@ -299,7 +310,7 @@ def _assign_roles(project, binding, request):
             raise ValueError('Ảnh hoặc mẫu nhân vật đã đổi, cần quét lại.')
     scan_scope = _scope(binding) if request.get('visual_revision') else None
     if request.get('prescan_revision') is not None and request.get('previous_roles') != [
-            context._confirmed(row, field, scope=scan_scope) for field in ('speaker', 'addressee')]:
+            context._confirmed(row, field, scope=scan_scope, allow_unverified=allow_unverified) for field in ('speaker', 'addressee')]:
         raise ValueError('Vai OCR đã đổi; chạy lại pre-scan trước khi xác nhận')
     actor = request['editor'].strip()
     if not actor:
@@ -318,23 +329,25 @@ def _assign_roles(project, binding, request):
                       'source_revision': row['source_revision']} if value else {'status': 'unknown'})
     if 'utterance' in request:
         from .utterance import validate
-        roles = [context._confirmed(row, f, scope=_scope(binding)) for f in ('speaker', 'addressee')]
+        roles = [context._confirmed(row, f, scope=_scope(binding), allow_unverified=allow_unverified) for f in ('speaker', 'addressee')]
         row['utterance'] = dict(status='confirmed', revision=row['source_revision'], scope=vars(_scope(binding)),
                                 roles=roles, editor=actor, frame=validate(request['utterance'], *roles, jp=row['jp']))
     elif row.get('utterance'):
         from .utterance import confirmed
-        if not confirmed(row, _scope(binding)):
+        if not confirmed(row, _scope(binding), allow_unverified=allow_unverified):
             row.pop('utterance')
     service.save(project, state)
     return {'status': 'saved'}
 
 
-def _prescan(store, project, root, binding, request):
+def _prescan(store, project, root, binding, request, *, allow_unverified=False):
     from .scene_context import character_candidates
     state = service.load(project)
     scope = _scope(binding)
     protected = protected_pages(series=scope.series)
-    revisions = context._evidence_revisions(root, binding, service.load, verified_only=True)
+    revisions = context._evidence_revisions(root, binding, service.load,
+                                            verified_only=not allow_unverified,
+                                            allow_unverified=allow_unverified)
     pages = sorted((page for page in state['pages'] if page['page_id'] in binding['pages']), key=lambda page: page['ordinal'])
     start = request.get('start', 0)
     if type(start) is not int or not 0 <= start <= len(pages):
@@ -350,7 +363,8 @@ def _prescan(store, project, root, binding, request):
                 continue
             aliases = store.character_names(scope, position, revisions, protected)
             for row in page['segments']:
-                if (row.get('source_status') != 'verified' or is_sentinel(row.get('jp'))
+                if (not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
+                        or is_sentinel(row.get('jp'))
                         or row['source_revision'] != registered['revisions'].get(row['id'])
                         or row['source_revision'] != revision(row['jp'])):
                     continue
@@ -369,6 +383,7 @@ def dispatch(request):
     project_root = project.parent
     settings = request['settings']
     context.validate_setting(settings)
+    draft = context.allow_unverified(settings)
     root = context._storage_root(project_root, settings)
     binding_path = context._resolve_binding(project_root, settings)
     database_path = context._resolve_database(project_root, settings)
@@ -376,12 +391,13 @@ def dispatch(request):
     if action == 'register':
         if database_path == binding_path or project in (binding_path, database_path):
             raise ValueError('Project, database và binding cần là ba file riêng')
-        binding = _register(project, _project_binding(binding_path, request), request, root)
+        binding = _register(project, _project_binding(binding_path, request), request, root, allow_unverified=draft)
         with SeriesMemory(database_path, create=request.get('create') is True) as store:
-            linked = {} if request.get('import_binding') else _auto_link_sources(store, project, binding_path, root, binding)
+            linked = {} if request.get('import_binding') else _auto_link_sources(
+                store, project, binding_path, root, binding, allow_unverified=draft)
             binding['sources'].update(linked)
             write_json(binding_path, binding)
-            return {**_list(store, binding, root, None),
+            return {**_list(store, binding, root, None, allow_unverified=draft),
                     'auto_link': {'source_count': len(linked),
                                   'volumes': sorted({entry['position'][0] for entry in linked.values()})}}
     if action == 'restore':
@@ -390,7 +406,7 @@ def dispatch(request):
     binding = context._binding(binding_path)[0]
     with SeriesMemory(database_path) as store:
         if action in {'status', 'restore'}:
-            return _list(store, binding, root, request.get('query'))
+            return _list(store, binding, root, request.get('query'), allow_unverified=draft)
         if action == 'backup':
             store.backup(context._resolve(root, request['copy_name']))
             return {'revision': store.revision}
@@ -399,27 +415,29 @@ def dispatch(request):
                 issues = store.integrity_issues(store.db)
                 return {'revision': store.revision, 'ok': not issues, 'issues': issues or ['ok']}
         if action == 'sources':
-            return _candidates(root, binding, request.get('source_project') or context._project_rel(project, root), request['page_id'])
+            return _candidates(root, binding, request.get('source_project') or context._project_rel(project, root),
+                               request['page_id'], allow_unverified=draft)
         if action == 'roles':
             if request.get('prescan_revision') is not None and request['prescan_revision'] != store.revision:
                 raise ValueError('Series Memory đã đổi; chạy lại pre-scan')
-            return _assign_roles(project, binding, request)
+            return _assign_roles(project, binding, request, allow_unverified=draft)
         if action == 'prescan':
-            return _prescan(store, project, root, binding, request)
+            return _prescan(store, project, root, binding, request, allow_unverified=draft)
         if action in ('learning_preview', 'learning_propose'):
             from .chapter_learning import workbench
-            return workbench(store, project, binding_path, binding, request, storage_root=root)
+            return workbench(store, project, binding_path, binding, request, storage_root=root, allow_unverified=draft)
         if action in ('smart_preview', 'smart_roles'):
             from . import smart_vision, visual_roles
-            batch = visual_roles.workbench(store, project, binding, dict(request, action='visual_prescan', warm=False))
+            batch = visual_roles.workbench(store, project, binding, dict(request, action='visual_prescan', warm=False),
+                                           allow_unverified=draft)
             return smart_vision.workbench(store, project, binding, request, batch)
         if action in ('visual_prescan', 'visual_reference'):
             from .visual_roles import workbench
-            return workbench(store, project, binding, request)
+            return workbench(store, project, binding, request, allow_unverified=draft)
         if action == 'propose':
-            return _propose(store, root, binding, request)
+            return _propose(store, root, binding, request, allow_unverified=draft)
         if action in {'edit', 'approved', 'rejected', 'revoked'}:
-            return _alter(store, root, binding, request)
+            return _alter(store, root, binding, request, allow_unverified=draft)
         if action == 'decide_batch':
             scope = _scope(binding)
             items = request.get('decisions') or []
@@ -432,8 +450,9 @@ def dispatch(request):
                     if not fact:
                         raise ValueError('Fact không thuộc series/edition đang mở')
                     for source in store.story_sources(item['fact_id']) or [fact]:
-                        _, row = _registered(root, binding, source['source_ref'])
-                        if (row['source_revision'] != source['source_revision'] or row['source_status'] != 'verified'
+                        _, row = _registered(root, binding, source['source_ref'], allow_unverified=draft)
+                        if (row['source_revision'] != source['source_revision']
+                                or not eligible_source_status(row.get('source_status'), allow_unverified=draft)
                                 or is_sentinel(row['jp']) or revision(row['jp']) != row['source_revision']):
                             raise ValueError('Evidence không còn đủ điều kiện')
             return {'revision': store.decide_batch(items, **_changes(request))}
@@ -441,5 +460,5 @@ def dispatch(request):
             from .chapter_learning import extract_chapter_memory
             return extract_chapter_memory(project, binding_path, request['page_id'],
                                           include_accepted=request.get('include_accepted', True),
-                                          cancel=request.get('cancel'), storage_root=root)
+                                          cancel=request.get('cancel'), storage_root=root, allow_unverified=draft)
     raise ValueError('Thao tác Series Memory không hợp lệ')

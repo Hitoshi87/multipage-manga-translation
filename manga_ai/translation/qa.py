@@ -113,9 +113,10 @@ def term_matches(jp, vi, source, translation):
     return unicodedata.normalize('NFKC', jp) in source and bool(re.search(r'(?<!\w)' + phrase + r'(?!\w)', translation))
 
 
-def source_checks(target, previous=''):
+def source_checks(target, previous='', *, allow_unverified=False):
     """Source-side review cues, independent of how the draft rendered the turn."""
-    if target.get('source_status') != 'verified':
+    from .evidence import eligible_source_status
+    if not eligible_source_status(target.get('source_status'), allow_unverified=allow_unverified):
         return []
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', target['jp']))
     if any(c in jp for c in '「」『』"'):
@@ -143,9 +144,10 @@ def source_checks(target, previous=''):
     return checks
 
 
-def grounded_warnings(target, text, payload, positions):
-    """Check a verified draft against facts actually sent for this ID and nearby Japanese."""
-    if target.get('source_status') != 'verified' or not text:
+def grounded_warnings(target, text, payload, positions, *, allow_unverified=False):
+    """Check a draft against facts actually sent for this ID and nearby Japanese."""
+    from .evidence import eligible_source_status
+    if not eligible_source_status(target.get('source_status'), allow_unverified=allow_unverified) or not text:
         return []
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', target['jp']))
     if any(c in jp for c in '「」『』"'):
@@ -177,7 +179,7 @@ def grounded_warnings(target, text, payload, positions):
     if (positions and sid in positions and re.search(r'(野菜|果物|料理|食材|魚|肉)(?:って事で|ということで|として)', jp)
             and re.search(r'ブーム|流行|人気', jp) and re.search(r'\b(?:các loại|mọi loại|rau củ|các món)\b', vi)):
         earlier = [s for s in payload.get('context_only', []) + payload['segments']
-                   if s.get('source_status') == 'verified' and s['id'] in positions
+                   if eligible_source_status(s.get('source_status'), allow_unverified=allow_unverified) and s['id'] in positions
                    and 0 < positions[sid] - positions[s['id']] <= 4]
         topics = Counter(noun for s in earlier for noun in set(re.findall(r'[ァ-ヶー]{3,}', s['jp'])))
         if any(n >= 2 and noun not in jp for noun,n in topics.items()):
@@ -185,9 +187,10 @@ def grounded_warnings(target, text, payload, positions):
     return checks
 
 
-def turn_warnings(target, text, payload, positions):
+def turn_warnings(target, text, payload, positions, *, allow_unverified=False):
     """Narrow checks for colloquial dialogue. Cross-turn evidence must be adjacent."""
-    if not text or target.get('source_status') != 'verified':
+    from .evidence import eligible_source_status
+    if not text or not eligible_source_status(target.get('source_status'), allow_unverified=allow_unverified):
         return []
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', target['jp']))
     if any(c in jp for c in '「」『』"'):
@@ -211,7 +214,8 @@ def turn_warnings(target, text, payload, positions):
     if not positions or target['id'] not in positions:
         return checks
     previous = next((s for s in payload.get('context_only', []) + payload.get('segments', [])
-                     if positions.get(s['id']) == positions[target['id']] - 1 and s.get('source_status') == 'verified'), None)
+                     if positions.get(s['id']) == positions[target['id']] - 1
+                     and eligible_source_status(s.get('source_status'), allow_unverified=allow_unverified)), None)
     if previous:
         prev = unicodedata.normalize('NFKC', previous['jp'])
         if ('?' in prev and re.match(r'^(?:あっ?|アッ)?いえ(?:いえ)?[、。…どド]', jp)
@@ -247,7 +251,7 @@ def duplicate_regions(targets):
     return duplicates
 
 
-def context_warnings(target, text, facts, *, checks=(), enhanced=False):
+def context_warnings(target, text, facts, *, checks=(), enhanced=False, allow_unverified=False):
     """High-specificity prompts for human or integrated review, never automatic edits."""
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', target['jp'])).rstrip('。.!…')
     vi = unicodedata.normalize('NFC', text).casefold()
@@ -270,7 +274,8 @@ def context_warnings(target, text, facts, *, checks=(), enhanced=False):
     if ('meaning_event' in checks and re.search(r'\bthể dục\b', vi)
             and not re.search(r'\b(?:hội|thi|đại hội|giải)\b', vi)):
         warnings.append('meaning_event')
-    if enhanced and target.get('source_status') == 'verified':
+    from .evidence import eligible_source_status
+    if enhanced and eligible_source_status(target.get('source_status'), allow_unverified=allow_unverified):
         if (re.search(r'^(?:私|僕|俺)(?:は|が)(?:あなた|君|お前)に', jp)
                 and re.search(r'(?:てもらっ|ていただい|でくれた|てくれた)', jp)
                 and re.match(r'^\s*(?:tôi|tớ|tao) (?:đã )?(?:giúp|cho|dạy|cứu) (?:bạn|cậu|mày)\b', vi)):

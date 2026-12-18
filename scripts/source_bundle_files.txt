@@ -261,6 +261,7 @@ tests/test_dialogue_continuity.py
 tests/test_dialogue_policy.js
 tests/test_dialogue_repair.py
 tests/test_draft_log_selection.js
+tests/test_draft_mode_context.py
 tests/test_edge_dialogue.py
 tests/test_engine_preview_images.py
 tests/test_engine_registry.py

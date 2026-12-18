@@ -8,7 +8,7 @@ import sqlite3
 
 from ..held_out import is_held_out, page_key, protected_pages
 from ..project_lock import project_lock
-from .evidence import is_sentinel, revision
+from .evidence import eligible_source_status, is_sentinel, revision
 from .series_memory import MemoryConflict, Position, Scope, SeriesMemory, Target
 
 
@@ -66,6 +66,11 @@ def validate_setting(value):
             raise ValueError('Invalid Series Memory series_root')
     for key in required:
         _relative_path(value[key])
+
+
+def allow_unverified(settings):
+    """Draft mode defaults to True so internal runs don't require per-bubble verified clicks."""
+    return bool(settings.get('allow_unverified_context', True)) if isinstance(settings, dict) else False
 
 
 def check_delivery(payload, *, required=False):
@@ -173,7 +178,7 @@ def _source_entry(root, entry):
     return path, locator, reference
 
 
-def _evidence_revisions(root, binding, load_project, *, verified_only=False, verified_refs=None):
+def _evidence_revisions(root, binding, load_project, *, verified_only=False, verified_refs=None, allow_unverified=False):
     from ..feedback_importer import _infer_volume, current_semantic_approvals
     from .chapter_learning import evidence_stamp
     protected = protected_pages(series=binding.get('series'))
@@ -181,7 +186,6 @@ def _evidence_revisions(root, binding, load_project, *, verified_only=False, ver
     approvals = {}
     needs_feedback = {s.get('project') for s in binding['sources'].values() if isinstance(s, dict) and 'learning' in s}
     revisions = {}
-    statuses = {'verified'} if verified_only else {'verified', 'user_corrected'}
     for reference, entry in binding['sources'].items():
         try:
             path, locator, expected = _source_entry(root, entry)
@@ -201,29 +205,30 @@ def _evidence_revisions(root, binding, load_project, *, verified_only=False, ver
             if len(segments) != 1 or page['ordinal'] != entry['ordinal']:
                 continue
             segment = segments[0]
+            status = segment.get('source_status')
             if 'learning' in entry:
                 stamp = entry['learning']
                 if not isinstance(stamp, dict):
                     continue
                 decision = approvals[path].get(segment['id']) if stamp.get('decision') else None
-                if (segment.get('source_status') != 'verified' or
-                        stamp != evidence_stamp(segment, decision, stamp['roles'])):
+                if (not eligible_source_status(status, allow_unverified=allow_unverified)
+                        or stamp != evidence_stamp(segment, decision, stamp['roles'])):
                     continue
-            if (segment.get('source_status') in statuses
+            if (eligible_source_status(status, allow_unverified=allow_unverified, allow_user_corrected=not verified_only)
                     and not is_sentinel(segment.get('jp')) and segment['source_revision'] == revision(segment['jp'])
                     and not segment.get('exclusion') and segment.get('page_id') == entry['page_id']):
                 revisions[reference] = {**locator, 'revision': segment['source_revision']}
-                if verified_refs is not None and segment['source_status'] == 'verified':
+                if verified_refs is not None and eligible_source_status(status, allow_unverified=allow_unverified):
                     verified_refs.add(reference)
         except UNAVAILABLE:
             continue
     return revisions
 
 
-def _confirmed(segment, field, *, scope=None):
+def _confirmed(segment, field, *, scope=None, allow_unverified=False):
     record = segment.get(field)
     if isinstance(record, dict) and record.get('status') in {'confirmed', 'verified'}:
-        if scope is not None and (segment.get('source_status') != 'verified'
+        if scope is not None and (not eligible_source_status(segment.get('source_status'), allow_unverified=allow_unverified)
                                   or record.get('scope') != vars(scope)
                                   or not record.get('source_revision')):
             return ''
@@ -235,7 +240,7 @@ def _confirmed(segment, field, *, scope=None):
     return ''
 
 
-def _targets(group, current, binding, *, scope=None, skipped=None):
+def _targets(group, current, binding, *, scope=None, skipped=None, allow_unverified=False):
     for segment in group['targets']:
         live = current[segment['id']]
         page = binding['pages'][live['page_id']]
@@ -249,23 +254,27 @@ def _targets(group, current, binding, *, scope=None, skipped=None):
         position = Position(*page['position'])
         locator = _page_locator(position, page['source_page'])
         yield Target(live['id'], position, locator['page_id'], live['jp'],
-                     _confirmed(live, 'speaker', scope=scope), _confirmed(live, 'addressee', scope=scope))
+                     _confirmed(live, 'speaker', scope=scope, allow_unverified=allow_unverified),
+                     _confirmed(live, 'addressee', scope=scope, allow_unverified=allow_unverified))
 
 
 def _inputs(path, settings, group, current, load_project, *, skipped=None):
     root = Path(path).resolve().parent
     validate_setting(settings)
+    draft = allow_unverified(settings)
     storage_root = _storage_root(root, settings)
     binding, binding_digest = _binding(_resolve_binding(root, settings))
     database_path = _resolve_database(root, settings)
     scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
-    targets = list(_targets(group, current, binding, scope=scope if settings.get('context_qa') else None, skipped=skipped))
+    targets = list(_targets(group, current, binding, scope=scope if settings.get('context_qa') else None,
+                            skipped=skipped, allow_unverified=draft))
     if not targets:
         raise MemoryConflict('Series Memory target binding is stale')
     if any(right.position < left.position for left, right in zip(targets, targets[1:])):
         raise ValueError('Series Memory page order conflicts with project order')
     verified_refs = set()
-    revisions = _evidence_revisions(storage_root, binding, load_project, verified_refs=verified_refs)
+    revisions = _evidence_revisions(storage_root, binding, load_project,
+                                    verified_refs=verified_refs, allow_unverified=draft)
     local_refs = {}
     if settings.get('context_qa'):
         project_rel = _project_rel(path, storage_root)
@@ -310,11 +319,13 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
         if skipped_targets:
             result['skipped_targets'] = skipped_targets
         if enhanced:
+            draft = allow_unverified(settings)
             protected = protected_pages(series=scope.series)
             eligible = not any(is_held_out(protected, t.position.volume, t.page_id) for t in targets)
             if eligible and settings.get('utterance_context'):
                 from .utterance import timeline
-                result['frames'], result['cuts'] = timeline(current, binding, scope, targets, protected)
+                result['frames'], result['cuts'] = timeline(current, binding, scope, targets, protected,
+                                                            allow_unverified=draft)
             result['roles'] = {}
             for target in targets:
                 result['roles'][target.id] = {
@@ -329,7 +340,7 @@ def snapshot(path, settings, group, current, load_project, *, explain=False):
                 live_ctx = current.get(ctx['id'])
                 if live_ctx and ctx['id'] not in result['roles']:
                     ctx_roles = {field: val for field in ('speaker', 'addressee')
-                                 for val in [_confirmed(live_ctx, field, scope=scope)] if eligible and val}
+                                 for val in [_confirmed(live_ctx, field, scope=scope, allow_unverified=draft)] if eligible and val}
                     if ctx_roles:
                         result['roles'][ctx['id']] = ctx_roles
         if story:

@@ -269,7 +269,9 @@ class StoryMemoryTest(unittest.TestCase):
         self.assertEqual(preview['proposals'][0]['object'], '城ノ内')
         source = self.rows(p,'002.png')[0]
         service.edit_source(p, source['segment_id'], source['text'], verified=False)
-        self.assertFalse(self.memory(p, 'learning_preview',page_id='002.png')['proposals'])
+        strict_cfg = {**self.settings(p), 'allow_unverified_context': False}
+        self.assertFalse(dispatch({'operation': 'translation_memory', 'action': 'learning_preview',
+                                   'project': str(p), 'settings': strict_cfg, 'page_id': '002.png'})['proposals'])
 
     def test_chapter_extract_is_causal_idempotent_and_requires_all_sources(self):
         p = self.chapter('Vol8', 8, 1, ['船長が出発した。', '船長は海にいる。', '船長は？'])
@@ -665,7 +667,8 @@ class StoryMemoryTest(unittest.TestCase):
 
     def test_withdrawn_verification_blocks_story_even_with_same_text_revision(self):
         end = self.rows(self.chapter2, '002.png')[0]
-        run = self.prepare(self.volume2, 'exact')
+        service.save_profile(self.volume2, {'series_memory': {**self.settings(self.volume2, 'exact'), 'allow_unverified_context': False}, 'vision_mode': 'off'})
+        run = service.prepare(self.volume2)['data']
         self.assertIn('Mio đã mở khóa hải đăng.', self.values(self.preview(self.volume2, run), 'story_rag'))
         changed = service.edit_source(self.chapter2, end['segment_id'], end['text'], verified=False)['data']
         self.assertEqual(changed['source_revision'], end['revision'])
@@ -675,7 +678,8 @@ class StoryMemoryTest(unittest.TestCase):
         source = self.rows(self.first, '001.png')[0]
         service.edit_source(self.first, source['segment_id'], source['text'], verified=False)
         for mode in ('off', 'exact'):
-            run = self.prepare(self.chapter2, mode)
+            service.save_profile(self.chapter2, {'series_memory': {**self.settings(self.chapter2, mode), 'allow_unverified_context': False}, 'vision_mode': 'off'})
+            run = service.prepare(self.chapter2)['data']
             view = self.preview(self.chapter2, run)
             self.assertEqual(self.values(view, 'series_memory'), {'Ren', 'Mio', 'tinh đồ'})
             self.assertFalse(self.values(view, 'story_rag'))

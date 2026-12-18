@@ -1,7 +1,7 @@
 """v7.3. Keep local, editor-confirmed utterance evidence separate from series facts."""
 import re
 
-from .evidence import revision
+from .evidence import eligible_source_status, is_sentinel, revision
 from .grouping import _TIME_CUT
 from .turn_context import _QUOTE, _role, project_turn
 
@@ -49,14 +49,15 @@ def validate(frame, speaker, listener, jp=''):
     return result
 
 
-def confirmed(row, scope):
+def confirmed(row, scope, *, allow_unverified=False):
     from .series_context import _confirmed
     data = row.get('utterance') or {}
     if (not isinstance(data, dict) or data.get('status') != 'confirmed' or data.get('scope') != vars(scope)
-            or row.get('source_status') != 'verified' or data.get('revision') != row.get('source_revision')
+            or not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
+            or is_sentinel(row.get('jp')) or data.get('revision') != row.get('source_revision')
             or revision(row['jp']) != row['source_revision']):
         return {}
-    roles = [_confirmed(row, f, scope=scope) for f in ('speaker', 'addressee')]
+    roles = [_confirmed(row, f, scope=scope, allow_unverified=allow_unverified) for f in ('speaker', 'addressee')]
     if data.get('roles') != roles:
         return {}
     try:
@@ -65,7 +66,7 @@ def confirmed(row, scope):
         return {}
 
 
-def timeline(current, binding, scope, targets, protected):
+def timeline(current, binding, scope, targets, protected, *, allow_unverified=False):
     """Scan in reading order. A cut may affect later turns but never earlier ones."""
     from ..held_out import is_held_out
     from .series_memory import Position
@@ -73,14 +74,15 @@ def timeline(current, binding, scope, targets, protected):
     frames, cuts, latest = {}, {}, {}
     for row in current.values():
         page = binding['pages'].get(row['page_id'])
-        if (not page or row.get('source_status') != 'verified'
+        if (not page or not eligible_source_status(row.get('source_status'), allow_unverified=allow_unverified)
+                or is_sentinel(row.get('jp'))
                 or page['revisions'].get(row['id']) != row.get('source_revision')
                 or page['ordinal'] != row.get('page_ordinal') or revision(row['jp']) != row['source_revision']):
             continue
         pos = Position(*page['position'])
         if is_held_out(protected, pos.volume, page['source_page']):
             continue
-        frame = confirmed(row, scope)
+        frame = confirmed(row, scope, allow_unverified=allow_unverified)
         chapter = pos.volume, pos.chapter
         text = row['jp'].strip()
         if frame.get('scene_start') or _TIME_CUT.match(text) or _PLACE.fullmatch(text):
@@ -97,11 +99,11 @@ def timeline(current, binding, scope, targets, protected):
     return frames, cuts
 
 
-def attach(payload, frames, fits, *, switches=False):
+def attach(payload, frames, fits, *, switches=False, allow_unverified=False):
     facts = payload.get('series_memory', {}).get('facts', [])
     turns = []
     for turn in payload['segments']:
-        if turn.get('source_status') != 'verified' or _QUOTE.search(turn['jp']):
+        if not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) or _QUOTE.search(turn['jp']):
             turns.append(turn)
             continue
         frame = frames.get(turn['id'], {}).copy()
@@ -109,7 +111,9 @@ def attach(payload, frames, fits, *, switches=False):
             frame.pop('switch_at', None)
             frame.pop('second_listener', None)
         frame.setdefault('mode', 'dialogue' if _role(turn, 'addressee') else 'unknown')
-        pair = project_turn(turn, facts)
+        pair = project_turn(turn, facts, allow_unverified=allow_unverified)
+        if turn.get('source_status') != 'verified':
+            frame['source_unverified'] = True
         item = dict(turn, utterance=frame)
         for field, key in (('speaker', 'speaker_role'), ('addressee', 'listener_role')):
             if key in pair:
@@ -123,8 +127,8 @@ def attach(payload, frames, fits, *, switches=False):
     payload.update(segments=turns, task=task)
 
 
-def warnings(turn, text):
-    if not text or not turn.get('utterance') or turn.get('source_status') != 'verified':
+def warnings(turn, text, *, allow_unverified=False):
+    if not text or not turn.get('utterance') or not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified):
         return []
     jp = re.sub(r'\s+', '', turn['jp'])
     vi = text.casefold()

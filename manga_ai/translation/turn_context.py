@@ -60,9 +60,11 @@ def _role(turn, field):
 
 def project_turn(turn, facts, *, allow_unverified=False):
     """Project only facts already selected for this turn by the causal filters."""
-    unverified = turn.get('source_status') != 'verified'
-    if (unverified and not allow_unverified) or _QUOTE.search(turn['jp']):
+    from .evidence import eligible_source_status
+    status = turn.get('source_status')
+    if not eligible_source_status(status, allow_unverified=allow_unverified) or _QUOTE.search(turn['jp']):
         return {}
+    unverified = status != 'verified'
     speaker, listener = _role(turn, 'speaker'), _role(turn, 'addressee')
     out = {}
     pairs = set()
@@ -91,10 +93,11 @@ def project_turn(turn, facts, *, allow_unverified=False):
     return out
 
 
-def given_name(turn, facts):
+def given_name(turn, facts, *, allow_unverified=False):
     """Require both an approved full name and its matching family name for this listener."""
+    from .evidence import eligible_source_status
     listener = _role(turn, 'addressee')
-    if not listener or turn.get('source_status') != 'verified' or _QUOTE.search(turn['jp']):
+    if not listener or not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) or _QUOTE.search(turn['jp']):
         return None
     names = [(f.get('object'), f['value'].split()) for f in facts
              if f['kind'] == 'alias' and f['subject'] == listener and f.get('object')
@@ -118,16 +121,19 @@ def attach(payload, fits, *, check_names=False, allow_unverified=False):
     for turn in payload['segments']:
         context = project_turn(turn, facts, allow_unverified=allow_unverified)
         if check_names:
-            name = given_name(turn, facts)
+            name = given_name(turn, facts, allow_unverified=allow_unverified)
             if name:
                 context['listener_given_name'] = name
+                if turn.get('source_status') != 'verified':
+                    context['source_unverified'] = True
         turns.append({**turn, 'turn_context':context} if context else turn)
     if fits({**payload, 'segments':turns}):
         payload['segments'] = turns
 
 
-def warnings(turn, text, payload, positions, *, extended=False):
-    if turn.get('source_status') != 'verified' or not text:
+def warnings(turn, text, payload, positions, *, extended=False, allow_unverified=False):
+    from .evidence import eligible_source_status
+    if not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) or not text:
         return []
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', turn['jp']))
     vi = unicodedata.normalize('NFC', text).casefold().strip()
@@ -184,7 +190,7 @@ def warnings(turn, text, payload, positions, *, extended=False):
     if '帰って頂戴' in jp and 'cút' in vi:
         flags.append('meaning_register')
     if 'ヘア' in jp and '見せ' in jp and positions and turn['id'] in positions:
-        if any(s.get('source_status') == 'verified' and s['id'] in positions
+        if any(eligible_source_status(s.get('source_status'), allow_unverified=allow_unverified) and s['id'] in positions
                and 0 < positions[turn['id']] - positions[s['id']] <= 2 and 'ヌード' in s['jp']
                for s in payload.get('context_only', []) + payload.get('segments', [])):
             if re.search(r'\b(?:tóc|vòng một|ngực)\b', vi):

@@ -15,6 +15,20 @@ def is_sentinel(text):
     return not isinstance(text, str) or not text.strip() or text.strip() in SENTINELS
 
 
+def eligible_source_status(status, *, allow_unverified=False, allow_user_corrected=False):
+    """Return True if status may supply context/roles/memory evidence.
+
+    Never admits 'excluded', 'blocked_source', or unknown/empty statuses.
+    """
+    if status == 'verified':
+        return True
+    if allow_unverified:
+        return status in ('user_corrected', 'unreviewed')
+    if allow_user_corrected:
+        return status == 'user_corrected'
+    return False
+
+
 def classify_ocr_diff(primary_text, alternative_text):
     """Distinguish formatting/punctuation differences from substantive OCR disagreement.
 

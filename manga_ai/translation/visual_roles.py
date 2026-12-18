@@ -289,11 +289,11 @@ def _reference_vectors(pages, target, binding, root, models):
                 yield sample['identity'], data['features'][index]
 
 
-def workbench(store, project, binding, request):
+def workbench(store, project, binding, request, *, allow_unverified=False):
     from ..io import read_json
     from . import service, series_context, vision
     from .series_memory import Scope, Position
-    from .evidence import is_sentinel, revision
+    from .evidence import eligible_source_status, is_sentinel, revision
     state = service.load(project)
     root = project.parent
     pages = list(_eligible(state, binding))
@@ -336,20 +336,25 @@ def workbench(store, project, binding, request):
     preview = series_context._resolve(root, '.mmt-visual/' + version + '.png')
     if not preview.exists():
         vision.role_preview(preview, source, info['characters'], page['segments'])
-    revisions = series_context._evidence_revisions(root, binding, service.load, verified_only=True)
+    revisions = series_context._evidence_revisions(root, binding, service.load,
+                                                   verified_only=not allow_unverified,
+                                                   allow_unverified=allow_unverified)
     from ..held_out import protected_pages
     with store.transaction():
         memory_revision = store.revision
-        aliases = store.character_names(scope, Position(*pos['position']), revisions, protected_pages())
+        aliases = store.character_names(scope, Position(*pos['position']), revisions,
+                                        protected_pages(series=scope.series))
     rows = [s for s in page['segments'] if not is_sentinel(s.get('jp')) and s['source_status'] != 'excluded']
     output = []
     for row, proposal in zip(rows, infer(rows, info, refs, aliases, outlines), strict=True):
-        verified = (row['source_status'] == 'verified'
+        verified = (eligible_source_status(row['source_status'], allow_unverified=allow_unverified)
                     and revision(row['jp']) == row['source_revision'] == pos['revisions'].get(row['id']))
-        roles = {k: series_context._confirmed(row, k, scope=scope) for k in ('speaker', 'addressee')}
+        roles = {k: series_context._confirmed(row, k, scope=scope, allow_unverified=allow_unverified)
+                 for k in ('speaker', 'addressee')}
         output.append(dict(proposal, **roles, page_id=page['page_id'], region_id=row['region_id'],
                            segment_id=row['id'], source_revision=row['source_revision'], text=row['jp'],
-                           verified=verified, visual_revision=version))
+                           verified=verified, source_status=row['source_status'],
+                           source_unverified=row['source_status'] != 'verified', visual_revision=version))
     return dict(rows=output, preview=str(preview), revision=memory_revision, visual_revision=version,
                 references=len(refs), people=len(info['characters']),
                 labels={str(s['number']): s['identity'] for s in samples})

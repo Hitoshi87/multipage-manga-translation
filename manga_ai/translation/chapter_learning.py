@@ -39,12 +39,12 @@ def evidence_stamp(segment, decision, roles):
                                             [segment.get(k) for k in roles]]), roles=roles)
 
 
-def _corrections(row, scope):
+def _corrections(row, scope, *, allow_unverified=False):
     decision, segment = row['approval'], row['segment']
     if not decision or not decision['changed'] or any(c in segment['jp'] for c in '「」『』“”'):
         return
-    speaker = context._confirmed(segment, 'speaker', scope=scope)
-    listener = context._confirmed(segment, 'addressee', scope=scope)
+    speaker = context._confirmed(segment, 'speaker', scope=scope, allow_unverified=allow_unverified)
+    listener = context._confirmed(segment, 'addressee', scope=scope, allow_unverified=allow_unverified)
     if not listener or speaker == listener:
         return
     vi = decision['text']
@@ -66,7 +66,7 @@ def _corrections(row, scope):
         yield 'address', speaker, listener, first + ' → ' + second, ['speaker','addressee']
 
 
-def _summary(rows, cue, scope):
+def _summary(rows, cue, scope, *, allow_unverified=False):
     """Extract complete utterances on separate pages sharing a topic. No generated claims."""
     if not cue:
         topics = defaultdict(set)
@@ -101,7 +101,7 @@ def _summary(rows, cue, scope):
     # only if direction is known and it stays inside the same exchange.
     turns = {(r['page'], r['segment']['order']): r for r in rows}
     def direction(row):
-        return tuple(context._confirmed(row['segment'], k, scope=scope)
+        return tuple(context._confirmed(row['segment'], k, scope=scope, allow_unverified=allow_unverified)
                      for k in ('speaker', 'addressee'))
     lines, sources = [], []
     remaining = 900 - sum(len(x[0]) + 5 for x in items)
@@ -121,7 +121,7 @@ def _summary(rows, cue, scope):
     return cue, ' / '.join(lines), sources
 
 
-def _rows(project, binding, end, state, *, include_accepted=False, storage_root=None):
+def _rows(project, binding, end, state, *, include_accepted=False, storage_root=None, allow_unverified=False):
     approvals = current_semantic_approvals(state)
     accepted_rows = {}
     if include_accepted and state.get('runs'):
@@ -137,7 +137,8 @@ def _rows(project, binding, end, state, *, include_accepted=False, storage_root=
                     }
     root = storage_root if storage_root is not None else project.parent
     project_rel = context._project_rel(project, root)
-    active = context._evidence_revisions(root, binding, service.load, verified_only=True)
+    active = context._evidence_revisions(root, binding, service.load, verified_only=not allow_unverified,
+                                         allow_unverified=allow_unverified)
     by_id = {e['segment_id']: e for key, e in binding['sources'].items()
              if key in active and e['project'] == project_rel and 'learning' not in e}
     for page in sorted(state['pages'], key=lambda p: p['ordinal']):
@@ -158,7 +159,7 @@ def _rows(project, binding, end, state, *, include_accepted=False, storage_root=
             yield dict(page=page['page_id'], entry=entry, segment=s, approval=approval)
 
 
-def workbench(store, project, binding_path, binding, request, *, storage_root=None):
+def workbench(store, project, binding_path, binding, request, *, storage_root=None, allow_unverified=False):
     from .memory_workbench import _propose
     root = storage_root if storage_root is not None else project.parent
     scope = Scope(binding['series'], binding['edition'], binding['order_revision'])
@@ -167,7 +168,7 @@ def workbench(store, project, binding_path, binding, request, *, storage_root=No
     if cue and not 2 <= len(cue) <= 40:
         raise ValueError('Cụm từ tóm tắt cần 2–40 ký tự.')
     state = service.load(project)
-    rows = list(_rows(project, binding, end, state, storage_root=root))
+    rows = list(_rows(project, binding, end, state, storage_root=root, allow_unverified=allow_unverified))
     glossary = state['profiles'][-1]['values'].get('glossary', '') if state.get('profiles') else ''
     proposals = []
     entries = {}
@@ -190,13 +191,13 @@ def workbench(store, project, binding_path, binding, request, *, storage_root=No
         if kind == 'alias':
             proposals[-1]['glossary_lines'] = [line[:300] for line in glossary.splitlines() if obj in line][:3]
 
-    summary = _summary(rows, cue, scope)
+    summary = _summary(rows, cue, scope, allow_unverified=allow_unverified)
     if summary:
         term, text, sources = summary
         add('chapter_summary', f'Chương {end[0]}.{end[1]}', term, text, sources, [])
     seen = set()
     for row in rows:
-        for kind, subject, obj, value, roles in _corrections(row, scope):
+        for kind, subject, obj, value, roles in _corrections(row, scope, allow_unverified=allow_unverified):
             key = kind, subject, obj, value
             if key in seen:
                 continue
@@ -228,7 +229,8 @@ def workbench(store, project, binding_path, binding, request, *, storage_root=No
     result = _propose(store, root, binding, dict(
         fact_id=selected['id'], kind=selected['kind'], subject=selected['subject'], object=selected['object'],
         value=selected['value'], valid_from=selected['valid_from'], source_ref=first['reference'],
-        source_revision=first['revision'], supporting_sources=extra, editor=request['editor'], revision=revision))
+        source_revision=first['revision'], supporting_sources=extra, editor=request['editor'], revision=revision),
+        allow_unverified=allow_unverified)
     return dict(result, status='proposed')
 
 
@@ -244,7 +246,8 @@ _EXTRACT_SYSTEM = (
 )
 
 
-def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=True, cancel=None, storage_root=None):
+def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=True, cancel=None,
+                           storage_root=None, allow_unverified=False):
     """Propose causal, evidence-pinned chapter memory facts via the project's LLM profile.
 
     Never auto-approves or writes to SQLite; returns reviewable proposals ready for editor approval.
@@ -270,7 +273,8 @@ def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=T
     if not state.get('profiles'):
         raise ValueError('Cần cấu hình profile API trước khi trích xuất memory.')
     profile = state['profiles'][-1]['values']
-    rows = list(_rows(project, binding, end, state, include_accepted=include_accepted, storage_root=root))
+    rows = list(_rows(project, binding, end, state, include_accepted=include_accepted,
+                      storage_root=root, allow_unverified=allow_unverified))
     if not rows:
         return {'proposals': [], 'verified': 0}
     lines = []
@@ -282,8 +286,8 @@ def extract_chapter_memory(project, binding_path, page_id, *, include_accepted=T
         item = {'source_ref': ref, 'page': r['page'], 'jp': seg['jp']}
         if r['approval'] and r['approval'].get('text'):
             item['vi'] = r['approval']['text']
-        sp = context._confirmed(seg, 'speaker', scope=scope)
-        ad = context._confirmed(seg, 'addressee', scope=scope)
+        sp = context._confirmed(seg, 'speaker', scope=scope, allow_unverified=allow_unverified)
+        ad = context._confirmed(seg, 'addressee', scope=scope, allow_unverified=allow_unverified)
         if sp:
             item['speaker'] = sp
         if ad:

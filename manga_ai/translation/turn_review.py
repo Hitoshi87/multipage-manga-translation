@@ -69,9 +69,10 @@ def _company(turn, payload, match):
     return result
 
 
-def hints(turn, payload):
+def hints(turn, payload, *, allow_unverified=False):
+    from .evidence import eligible_source_status
     jp = turn['jp']
-    if turn.get('source_status') != 'verified' or _QUOTE.search(jp):
+    if not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) or _QUOTE.search(jp):
         return {}
     out = {}
     frame = turn.get('utterance', {})
@@ -80,7 +81,8 @@ def hints(turn, payload):
         out['second_listener'] = frame['second_listener']
         from .turn_context import project_turn
         second_turn = {**turn, 'addressee': {'status': 'confirmed', 'id': frame['second_listener']}}
-        second_ctx = project_turn(second_turn, payload.get('series_memory', {}).get('facts', []))
+        second_ctx = project_turn(second_turn, payload.get('series_memory', {}).get('facts', []),
+                                  allow_unverified=allow_unverified)
         if second_ctx:
             out['second_listener_context'] = second_ctx
     elif frame.get('mode') not in ('thought', 'narration'):
@@ -94,13 +96,15 @@ def hints(turn, payload):
         out['idiom'] = 'Cách gọi anh chàng, kiểm tra trước khi coi là tên riêng.'
     if re.search(r'もう一回\s*シタイ', jp):
         out['ellipsis'] = 'Hành động bỏ lửng. Kiểm tra hàm ý từ hội thoại, tránh tự thêm hành động cụ thể.'
+    if out and turn.get('source_status') != 'verified':
+        out['source_unverified'] = True
     return out
 
 
-def attach(payload, fits):
+def attach(payload, fits, *, allow_unverified=False):
     segments = []
     for turn in payload['segments']:
-        checks = hints(turn, payload)
+        checks = hints(turn, payload, allow_unverified=allow_unverified)
         segments.append(dict(turn, turn_checks=checks) if checks else turn)
     task = dict(payload['task'], utterance_guide=payload['task']['utterance_guide'] + GUIDE)
     if not fits({**payload, 'segments': segments, 'task': task}):
@@ -108,8 +112,9 @@ def attach(payload, fits):
     payload.update(segments=segments, task=task)
 
 
-def warnings(turn, text):
-    if not text or turn.get('source_status') != 'verified' or _QUOTE.search(turn['jp']):
+def warnings(turn, text, *, allow_unverified=False):
+    from .evidence import eligible_source_status
+    if not text or not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) or _QUOTE.search(turn['jp']):
         return []
     checks = turn.get('turn_checks', {})
     vi = unicodedata.normalize('NFC', text).casefold()

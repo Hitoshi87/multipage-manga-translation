@@ -3,6 +3,7 @@ import re
 import unicodedata
 from collections import defaultdict
 
+from .evidence import eligible_source_status
 from .turn_context import _QUOTE, _role
 
 GUIDE = (
@@ -96,8 +97,8 @@ def _evidence(turn, payload):
     return names, terms, readings
 
 
-def _eligible(turn):
-    return turn.get('source_status') == 'verified' and not _QUOTE.search(turn['jp'])
+def _eligible(turn, *, allow_unverified=False):
+    return eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified) and not _QUOTE.search(turn['jp'])
 
 
 def _quoted_term(turn, text, payload):
@@ -124,7 +125,7 @@ def _conflict(base, readings, names):
     return bool(reading and any(_key(value) != _key(reading) for value in names.get(base, ())))
 
 
-def attach(payload, fits):
+def attach(payload, fits, *, allow_unverified=False):
     """Add optional guidance without displacing either source or the v7 turn data."""
     task = payload['task']
     extended = {**task, 'context_check': task['context_check'] + GUIDE}
@@ -132,7 +133,7 @@ def attach(payload, fits):
         payload['task'] = extended
     turns = list(payload['segments'])
     for i, turn in enumerate(turns):
-        if not _eligible(turn) or not turn.get('furigana'):
+        if not _eligible(turn, allow_unverified=allow_unverified) or not turn.get('furigana'):
             continue
         names, _, readings = _evidence(turn, payload)
         hints = {base: next(iter(values)) for base, values in readings.items()
@@ -144,8 +145,8 @@ def attach(payload, fits):
     payload['segments'] = turns
 
 
-def warnings(turn, text, payload):
-    if not text or turn.get('source_status') != 'verified':
+def warnings(turn, text, payload, *, allow_unverified=False):
+    if not text or not eligible_source_status(turn.get('source_status'), allow_unverified=allow_unverified):
         return []
     jp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', turn['jp']))
     vi = unicodedata.normalize('NFC', text).strip().casefold()

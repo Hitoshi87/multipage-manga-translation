@@ -98,9 +98,16 @@ class VisualBridgeTests(unittest.TestCase):
         self.assertEqual(self.scan(2)['rows'][0]['speaker'], 'changed')
         with self.assertRaisesRegex(ValueError, 'Vai OCR'):
             self.confirm(data)
-        self.assertFalse(self.scan(3)['rows'][0]['verified'])
+        strict = {'binding': 'memory.json', 'database': 'series.sqlite3', 'allow_unverified_context': False}
+        strict_data = memory_workbench.dispatch(dict(project=str(self.project), action='visual_prescan',
+                                                     settings=strict, editor='tester', page_id='003.png'))
+        self.assertFalse(strict_data['rows'][0]['verified'])
+        r3 = strict_data['rows'][0]
         with self.assertRaisesRegex(ValueError, 'OCR'):
-            self.confirm(self.scan(3))
+            memory_workbench.dispatch(dict(project=str(self.project), action='roles', settings=strict, editor='tester',
+                                           prescan_revision=strict_data['revision'], visual_revision=strict_data['visual_revision'],
+                                           page_id=r3['page_id'], segment_id=r3['segment_id'], source_revision=r3['source_revision'],
+                                           previous_roles=[r3['speaker'], r3['addressee']], speaker='changed', addressee='b'))
 
     def test_later_different_scope_and_protected_pages(self):
         self.set_name(2, 1, 'future')
