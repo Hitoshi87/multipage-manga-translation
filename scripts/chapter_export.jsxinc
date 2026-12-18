@@ -85,9 +85,10 @@ var MTAChapterExport = (function () {
                         if (!pregion) continue;
                         var prefined = (result.refined_shapes || {})[pregion.id];
                         if (prefined) { var pwith = {}, prk; for (prk in pregion) pwith[prk] = pregion[prk]; pwith.shape = prefined; pregion = pwith; }
-                        dryConfig.fontRole=MTA.resolveTextRole(pregion, s.mapping[pj].translation, s.mapping[pj].font_role, config.automatic);
+                        var dryText = (s.mapping[pj].display || s.mapping[pj].translation);
+                        dryConfig.fontRole=MTA.resolveTextRole(pregion, dryText, s.mapping[pj].font_role, config.automatic);
                         dryConfig.font = config.fonts[dryConfig.fontRole];
-                        try { MTA.addBubbleText(copy, copy, pregion, s.mapping[pj].translation, dryConfig); } catch (_) {}
+                        try { MTA.addBubbleText(copy, copy, pregion, dryText, dryConfig); } catch (_) {}
                         var info = MTA.lastLayout();
                         if (info && info.id === pregion.id) sizes.push(info.size);
                     }

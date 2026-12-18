@@ -15,7 +15,8 @@ from . import service
 from .providers import is_payment_required
 
 PERMANENT = ('Chưa có API key', 'API HTTP 4', 'Nguồn đã thay đổi', 'Nguồn hoặc profile', 'Profile đã thay đổi',
-             'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn', 'Không tìm thấy')
+             'Đã hủy', 'Lượt cũ chưa lưu prompt', 'Payload vision vượt giới hạn', 'Payload dịch vượt giới hạn',
+             'Không tìm thấy', 'Thiếu Series Memory')
 SYSTEMIC = ('Chưa có API key', 'API HTTP 401', 'API HTTP 403', 'Đã hủy',
             'API upstream temporarily unavailable', 'Upstream temporarily unavailable, please retry.')
 
@@ -25,7 +26,7 @@ def classify_error(message):
     text = str(message)
     if is_payment_required(text) or any(marker in text for marker in SYSTEMIC):
         return 'systemic'
-    if any(marker in text for marker in PERMANENT) and 'API HTTP 429' not in text:
+    if any(marker in text for marker in PERMANENT) and 'API HTTP 429' not in text and 'API HTTP 408' not in text:
         return 'permanent'
     return 'transient'
 
@@ -146,7 +147,7 @@ def autopilot(path, run_id=None, *, max_attempts=3, budget_seconds=None, max_con
         if cancel and _exists(cancel):
             aborted, reason = True, 'Đã hủy'
             break
-        if before_last_group and all(other['status'] == 'completed' for other in groups[index:]):
+        if before_last_group:
             before_last_group()
         result = run_group_with_retry(path, run_id, group['id'], max_attempts=max_attempts, deadline=deadline,
                                       cancel=cancel, sleep=sleep, now=now, max_slice_attempts=max_slice_attempts)

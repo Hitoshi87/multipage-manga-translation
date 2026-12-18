@@ -113,6 +113,8 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
     progress_path = Path(progress) if progress else None
     last_progress_mtime = progress_path.stat().st_mtime if progress_path and progress_path.exists() else None
     last_progress_at = time.monotonic()
+    was_started = False
+    low_free_streak = 0
     while process.poll() is None:
         now = time.monotonic()
         if pid is not None and now >= next_sample:
@@ -122,6 +124,7 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
             free = system_free_percent()
             if free is not None:
                 min_system_free_percent = free if min_system_free_percent is None else min(min_system_free_percent, free)
+                low_free_streak = low_free_streak + 1 if free < RECYCLE_FREE_PERCENT else 0
             swap = system_swap_used_mib()
             if swap is not None:
                 if start_swap is None:
@@ -139,24 +142,34 @@ end run'''.replace('APP_LITERAL', application_literal(app_path))
         swap_growth = peak_swap - start_swap if start_swap is not None else 0
         if pressure is not None and not pressure.exists() and (
                 (memory_limit_kib and peak_rss_kib >= memory_limit_kib)
-                or (min_system_free_percent is not None and min_system_free_percent < RECYCLE_FREE_PERCENT)
+                or (min_system_free_percent is not None and min_system_free_percent < 18)
+                or low_free_streak >= 2
                 or swap_growth >= RECYCLE_SWAP_GROWTH_MIB):
             try:
                 pressure.touch()
             except OSError:
                 pass  # The next batch still shrinks from the measured peak.
         has_started = started.exists()
-        if (not has_started and cancel.exists()) or (pid is not None and not process_alive(pid, app_path)):
+        if has_started and not was_started:
+            was_started = True
+            last_progress_at = now
+        if (not has_started and cancel is not None and cancel.exists()) or (pid is not None and not process_alive(pid, app_path)):
             process.terminate()
             break
         if has_started and stall_timeout and (now - last_progress_at) >= stall_timeout:
+            if cancel is not None:
+                try:
+                    cancel.touch()
+                except OSError:
+                    pass
             stalled = True
             process.terminate()
             break
         if not has_started and time.monotonic() >= deadline:
             # The queued Apple event may still be delivered later. The wrapper
             # checks this marker before touching the project.
-            cancel.touch()
+            if cancel is not None:
+                cancel.touch()
             timed_out = True
             process.terminate()
             break
@@ -446,7 +459,7 @@ def run_job(job_path, *, sleep=time.sleep, max_crashes=3):
             break
         if response and response.get('state') == 'recycle':
             next_cursor = response.get('next_cursor')
-            if not isinstance(next_cursor, int) or next_cursor <= state['cursor']:
+            if type(next_cursor) is not int or next_cursor <= state['cursor']:
                 raise RuntimeError('Checkpoint giám sát không tiến triển; đã dừng.')
             state['cursor'] = next_cursor
             launch_failures = 0

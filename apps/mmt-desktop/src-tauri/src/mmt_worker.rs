@@ -25,6 +25,7 @@ pub fn request(value: &Value) -> Result<Value, String> {
     let response = folder.path().join("response.json");
     fs::write(&request, value.to_string()).map_err(|e| e.to_string())?;
     let output = python()
+        .env("MTA_WORKER_INNER", "1")
         .arg(root().join("manga_typesetter.py"))
         .arg("--request")
         .arg(&request)

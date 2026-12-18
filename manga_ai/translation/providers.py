@@ -8,6 +8,11 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 
+_STDLIB_URLOPEN = urlopen
+_HYBRID_PROBE_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_HYBRID_PROBE_TTL = 30.0
+_STOP_FINISH_REASONS = frozenset(('stop', 'end_turn', 'STOP', 'END_TURN'))
+
 API_DEADLINE_SECONDS = 160  # The Photoshop bridge waits 180 seconds per RPC.
 DEFAULT_KEY_ENV = 'MANGA_TRANSLATION_API_KEY'
 _BEARER = re.compile(r'(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+')
@@ -16,8 +21,62 @@ _BEARER = re.compile(r'(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+')
 def redact_diagnostic(message, key=None):
     text = str(message)
     if key:
-        text = text.replace(key, '[redacted]')
+        if isinstance(key, (list, tuple, set, frozenset)):
+            for item in key:
+                if item:
+                    text = text.replace(str(item), '[redacted]')
+        else:
+            text = text.replace(str(key), '[redacted]')
     return _BEARER.sub('Bearer [redacted]', text)
+
+
+def collect_request_keys(request=None, project_path=None):
+    """Collect active API key values (default + any custom key_env) for redaction."""
+    envs = {DEFAULT_KEY_ENV}
+    if isinstance(request, dict):
+        ke = request.get('key_env')
+        if isinstance(ke, str) and ke.isidentifier():
+            envs.add(ke)
+        prof = request.get('profile')
+        if isinstance(prof, dict) and isinstance(prof.get('key_env'), str) and prof['key_env'].isidentifier():
+            envs.add(prof['key_env'])
+        project_path = project_path or request.get('project')
+    if project_path:
+        try:
+            p = Path(project_path)
+            if p.is_file() and p.stat().st_size <= 20_000_000:
+                data = json.loads(p.read_text(encoding='utf-8'))
+                for entry in data.get('profiles', ()):
+                    vals = entry.get('values', entry) if isinstance(entry, dict) else {}
+                    ke = vals.get('key_env') if isinstance(vals, dict) else None
+                    if isinstance(ke, str) and ke.isidentifier():
+                        envs.add(ke)
+        except Exception:
+            pass
+    keys = []
+    for name in sorted(envs):
+        try:
+            val, _ = find_key(name)
+            if val:
+                keys.append(val)
+        except ValueError:
+            pass
+    return keys
+
+
+def models_match(requested, returned):
+    """Check whether gateway-returned model matches requested (allowing vendor prefix stripping)."""
+    if not returned or not requested:
+        return True
+    req = str(requested).strip()
+    ret = str(returned).strip()
+    if req == ret:
+        return True
+    if '/' in req and req.rsplit('/', 1)[-1] == ret:
+        return True
+    if '/' in ret and ret.rsplit('/', 1)[-1] == req:
+        return True
+    return False
 
 
 def is_payment_required(error):
@@ -40,7 +99,10 @@ class ProviderJSONError(ValueError):
 
 def key_file(name):
     """Per-user key file written by the Photoshop panel: ~/.manga_typesetter/<NAME>.key"""
-    return Path.home() / '.manga_typesetter' / (str(name) + '.key')
+    text = str(name)
+    if not text.isidentifier():
+        raise ValueError('Tên biến API key không hợp lệ: ' + text[:64])
+    return Path.home() / '.manga_typesetter' / (text + '.key')
 
 
 def find_key(name):
@@ -87,9 +149,10 @@ class _NoImageRedirect(HTTPRedirectHandler):
 
 def openai_compatible(profile, system, payload):
     mapping = None
-    if (profile.get('_compact_target_ids') or 'output_ids' in payload) and not profile.get('_vision_images'):
-        from .transport_ids import compact
-        payload, mapping = compact(payload)
+    if profile.get('_compact_target_ids') or 'output_ids' in payload:
+        if not profile.get('_vision_images') or profile.get('_compact_with_vision'):
+            from .transport_ids import compact
+            payload, mapping = compact(payload)
     key, _source = find_key(profile['key_env'])
     if not key:
         raise ValueError('Chưa có API key trong biến môi trường ' + profile['key_env'])
@@ -109,9 +172,13 @@ def openai_compatible(profile, system, payload):
         body['reasoning_effort'] = 'max'
     elif thinking != 'default':
         body['thinking'] = {'type': thinking}
-    request = Request(profile['base_url'].rstrip('/') + '/chat/completions',
-                      data=json.dumps(body,ensure_ascii=False).encode(),
-                      headers={'Content-Type':'application/json','Authorization':'Bearer '+key}, method='POST')
+    base_url = str(profile['base_url']).rstrip('/')
+    if profile.get('_enforce_https') and not base_url.startswith('https://'):
+        raise ValueError('Endpoint cloud phải dùng https://')
+    headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key}
+    request = Request(base_url + '/chat/completions',
+                      data=json.dumps(body, ensure_ascii=False).encode(),
+                      headers=headers, method='POST')
     settings = profile.get('series_memory') or {}
     audit_scene = profile.get('scene_context') and 'target_ids' in payload.get('task', {})
     wire = (_context_receipt(request, payload, settings)
@@ -123,7 +190,8 @@ def openai_compatible(profile, system, payload):
     deadline = review_deadline if review_deadline is not None else started + API_DEADLINE_SECONDS
     # The reviewer owns the retry so it can change the next request's payload.
     retries = 0 if review_deadline is not None else int(profile['retries'])
-    send = build_opener(_NoImageRedirect()).open if images and profile.get('_reject_redirect') else urlopen
+    reject_redirect = bool(profile.get('_reject_redirect') or (images and base_url.startswith('https://')) or base_url.startswith('https://'))
+    send = build_opener(_NoImageRedirect()).open if (reject_redirect and urlopen is _STDLIB_URLOPEN) else urlopen
     for attempt in range(retries + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -181,8 +249,16 @@ def openai_compatible(profile, system, payload):
                     'finish_reason':choice.get('finish_reason')}
             if wire is not None:
                 meta['wire_context'] = {**wire, 'http_status': status}
-            if choice.get('finish_reason') != 'stop':
+            if choice.get('finish_reason') not in _STOP_FINISH_REASONS:
                 raise ProviderResponseError('API trả kết quả chưa hoàn tất', meta)
+            if not models_match(profile.get('model'), meta.get('model_returned')):
+                if attempt < retries:
+                    delay = min(2 ** attempt, 4, max(0, deadline - time.monotonic()))
+                    if delay:
+                        time.sleep(delay)
+                    continue
+                raise ProviderResponseError(
+                    f"API trả sai model: yêu cầu {profile.get('model')}, nhận {meta.get('model_returned')}", meta)
             if mapping is not None:
                 from .transport_ids import restore
                 if wire is not None:
@@ -193,10 +269,31 @@ def openai_compatible(profile, system, payload):
                     raise ProviderResponseError(str(exc), meta) from exc
             return content, meta
         except HTTPError as exc:
-            if exc.code != 429 and exc.code < 500:
-                raise ValueError('API HTTP ' + str(exc.code)) from None
+            detail = ''
+            retry_after = None
+            try:
+                raw_err = exc.read(512)
+                if raw_err:
+                    txt_err = raw_err.decode('utf-8', errors='replace').strip()
+                    detail = ': ' + redact_diagnostic(txt_err, key)[:160]
+            except Exception:
+                pass
+            try:
+                ra = exc.headers.get('Retry-After') if exc.headers else None
+                if ra is not None:
+                    retry_after = float(ra)
+            except (TypeError, ValueError):
+                retry_after = None
+            retryable_code = exc.code in (408, 429) or exc.code >= 500
+            if not retryable_code:
+                raise ValueError('API HTTP ' + str(exc.code) + detail) from None
             if attempt == retries:
-                raise ValueError('API tạm thời lỗi HTTP ' + str(exc.code)) from None
+                raise ValueError('API tạm thời lỗi HTTP ' + str(exc.code) + detail) from None
+            if retry_after is not None and retry_after > 0:
+                delay = min(retry_after, 15, max(0, deadline - time.monotonic()))
+                if delay:
+                    time.sleep(delay)
+                continue
         except (URLError, TimeoutError) as exc:
             if attempt == retries:
                 if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
@@ -219,11 +316,23 @@ def select_hybrid(profile):
     from .local_provider import LocalUnavailable, available_models
     local = {**profile, 'base_url': profile['local_base_url'], 'model': profile['local_model'],
              'timeout': min(int(profile['timeout']), 8), 'provider_kind': 'local_openai_compatible'}
-    try:
-        if local['model'] in available_models(local):
-            return {**local, 'timeout': profile['timeout']}
-    except (LocalUnavailable, ProviderTimeoutError):
-        pass
+    use_cache = getattr(available_models, '__module__', '') == 'manga_ai.translation.local_provider' and not profile.get('_no_probe_cache')
+    cache_key = (str(local['base_url']), str(local['model']))
+    now_t = time.monotonic()
+    local_ok = None
+    if use_cache:
+        cached = _HYBRID_PROBE_CACHE.get(cache_key)
+        if cached and (now_t - cached[0]) < _HYBRID_PROBE_TTL:
+            local_ok = cached[1]
+    if local_ok is None:
+        try:
+            local_ok = local['model'] in available_models(local)
+        except (LocalUnavailable, ProviderTimeoutError):
+            local_ok = False
+        if use_cache:
+            _HYBRID_PROBE_CACHE[cache_key] = (now_t, local_ok)
+    if local_ok:
+        return {**local, 'timeout': profile['timeout']}
     cancel = profile.get('_local_cancel')
     if cancel and Path(cancel).exists():
         raise ValueError('Đã hủy')

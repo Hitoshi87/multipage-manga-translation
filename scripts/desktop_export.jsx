@@ -17,7 +17,7 @@
     function rpc(payload) {
         payload.ui_version = MTA.uiVersion;
         payload.worker_scope = job.project;
-        return MTA.request(root, payload, active, !!job.draft_dir);
+        return MTA.request(root, payload, active, false);
     }
     try {
         job = MJSON.parse(MTA.read(new File(jobPath)));
@@ -86,18 +86,17 @@
                 }
             });
             if (!active()) throw Error('Đã hủy trước khi công bố trang.');
-            request.operation='translation_output_publish';
-            request.stage=stage.fsName;
-            request.revision=receipt.revision;
-            request.native_verified=state.nativeVerified;
-            if (state.hiddenReviewPublish) request.allow_hidden_layers=true;
-            receipt=rpc(request);
+            var pubReq = {operation:'translation_output_publish', project:job.project, run_id:job.run_id,
+                page_id:job.page_id, input:job.input, render:render, editable_only:true,
+                stage:stage.fsName, revision:receipt.revision, native_verified:state.nativeVerified};
+            if (state.hiddenReviewPublish) pubReq.allow_hidden_layers=true;
+            receipt=rpc(pubReq);
             receipt.timings=state.timings;
         }
         if (receipt.state==='verified') {
-            request.operation='translation_output_checkpoint';
-            request.revision=receipt.revision;
-            receipt.checkpoint=rpc(request).path;
+            var cpReq = {operation:'translation_output_checkpoint', project:job.project, run_id:job.run_id,
+                page_id:job.page_id, input:job.input, render:render, editable_only:true, revision:receipt.revision};
+            receipt.checkpoint=rpc(cpReq).path;
         }
         response={ok:true,result:receipt};
     } catch (error) {

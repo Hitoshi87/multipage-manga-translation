@@ -71,7 +71,7 @@ fn read_export_status(
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(Jobs::default())
         .invoke_handler(tauri::generate_handler![
             open_project,
@@ -81,6 +81,13 @@ fn main() {
             resume_export,
             read_export_status
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("Không thể mở MMT Desktop");
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Ok(base) = job_root(handle) {
+                handle.state::<Jobs>().cancel_active(&base);
+            }
+        }
+    });
 }

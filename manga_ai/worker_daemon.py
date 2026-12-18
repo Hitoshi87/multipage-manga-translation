@@ -27,6 +27,8 @@ SCAN_CACHES = (
     ('manga_ai.balloon_ai', 'session'),
     ('manga_ai.baberu_ocr', 'sessions'),
     ('manga_ai.magi_layout', 'model'),
+)
+TRANSLATION_CACHES = (
     ('manga_ai.alignment_assist', 'runtime'),
 )
 CLEAN_CACHES = (
@@ -50,7 +52,7 @@ HEAVY_INPAINT_CACHES = (
     ('manga_ai.aot_inpaint', 'session'),
 )
 
-MAX_DAEMON_RSS_KIB = int(2.2 * 1024 * 1024)
+MAX_DAEMON_RSS_KIB = int(3.8 * 1024 * 1024)
 
 
 def current_rss_kib() -> int:
@@ -119,11 +121,12 @@ def release_models(keep_stage: str | None = None, *, release_heavy_inpaint: bool
     if keep_stage != 'scan' and highres and highres.release_worker():
         cleared.append('manga_ai.koharu_highres.worker')
     if keep_stage is None:
-        cleared.extend(_clear_targets(SCAN_CACHES + CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
+        cleared.extend(_clear_targets(SCAN_CACHES + TRANSLATION_CACHES + CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
     elif keep_stage == 'scan':
-        cleared.extend(_clear_targets(CLEAN_CACHES + SHARED_CACHES + HEAVY_INPAINT_CACHES))
+        # Keep SHARED_CACHES (ctd/comic_text/head) warm across scan <-> clean unless under RAM pressure.
+        cleared.extend(_clear_targets(CLEAN_CACHES + HEAVY_INPAINT_CACHES))
     elif keep_stage == 'clean':
-        cleared.extend(_clear_targets(SCAN_CACHES + SHARED_CACHES))
+        cleared.extend(_clear_targets(SCAN_CACHES))
     if release_heavy_inpaint:
         for name in _clear_targets(HEAVY_INPAINT_CACHES):
             if name not in cleared:
@@ -359,10 +362,12 @@ def with_scan_ahead(project, plan, window_end, cancel, translate):
             stop.set()
 
 
-def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudgetTracker) -> int:
+def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudgetTracker, *, emit_heartbeat: bool = True) -> int:
     from .cli import dispatch
+    from contextlib import nullcontext
     started = time.monotonic()
     log_path = request_path.parent / 'worker.log'
+    prev_accel = os.environ.get('MANGA_ACCEL')
 
     def worker_log(message: str):
         try:
@@ -371,9 +376,11 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
         except OSError:
             pass
 
-    with heartbeat(request_path.parent / 'heartbeat'):
+    beat_ctx = heartbeat(request_path.parent / 'heartbeat') if emit_heartbeat else nullcontext()
+    with beat_ctx:
         operation = 'unknown'
         code = 1
+        request = None
         try:
             request = read_json(request_path)
             request['cancel'] = str(request_path.with_name('cancel'))
@@ -388,18 +395,23 @@ def run_job_files(request_path: Path, response_path: Path, tracker: MemoryBudget
             response = {'ok': True, 'result': result}
             code = 0
         except Exception as exc:
-            from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
-            key, _ = find_key(DEFAULT_KEY_ENV)
-            worker_log(redact_diagnostic(traceback.format_exc(), key))
-            response = {'ok': False, 'error': redact_diagnostic(exc, key), 'type': type(exc).__name__}
+            from .translation.providers import collect_request_keys, redact_diagnostic
+            keys = collect_request_keys(request)
+            worker_log(redact_diagnostic(traceback.format_exc(), keys))
+            response = {'ok': False, 'error': redact_diagnostic(exc, keys), 'type': type(exc).__name__}
             code = 1
         finally:
+            if prev_accel is None:
+                os.environ.pop('MANGA_ACCEL', None)
+            else:
+                os.environ['MANGA_ACCEL'] = prev_accel
             try:
                 tracker.after_dispatch(operation, failed=code != 0)
             except Exception:
                 pass
         worker_log('Daemon worker kết thúc: ' + str(code) + '; thời gian ' + str(round(time.monotonic() - started, 1)) + ' giây')
-    write_json(response_path, response)
+    if request_path.parent.is_dir():
+        write_json(response_path, response, fsync=False, compact=True)
     return code
 
 
@@ -492,9 +504,12 @@ def serve_daemon(state_path: Path, *, host: str = '127.0.0.1', port: int = 0, id
 
             def runner():
                 try:
-                    with exec_lock:
-                        touch()
-                        run_job_files(req_file, res_file, tracker)
+                    # Emit heartbeat while queued so a job waiting behind a long
+                    # task does not trip the caller's 180s inactivity timeout.
+                    with heartbeat(req_file.parent / 'heartbeat'):
+                        with exec_lock:
+                            touch()
+                            run_job_files(req_file, res_file, tracker, emit_heartbeat=False)
                 finally:
                     with meta_lock:
                         state['active_jobs'] = max(0, state['active_jobs'] - 1)
@@ -504,6 +519,7 @@ def serve_daemon(state_path: Path, *, host: str = '127.0.0.1', port: int = 0, id
             self._send_json(202, {'ok': True, 'accepted': True})
 
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    server.daemon_threads = True
     actual_port = server.server_address[1]
     state_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(state_path, {
@@ -542,6 +558,10 @@ def serve_daemon(state_path: Path, *, host: str = '127.0.0.1', port: int = 0, id
         server.serve_forever(poll_interval=0.2)
     finally:
         server.server_close()
+        try:
+            release_models(None)
+        except Exception:
+            pass
         try:
             if state_path.is_file():
                 saved = read_json(state_path)

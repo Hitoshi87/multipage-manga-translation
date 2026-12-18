@@ -59,7 +59,7 @@ def render_snapshot(target):
     def escape(value): return html.escape(str(value or '')).replace('\n', '<br>')
     table = ''.join('<tr>' + ''.join('<td>' + escape(r[k]) + '</td>' for k in
                     ('page_id', 'region_id', 'jp_used', 'vi_draft', 'vi_edited', 'flags')) + '</tr>' for r in rows)
-    target.with_suffix('.html').write_text('<!doctype html><meta charset="utf-8"><title>Đối chiếu Nhật–Việt</title>'
+    target.with_suffix('.html').write_text('<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'"><title>Đối chiếu Nhật–Việt</title>'
         '<style>body{font:16px system-ui}table{border-collapse:collapse;width:100%}td,th{border:1px solid #bbb;padding:10px;vertical-align:top}</style>'
         '<p>Bản lưu khi dịch: OCR và người nói chưa được mặc định xác nhận. Sửa tay về sau nằm trong project.</p>'
         '<table><tr><th>Trang</th><th>Bóng</th><th>Nhật</th><th>Việt nháp</th><th>Việt biên tập</th><th>Cần xem lại</th></tr>'
@@ -87,7 +87,7 @@ def overview(project, run_id=None):
     if not links:
         raise ValueError('Lượt này chưa có bản Nhật–Việt đã lưu; bản lưu tự tạo khi nhóm dịch mới hoàn thành')
     index = folder / 'index.html'
-    index.write_text('<!doctype html><meta charset="utf-8"><title>Bản lưu Nhật–Việt</title><style>body{font:18px system-ui;max-width:1000px;margin:32px auto}li{margin:12px}</style>'
+    index.write_text('<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'"><title>Bản lưu Nhật–Việt</title><style>body{font:18px system-ui;max-width:1000px;margin:32px auto}li{margin:12px}</style>'
                      '<h1>Bản lưu Nhật–Việt</h1><p>' + str(len(links)) + ' nhóm, ' + str(count)
                      + ' câu. Mỗi nhóm có Nhật OCR, Việt nháp và Việt sau kiểm tra. Đây là bản lưu lúc dịch, chưa tự nhận sửa tay trong Photoshop.</p><ul>'
                      + ''.join(links) + '</ul>', encoding='utf8')

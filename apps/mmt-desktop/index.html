@@ -17,6 +17,10 @@
     <section class="render"><h2>Cấu hình render</h2>
       <label for="render">Render JSON theo cấu hình của lượt xuất</label>
       <textarea id="render" rows="10" spellcheck="false"></textarea>
+      <div class="row options">
+        <label><input id="allowHidden" type="checkbox" checked> Cho phép ẩn layer chữ ở bóng chưa clean</label>
+        <label><input id="reviewDraft" type="checkbox"> Xuất vào thư mục bản nháp</label>
+      </div>
       <div class="row actions"><button id="check">Kiểm tra</button><button id="start" class="primary">Bắt đầu xuất</button></div>
     </section>
     <section class="queue"><h2>Trạng thái xuất</h2>

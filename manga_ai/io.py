@@ -15,15 +15,19 @@ def read_json(path):
         return json.load(stream)
 
 
-def write_json(path, value):
+def write_json(path, value, *, fsync=True, compact=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
+            if compact:
+                json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            else:
+                json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
             stream.flush()
-            os.fsync(stream.fileno())
+            if fsync:
+                os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):

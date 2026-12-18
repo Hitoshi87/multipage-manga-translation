@@ -2,7 +2,7 @@
 import argparse,json,os,shutil
 from pathlib import Path
 
-EXCLUDED={'work','output','models','.git','node_modules'}
+EXCLUDED={'work','output','models','.git','node_modules','target','dist','gen'}
 CACHE_DIRS={'__pycache__','.pytest_cache','.ruff_cache'}
 
 

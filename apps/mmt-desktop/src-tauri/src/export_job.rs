@@ -96,6 +96,16 @@ impl Jobs {
         fs::write(path(base, id)?.join("cancel"), b"cancel").map_err(|e| e.to_string())
     }
 
+    pub fn cancel_active(&self, base: &Path) {
+        if let Ok(mut slot) = self.0.lock() {
+            if let Some((active, child)) = slot.as_mut() {
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = fs::write(base.join(active).join("cancel"), b"cancel");
+                }
+            }
+        }
+    }
+
     pub fn status(&self, base: &Path, id: &str) -> Result<Value, String> {
         let folder = path(base, id)?;
         let mut slot = self.0.lock().map_err(|e| e.to_string())?;
@@ -115,6 +125,15 @@ impl Jobs {
             status["state"] = json!("starting");
         } else if !running && matches!(status["state"].as_str(), Some("running" | "starting")) {
             status["state"] = json!("interrupted");
+            if status["reason"].is_null() {
+                if let Ok(log_text) = fs::read_to_string(folder.join("worker.log")) {
+                    let tail = log_text.trim();
+                    if !tail.is_empty() {
+                        let snippet: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
+                        status["reason"] = json!(snippet);
+                    }
+                }
+            }
         }
         status["running"] = json!(running);
         Ok(status)

@@ -40,7 +40,8 @@ class WorkerMemoryTests(unittest.TestCase):
         with patch.object(daemon.gc, 'collect') as collect:
             tracker.before_dispatch('run_engine')
             collect.assert_called_once()
-        self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SCAN_CACHES + daemon.SHARED_CACHES))
+        self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SCAN_CACHES))
+        self.assertTrue(all(self.caches[key].cache_info().currsize == 1 for key in daemon.SHARED_CACHES))
         self.load(daemon.SHARED_CACHES)
         daemon.release_detectors_for_inpaint()
         self.assertTrue(all(self.caches[key].cache_info().currsize == 0 for key in daemon.SHARED_CACHES))
@@ -149,5 +150,5 @@ class DaemonClientTests(unittest.TestCase):
         with patch.object(daemon_client.http.client, 'HTTPConnection') as connect:
             connect.return_value.getresponse.return_value.status = 202
             self.assertTrue(daemon_client._enqueue(self.state, self.req, self.res))
-        connect.assert_called_once_with('127.0.0.1', 8623, timeout=.6)
+        connect.assert_called_once_with('127.0.0.1', 8623, timeout=1.5)
         self.assertEqual(connect.return_value.request.call_args.args[3]['Authorization'], 'Bearer ' + token)

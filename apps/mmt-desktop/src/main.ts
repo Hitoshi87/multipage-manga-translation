@@ -15,12 +15,28 @@ const renderInput = get<HTMLTextAreaElement>('render');
 const pages = get('pages');
 const message = get('message');
 const start = get<HTMLButtonElement>('start');
+const check = get<HTMLButtonElement>('check');
 const cancel = get<HTMLButtonElement>('cancel');
 const resume = get<HTMLButtonElement>('resume');
+const allowHidden = get<HTMLInputElement>('allowHidden');
+const reviewDraft = get<HTMLInputElement>('reviewDraft');
 let project: Project | undefined;
 let job = localStorage.getItem('job');
 let working = false;
 let polling = false;
+let pollTimer: number | undefined;
+
+function schedulePoll() {
+  if (pollTimer !== undefined || !job) return;
+  pollTimer = window.setInterval(() => { void refresh(); }, 1200);
+}
+
+function stopPoll() {
+  if (pollTimer !== undefined) {
+    window.clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+}
 
 renderInput.value = localStorage.getItem('render') ?? JSON.stringify({
   version: 1, formats: ['pdf'], pdfLayers: true, previewOnly: false,
@@ -50,8 +66,12 @@ async function refresh() {
   try {
     const data = await invoke<Status>('read_export_status', {jobId: id});
     if (job !== id) return;
-    const labels: Record<string, string> = { starting:'Đang khởi động', running:'Đang xuất', cancelled:'Đã dừng',
-      complete:'Đã xác minh', attention:'Cần xử lý', failed:'Xuất thất bại', interrupted:'Đã gián đoạn', verified:'Đã xác minh' };
+    const labels: Record<string, string> = {
+      starting:'Đang khởi động', running:'Đang xuất', cancelled:'Đã dừng',
+      complete:'Đã xác minh', attention:'Cần xử lý', failed:'Xuất thất bại',
+      interrupted:'Đã gián đoạn', verified:'Đã xác minh', draft_review:'Bản nháp chờ rà',
+      incomplete:'Thiếu dữ liệu', ready:'Sẵn sàng'
+    };
     get('status').textContent = [labels[data.state] ?? data.state, data.current, data.reason].filter(Boolean).join(' · ');
     get('results').replaceChildren(...Object.entries(data.pages ?? {}).map(([page, row]) => {
       const li = document.createElement('li');
@@ -62,8 +82,23 @@ async function refresh() {
     cancel.disabled = !data.running;
     resume.disabled = data.running || data.state === 'complete';
     start.disabled = data.running || !project;
+    if (data.running || data.state === 'running' || data.state === 'starting') {
+      schedulePoll();
+    } else {
+      stopPoll();
+    }
   } catch (error) {
-    message.textContent = String(error);
+    stopPoll();
+    const errText = String(error);
+    if (errText.includes('Không tìm thấy lượt xuất')) {
+      job = null;
+      localStorage.removeItem('job');
+      cancel.disabled = resume.disabled = true;
+      start.disabled = !project;
+      get('status').textContent = 'Chưa có lượt xuất.';
+    } else {
+      message.textContent = errText;
+    }
   } finally { polling = false; }
 }
 
@@ -89,8 +124,12 @@ get<HTMLFormElement>('open').onsubmit = event => {
       label.append(input, document.createTextNode(page.page_id));
       return label;
     }));
-    start.disabled = false;
-    await refresh();
+    check.disabled = false;
+    if (job) {
+      await refresh();
+    } else {
+      start.disabled = false;
+    }
   });
 };
 get('all').onclick = () => {
@@ -109,9 +148,11 @@ start.onclick = () => void action(async () => {
   localStorage.setItem('source', sourceDir);
   job = await invoke<string>('start_export', {config: {
     project: selected.project, page_ids: selected.pageIds, render: selected.render,
-    run_id: runInput.value, source_dir: sourceDir
+    run_id: runInput.value, source_dir: sourceDir,
+    allow_hidden_draft: allowHidden.checked, review_draft: reviewDraft.checked
   }});
   localStorage.setItem('job', job);
+  schedulePoll();
   await refresh();
 });
 cancel.onclick = () => void action(async () => {
@@ -120,8 +161,8 @@ cancel.onclick = () => void action(async () => {
 });
 resume.onclick = () => void action(async () => {
   if (job) await invoke('resume_export', {jobId:job});
+  schedulePoll();
   await refresh();
 });
-start.disabled = cancel.disabled = resume.disabled = true;
+check.disabled = start.disabled = cancel.disabled = resume.disabled = true;
 void refresh();
-window.setInterval(() => { void refresh(); }, 1200);

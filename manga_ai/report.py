@@ -129,16 +129,16 @@ def severity(codes):
     return 'ok'
 
 
-def collect_items(log, texts):
+def collect_items(log, texts, *, project=None):
     """Flatten a draft log into per-bubble items and per-page statuses."""
-    from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
-    key, _ = find_key(DEFAULT_KEY_ENV)
+    from .translation.providers import collect_request_keys, redact_diagnostic
+    keys = collect_request_keys(project_path=project)
     items, pages = [], []
     for page in log.get('pages', []):
         pid = page['page']
         if page.get('status') in ('failed', 'integrity_pending'):
             reason = 'output_integrity' if page['status'] == 'integrity_pending' else 'page_failed'
-            detail = redact_diagnostic(page.get('error', ''), key)
+            detail = redact_diagnostic(page.get('error', ''), keys)
             pages.append({'page': pid, 'status': FIX, 'reasons': [reason], 'detail': detail})
             items.append({'page': pid, 'region': None, 'codes': [reason], 'severity': FIX,
                           'detail': detail, 'files': page.get('files', {})})
@@ -176,13 +176,13 @@ def collect_items(log, texts):
                 add(region, code)
             if entry.get('merged_suspect'):
                 add(region, 'merged_suspect')
-        mapped_regions = {e.get('region_id') for e in page.get('review', [])}
         if page.get('required', 0) > page.get('mapped', 0):
             add(None, 'not_translated')
         # Cleaned bubbles but no per-bubble clean layers: the page fell back to a single overlay layer.
         if page.get('clean_applied', 0) > 0 and page.get('clean_layers', 1) == 0:
             add(None, 'clean_single_layer')
-        codes_all = sorted({c for codes in per.values() for c in codes}, key=lambda c: REASONS.get(c, (LOOK, ''))[0])
+        sev_rank = {FIX: 0, LOOK: 1, NOTE: 2}
+        codes_all = sorted({c for codes in per.values() for c in codes}, key=lambda c: sev_rank.get(REASONS.get(c, (LOOK, ''))[0], 2))
         page_level = severity(codes_all)
         pages.append({'page': pid, 'status': 'ok' if page_level == NOTE else page_level, 'reasons': codes_all, 'detail': ''})
         for region, codes in per.items():
@@ -239,16 +239,31 @@ def _report_texts(project, log):
     return texts
 
 
-def _thumb(manifest, box, size=260):
+def _thumb(manifest, box, size=260, image_cache=None):
     try:
         from PIL import Image
         image_path = Path(manifest).parent / 'original.png'
         if not box or not image_path.is_file():
             return ''
         x, y, w, h = box
-        with Image.open(image_path) as image:
-            pad = 12
-            crop = image.convert('RGB').crop((max(0, x - pad), max(0, y - pad), x + w + pad, y + h + pad))
+        pad = 12
+        rgb = None
+        if image_cache is not None:
+            rgb = image_cache.get(image_path)
+            if rgb is None:
+                if len(image_cache) >= 4:
+                    oldest = next(iter(image_cache))
+                    try:
+                        image_cache.pop(oldest).close()
+                    except Exception:
+                        pass
+                with Image.open(image_path) as image:
+                    rgb = image.convert('RGB')
+                image_cache[image_path] = rgb
+            crop = rgb.crop((max(0, x - pad), max(0, y - pad), x + w + pad, y + h + pad))
+        else:
+            with Image.open(image_path) as image:
+                crop = image.convert('RGB').crop((max(0, x - pad), max(0, y - pad), x + w + pad, y + h + pad))
         crop.thumbnail((size, size))
         buffer = io.BytesIO()
         crop.save(buffer, 'JPEG', quality=70)
@@ -280,7 +295,8 @@ td,th{padding:8px 12px;text-align:left;border-bottom:1px solid var(--line);font-
 
 
 def render_html(title, summary, pages, items, notes=None):
-    parts = ['<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+    parts = ['<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">',
              f'<title>{escape(title)}</title><style>{CSS}</style><main>',
              f'<h1>{escape(title)}</h1><p class="sub">Máy đã làm xong. Bạn chỉ cần xem các mục bên dưới, theo thứ tự quan trọng.</p>',
              '<div class="cards">']
@@ -298,7 +314,9 @@ def render_html(title, summary, pages, items, notes=None):
         for item in group:
             where = f"Trang {escape(item['page'])}" + (f" · bong bóng {escape(str(item['region']))}" if item['region'] else '')
             chips = ''.join(f'<span class="chip {REASONS.get(c, (LOOK, ""))[0]}">{escape(reason_text(c))}</span>' for c in item['codes'])
-            image = f'<img alt="" src="{item["thumb"]}">' if item.get('thumb') else '<div class="noimg"></div>'
+            raw_thumb = item.get('thumb')
+            safe_thumb = raw_thumb if isinstance(raw_thumb, str) and raw_thumb.startswith('data:image/') else ''
+            image = f'<img alt="" src="{escape(safe_thumb, quote=True)}">' if safe_thumb else '<div class="noimg"></div>'
             vi = f'<div class="vi">{escape(item["vi"])}</div>' if item.get('vi') else ''
             jp = f'<div class="jp">Gốc: {escape(item["jp"])}</div>' if item.get('jp') else ''
             detail = f'<div class="jp">{escape(item["detail"])}</div>' if item.get('detail') else ''
@@ -326,10 +344,21 @@ def build_report(project, log_path, out_path=None, title='Báo cáo dịch truy�
     """Create the HTML report next to the draft log and return its path and a summary."""
     log = read_json(log_path)
     texts = _report_texts(project, log)
-    items, pages = collect_items(log, texts)
-    for item in items:
-        info = texts.get((item['page'], item['region']))
-        item['thumb'] = _thumb(info['manifest'], info['box']) if info else ''
+    items, pages = collect_items(log, texts, project=project)
+    thumb_cache = {}
+    try:
+        for item in items:
+            if item['severity'] == NOTE:
+                item['thumb'] = ''
+                continue
+            info = texts.get((item['page'], item['region']))
+            item['thumb'] = _thumb(info['manifest'], info['box'], image_cache=thumb_cache) if info else ''
+    finally:
+        for cached_img in thumb_cache.values():
+            try:
+                cached_img.close()
+            except Exception:
+                pass
     summary = summarise(pages, items)
     notes = []
     if log.get('auto_excluded'):
@@ -344,7 +373,20 @@ def build_report(project, log_path, out_path=None, title='Báo cáo dịch truy�
     if log.get('translation_failures'):
         notes.append(f"Có {len(log['translation_failures'])} sự cố khi dịch hoặc xử lý OCR; xem log để biết công đoạn và trang bị ảnh hưởng.")
     out = Path(out_path) if out_path else Path(log_path).with_name('BAO_CAO.html')
-    out.write_text(render_html(title, summary, pages, items, notes), encoding='utf8')
+    import os as _os, tempfile as _tempfile
+    html_text = render_html(title, summary, pages, items, notes)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = _tempfile.mkstemp(prefix=out.name + '.', dir=str(out.parent))
+    try:
+        with _os.fdopen(fd, 'w', encoding='utf8') as handle:
+            handle.write(html_text)
+        _os.replace(tmp_name, out)
+    except Exception:
+        try:
+            _os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return {'html': str(out), 'summary': summary}
 
 

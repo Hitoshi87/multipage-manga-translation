@@ -121,8 +121,21 @@ def _dispatch_with_project_lock(request, lock_wait_ms=None):
 
 
 def _dispatch(request):
-    if request.get("accel"):
+    prev_accel = os.environ.get("MANGA_ACCEL")
+    changed_accel = bool(request.get("accel"))
+    if changed_accel:
         os.environ["MANGA_ACCEL"] = str(request["accel"]).lower()
+    try:
+        return _dispatch_inner(request)
+    finally:
+        if changed_accel:
+            if prev_accel is None:
+                os.environ.pop("MANGA_ACCEL", None)
+            else:
+                os.environ["MANGA_ACCEL"] = prev_accel
+
+
+def _dispatch_inner(request):
     operation = request.get("operation")
     if operation == 'scan_and_ocr_batch':
         from .worker_daemon import scan_and_ocr_batch
@@ -484,7 +497,7 @@ def main(argv=None):
         if not args.response:
             parser.error("--response bắt buộc với --request")
         from .worker_heartbeat import heartbeat
-        from .translation.providers import DEFAULT_KEY_ENV, find_key, redact_diagnostic
+        from .translation.providers import collect_request_keys, redact_diagnostic
         import time
         started = time.monotonic()
         def worker_log(message):
@@ -497,6 +510,7 @@ def main(argv=None):
             else:
                 print(message, flush=True)
         with heartbeat(args.request.parent/'heartbeat'):
+            request = None
             try:
                 request = read_json(args.request)
                 operation = str(request.get('operation', 'unknown'))[:80]
@@ -505,8 +519,8 @@ def main(argv=None):
                 response = {"ok": True, "result": result}
                 code = 0
             except Exception as exc:
-                key, _ = find_key(DEFAULT_KEY_ENV)
-                diagnostic = redact_diagnostic(traceback.format_exc(), key)
+                keys = collect_request_keys(request)
+                diagnostic = redact_diagnostic(traceback.format_exc(), keys)
                 print(diagnostic, end='', file=sys.stderr)
                 if os.name=='nt':
                     try:
@@ -514,10 +528,11 @@ def main(argv=None):
                             log.write(diagnostic)
                     except OSError:
                         pass
-                response = {"ok": False, "error": redact_diagnostic(exc, key), "type": type(exc).__name__}
+                response = {"ok": False, "error": redact_diagnostic(exc, keys), "type": type(exc).__name__}
                 code = 1
             worker_log('Worker kết thúc: '+str(code)+'; thời gian '+str(round(time.monotonic()-started,1))+' giây')
-        write_json(args.response, response)
+        if args.request.parent.is_dir():
+            write_json(args.response, response, fsync=False, compact=True)
         return code
     if args.command == "translate":
         import json

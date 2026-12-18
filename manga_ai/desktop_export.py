@@ -3,44 +3,71 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 
 from .cli import dispatch
 from .io import read_json, write_json
-from .photoshop_supervisor import fcntl, launch_attempt, photoshop_processes
+from .photoshop_supervisor import fcntl, launch_attempt, photoshop_processes, start_photoshop
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _validate(config):
+    if not isinstance(config, dict) or not isinstance(config.get('render'), dict):
+        raise ValueError('Cấu hình xuất editable không hợp lệ')
     render = config['render']
+    formats = render.get('formats')
     if (render.get('version') != 1 or render.get('previewOnly') is not False
             or render.get('pdfLayers') is not True
-            or not set(render['formats']) <= {'pdf', 'psd'}
+            or not isinstance(formats, list) or not formats
+            or not all(isinstance(f, str) for f in formats)
+            or not set(formats) <= {'pdf', 'psd'}
             or type(render.get('color')) is not int or render['color'] not in (0, 1, 2)
             or type(render.get('alreadyClean')) is not bool):
         raise ValueError('Cấu hình xuất editable không hợp lệ')
-    typography = render['typography']
-    if not all(typography['fonts'].get(role) for role in ('dialogue', 'box', 'shout')):
+    typography = render.get('typography')
+    fonts = typography.get('fonts') if isinstance(typography, dict) else None
+    if not isinstance(fonts, dict) or not all(fonts.get(role) for role in ('dialogue', 'box', 'shout')):
         raise ValueError('Thiếu font cho các vai chữ')
+    page_ids = config.get('page_ids')
+    if not isinstance(page_ids, list) or not all(isinstance(p, str) and p and '/' not in p and '\\' not in p and p not in ('.', '..') for p in page_ids):
+        raise ValueError('Danh sách trang xuất không hợp lệ')
 
 
-def _photoshop_page(app, request, directory):
+def _photoshop_sort_key(app_path):
+    """Sort Photoshop versions numerically (so 2025 > CC 2019)."""
+    nums = [int(n) for n in re.findall(r'\d+', app_path.name)]
+    return (max(nums) if nums else 0, nums, app_path.name.lower())
+
+
+def _photoshop_page(app, request, directory, cancel, *, pid=None, startup_timeout=120, stall_timeout=300):
     with TemporaryDirectory(prefix='page-', dir=directory) as scratch:
         folder = Path(scratch)
-        job, response, wrapper = (folder / name for name in ('request.json', 'response.json', 'launch.jsx'))
-        write_json(job, request)
+        job, response, wrapper, started = (folder / name for name in ('request.json', 'response.json', 'launch.jsx', 'started'))
+        write_json(job, request, fsync=False, compact=True)
         variables = {
             'MMT_DESKTOP_REQUEST': str(job),
             'MMT_DESKTOP_RESPONSE': str(response),
+            'MMT_DESKTOP_STARTED': str(started),
+            'MMT_DESKTOP_CANCEL': str(cancel),
         }
         wrapper.write_text(''.join(
             '$.global.' + key + '=' + json.dumps(value, ensure_ascii=True) + ';\n'
             for key, value in variables.items()
+        ) + (
+            'if ((new File($.global.MMT_DESKTOP_CANCEL)).exists) { throw Error("Đã hủy"); }\n'
+            'var _ms = new File($.global.MMT_DESKTOP_STARTED); if (_ms.open("w")) { _ms.write("ok"); _ms.close(); }\n'
         ) + '$.evalFile(new File(' + json.dumps(str(ROOT / 'scripts' / 'desktop_export.jsx'),
                                                  ensure_ascii=True) + '));\n', encoding='utf-8')
-        result = launch_attempt(app, wrapper)
+        result = launch_attempt(app, wrapper, started=started, cancel=cancel, pid=pid,
+                                startup_timeout=startup_timeout, progress=response,
+                                stall_timeout=stall_timeout)
+        if getattr(result, 'startup_timed_out', False):
+            raise RuntimeError('Photoshop không phản hồi Apple Events trong thời gian chờ')
+        if getattr(result, 'stalled', False):
+            raise RuntimeError('Photoshop bị treo quá thời gian chờ khi xuất trang')
         if not response.is_file():
             raise RuntimeError(result.stderr.strip() or 'Photoshop chưa ghi phản hồi xuất trang')
         envelope = read_json(response)
@@ -77,7 +104,7 @@ def _run_locked(config_path):
 
     def update(state='running', **values):
         status.update(values, state=state)
-        write_json(status_path, status)
+        write_json(status_path, status, fsync=False, compact=True)
 
     try:
         _validate(config)
@@ -99,39 +126,76 @@ def _run_locked(config_path):
             if not {config['run_id']} <= {run['id'] for run in info['runs']}:
                 raise ValueError('Lượt dịch không thuộc project')
             dispatch({**common, 'operation': 'translation_output_preflight', 'page_ids': config['page_ids']})
+            pid = None
             if config.get('photoshop'):
-                app = str(Path(config['photoshop']).resolve(strict=True))
-                if not app.endswith('.app'):
-                    raise ValueError('Chọn đường dẫn gói ứng dụng Photoshop')
+                app_p = Path(config['photoshop']).resolve(strict=True)
+                app = str(app_p)
+                if not app_p.is_dir() or app_p.suffix != '.app' or 'photoshop' not in app_p.name.lower():
+                    raise ValueError('Chọn đường dẫn gói ứng dụng Adobe Photoshop (.app)')
+                matching = [p for p in photoshop_processes() if p[1] == app]
+                pid = matching[0][0] if matching else None
             else:
                 processes = photoshop_processes()
                 if len(processes) > 1:
                     raise ValueError('Chọn một bản Photoshop khi có nhiều phiên đang chạy')
                 chosen = processes[0] if processes else None
-                candidates = sorted(Path('/Applications').glob('Adobe Photoshop*/Adobe Photoshop*.app'))
+                candidates = sorted(Path('/Applications').glob('Adobe Photoshop*/Adobe Photoshop*.app'),
+                                    key=_photoshop_sort_key)
                 app = chosen[1] if chosen else str(candidates[-1]) if candidates else None
+                pid = chosen[0] if chosen else None
             if not app:
                 raise ValueError('Chưa tìm thấy Photoshop')
+            if pid is None:
+                try:
+                    pid = start_photoshop(app)[0]
+                except Exception:
+                    pass
             draft_dir = None
             if config.get('review_draft') is True:
                 draft_dir = Path(project).parent / 'Ban nhap - can sua' / directory.name
+            expected = 'draft_review' if draft_dir is not None else 'verified'
+            allow_hidden = config.get('allow_hidden_draft', True) is not False
             for page_id in config['page_ids']:
                 if cancel.exists():
                     update('cancelled', current=None)
                     return
+                prev_row = status['pages'].get(page_id)
+                if draft_dir is not None and isinstance(prev_row, dict) and prev_row.get('state') == 'draft_review':
+                    files = prev_row.get('files') or {}
+                    if files and all(Path(fp).is_file() for fp in files.values()):
+                        continue
                 update(current=page_id)
                 try:
                     source = pages[page_id]['input']
                     if not source and config.get('source_dir'):
-                        source = str(Path(config['source_dir']).resolve(strict=True) / page_id)
+                        src_root = Path(config['source_dir']).resolve(strict=True)
+                        candidate_src = (src_root / page_id).resolve()
+                        if not candidate_src.is_relative_to(src_root):
+                            raise ValueError('Tên trang vượt khỏi thư mục ảnh nguồn')
+                        source = str(candidate_src)
                     if not source:
                         raise ValueError('Cần chỉ định thư mục ảnh nguồn cho project cũ')
+                    if draft_dir is None:
+                        inspect_res = dispatch({**common, 'operation': 'translation_output_inspect',
+                                                'run_id': config['run_id'], 'page_id': page_id, 'input': source})
+                        if inspect_res.get('state') == 'verified':
+                            cp = dispatch({**common, 'operation': 'translation_output_checkpoint',
+                                           'run_id': config['run_id'], 'page_id': page_id,
+                                           'input': source, 'revision': inspect_res['revision']})
+                            inspect_res['checkpoint'] = cp['path']
+                            status['pages'][page_id] = inspect_res
+                            update()
+                            continue
+                        if inspect_res.get('state') in ('attention', 'incomplete'):
+                            status['pages'][page_id] = inspect_res
+                            update()
+                            continue
                     request = {**common, 'run_id': config['run_id'], 'page_id': page_id, 'input': source}
-                    if config.get('allow_hidden_draft') is True:
+                    if allow_hidden:
                         request['allow_hidden_draft'] = True
                     if draft_dir is not None:
                         request['draft_dir'] = str(draft_dir)
-                    result = _photoshop_page(app, request, directory)
+                    result = _photoshop_page(app, request, directory, cancel, pid=pid)
                 except (OSError, KeyError, RuntimeError, ValueError) as exc:
                     if cancel.exists():
                         update('cancelled', current=None)
@@ -141,7 +205,6 @@ def _run_locked(config_path):
                 if draft_dir is not None:
                     status['report'] = _draft_report(draft_dir, status['pages'])
                 update()
-            expected = 'draft_review' if draft_dir is not None else 'verified'
             all_verified = all(status['pages'].get(page, {}).get('state') == expected for page in config['page_ids'])
             update('complete' if all_verified else 'attention', current=None)
     except Exception as exc:

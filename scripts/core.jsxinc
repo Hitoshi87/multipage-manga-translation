@@ -306,7 +306,8 @@ var MTA = (function () {
         var reqBody = MJSON.stringify(payload);
         if (tracing) reqBytes = reqBody.length;
         write(input, reqBody);
-        var accel = payload.accel || 'auto';
+        var accelRaw = String(payload.accel || 'auto').toLowerCase();
+        var accel = (accelRaw === 'cpu' || accelRaw === 'coreml' || accelRaw === 'cuda' || accelRaw === 'auto') ? accelRaw : 'auto';
         var daemonFlag = direct === true ? '' : ' --prefer-daemon';
         if (windows) {
             // WScript.Shell.Run launches the worker directly without cmd.exe
@@ -317,14 +318,14 @@ var MTA = (function () {
             if(!launcher.open('w'))throw Error('Không tạo được launcher Windows.');
             try { launcher.write('Set sh = CreateObject("WScript.Shell")\r\n' +
                 'sh.Environment("PROCESS")("OMP_THREAD_LIMIT") = "4"\r\nsh.Environment("PROCESS")("OPENBLAS_NUM_THREADS") = "4"\r\n' +
-                'sh.Environment("PROCESS")("MANGA_ACCEL") = "' + accel + '"\r\n' +
+                'sh.Environment("PROCESS")("MANGA_ACCEL") = ' + vbLiteral(accel) + '\r\n' +
                 'q = Chr(34)\r\ncmd = q & '+vbLiteral(paths[0])+' & q & " " & q & '+vbLiteral(paths[1])+' & q & "' + daemonFlag + ' --request " & q & '+vbLiteral(paths[2])+' & q & " --response " & q & '+vbLiteral(paths[3])+' & q\r\nsh.Run cmd, 0, False\r\n'); }
             finally { launcher.close(); }
             app.system('wscript.exe //B "'+launcher.fsName+'"');
         } else {
             var command = 'OMP_THREAD_LIMIT=4 OPENBLAS_NUM_THREADS=4 MANGA_ACCEL=' + shell(accel) + ' ' + shell(python.fsName) + ' ' +
                 shell(root.fsName + '/manga_typesetter.py') + daemonFlag + ' --request ' + shell(input.fsName) +
-                ' --response ' + shell(output.fsName) + ' > ' + shell(dir.fsName + '/worker.log') + ' 2>&1 &';
+                ' --response ' + shell(output.fsName) + ' >> ' + shell(dir.fsName + '/worker.log') + ' 2>&1 &';
             app.system('/bin/sh -c ' + shell(command));
         }
         var start = (new Date()).getTime(), lastSignal = start, prevCheck = start, lastNoticeMinute = 0, sawHeartbeat = false;
