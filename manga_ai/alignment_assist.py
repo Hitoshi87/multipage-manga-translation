@@ -4,6 +4,8 @@ from .runtime.resources import sha256_file
 from functools import lru_cache
 from pathlib import Path
 import hashlib
+import os
+os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
 
 import numpy as np
 

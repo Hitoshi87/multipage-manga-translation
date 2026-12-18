@@ -34,3 +34,29 @@ class BaberuCacheTests(unittest.TestCase):
                     baberu_ocr.sessions()
                 self.assertEqual(digest.call_count, 5)
                 self.assertEqual(inference.call_count, 6)
+
+    def test_crop_cache_miss_then_hit_populates_stats(self):
+        import numpy as np
+        from unittest.mock import MagicMock
+
+        baberu_ocr.clear_crop_cache()
+        self.addCleanup(baberu_ocr.clear_crop_cache)
+        vis, pre, step = MagicMock(), MagicMock(), MagicMock()
+        vis.run.return_value = [np.zeros((1, 10, 4), dtype=np.float32)]
+        logits_a = np.full((1, 1, 6), -10.0, dtype=np.float32)
+        logits_a[0, 0, 4] = 0.0
+        logits_eos = np.full((1, 1, 6), -10.0, dtype=np.float32)
+        logits_eos[0, 0, 2] = 0.0
+        past = [np.zeros((1, 1, 1, 1), dtype=np.float32)] * len(baberu_ocr._PAST_NAMES)
+        pre.run.return_value = [logits_a, *past]
+        step.run.return_value = [logits_eos, *past]
+        crop = np.full((24, 24, 3), 240, dtype=np.uint8)
+        with patch.object(baberu_ocr, 'sessions', return_value=(vis, pre, step, ['あ', 'い'])):
+            st1 = {}
+            self.assertEqual(baberu_ocr.read(crop, stats=st1), 'あ')
+            self.assertEqual(st1['tokens'], 1)
+            self.assertEqual(vis.run.call_count, 1)
+            st2 = {}
+            self.assertEqual(baberu_ocr.read(crop, stats=st2), 'あ')
+            self.assertEqual(st2, st1)
+            self.assertEqual(vis.run.call_count, 1)

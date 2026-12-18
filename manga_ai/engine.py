@@ -375,6 +375,27 @@ def _paper_fill(rgb_crop, mask=None):
     return [255, 255, 255]
 
 
+def _masks_match_boundary(mask, expected, radius=1, min_iou=0.99):
+    """Accept exact equality or 1-analysis-pixel fringe drift (>=0.99 IoU); reject any stray pixel."""
+    if expected is None or mask.shape != expected.shape:
+        return False
+    if np.array_equal(mask, expected):
+        return True
+    a = mask > 0
+    b = expected > 0
+    union = int(np.count_nonzero(a | b))
+    if union == 0:
+        return True
+    if int(np.count_nonzero(a & b)) / union < min_iou:
+        return False
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    if np.any(a & ~(cv2.dilate(b.astype(np.uint8), kernel) > 0)):
+        return False
+    if np.any(b & ~(cv2.dilate(a.astype(np.uint8), kernel) > 0)):
+        return False
+    return True
+
+
 def region_ocr(rgb, candidate, lang, cancel=None, *, word_reader=None):
     """OCR a geometry-defined interior at 2x; never expand the cleaning region."""
     x, y, w, h = candidate["box"]
@@ -992,9 +1013,11 @@ def clean_overlay(rgb, manifest, mapping, root, cancel=None):
             geometry=region.get('analysis_geometry',region)
             proof=supported_mask(proof_rgb,geometry,*model_proof)
             expected=project_mask(proof,region['box']) if proof is not None else None
+            rad = max(1, math.ceil(max(manifest['width'] / max(1, size[0]), manifest['height'] / max(1, size[1]))))
             if (project_box(geometry['box'],size,[manifest['width'],manifest['height']])!=region['box'] or
-                expected is None or not np.array_equal(mask,expected)):
+                not _masks_match_boundary(mask,expected,radius=rad,min_iou=0.99)):
                 skipped.append(region['id']);blocked[region['id']]='Không xác minh được mask chữ và vùng bảo vệ mặt';continue
+            mask = expected
         if region.get('detector') == 'hybrid_closed_balloon':
             from .bubble_refinement import closed_interior
             geometry = region.get('analysis_geometry', region)

@@ -72,6 +72,7 @@ def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
         cached = _CROP_CACHE.get(cache_key)
         if cached is not None:
             _CROP_CACHE.move_to_end(cache_key)
+    if cached is not None:
         text_c, costs_c, stats_c = cached
         if token_costs is not None:
             token_costs.extend(costs_c)
