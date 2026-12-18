@@ -132,25 +132,62 @@ def _numbered_outlines(crop, item):
 def image_parts(plan):
     from PIL import Image, ImageDraw, ImageFont
     parts=[]
-    for item in plan:
-        if sha256_file(item['image_path'])!=item['image_sha256']:raise ValueError('Ảnh nguồn đã thay đổi')
-        with Image.open(item['image_path']) as image:
+    opened={}
+    try:
+        for item in plan:
+            path_key=item['image_path']
+            image=opened.get(path_key)
+            if image is None:
+                if sha256_file(path_key)!=item['image_sha256']:raise ValueError('Ảnh nguồn đã thay đổi')
+                image=Image.open(path_key)
+                opened[path_key]=image
+            elif item['image_sha256']!=sha256_file(path_key):
+                raise ValueError('Ảnh nguồn đã thay đổi')
             if item['mode']=='detail_sheet':
-                cells=item['cells'];cell_w,cell_h=600,400;columns=1 if len(cells)==1 else 2
-                crop=Image.new('RGB',(cell_w*columns,cell_h*((len(cells)+columns-1)//columns)),'white')
-                draw=ImageDraw.Draw(crop)
-                try:font=ImageFont.load_default(size=26)
+                cells=item['cells']
+                try:font=ImageFont.load_default(size=22)
                 except TypeError:font=ImageFont.load_default()
-                for index,cell in enumerate(cells):
-                    x=(index%columns)*cell_w;y=(index//columns)*cell_h
-                    detail=image.crop(tuple(cell['crop_xyxy'])).convert('RGBA')
-                    detail.thumbnail((cell_w-20,cell_h-45),Image.Resampling.LANCZOS)
-                    # Enlarge small text for visual inspection; this does not
-                    # add source detail and is never treated as verified OCR.
-                    scale=min((cell_w-20)/detail.width,(cell_h-45)/detail.height,3)
-                    if scale>1:detail=detail.resize((max(1,round(detail.width*scale)),max(1,round(detail.height*scale))),Image.Resampling.LANCZOS)
-                    crop.paste(detail,(x+(cell_w-detail.width)//2,y+35),detail.getchannel('A'))
-                    draw.text((x+10,y+4),cell['label'],font=font,fill='black')
+                if len(cells)==1:
+                    cell=cells[0]
+                    cbox=tuple(cell['crop_xyxy'])
+                    detail=image.crop(cbox).convert('RGBA')
+                    # Preserve native orientation and high legibility (up to 1280px)
+                    # instead of crushing tall vertical bubbles into a 600x400 box.
+                    max_side=1280
+                    orig_w,orig_h=detail.size
+                    if max(orig_w,orig_h)>max_side:
+                        detail.thumbnail((max_side,max_side),Image.Resampling.LANCZOS)
+                    elif max(orig_w,orig_h)<320:
+                        up=min(320/max(1,max(orig_w,orig_h)),2.0)
+                        if up>1:
+                            detail=detail.resize((max(1,round(orig_w*up)),max(1,round(orig_h*up))),Image.Resampling.LANCZOS)
+                    sx=detail.width/max(1,orig_w);sy=detail.height/max(1,orig_h)
+                    pad_x,pad_top,pad_bot=10,32,10
+                    cw=max(detail.width+2*pad_x,120)
+                    ch=detail.height+pad_top+pad_bot
+                    crop=Image.new('RGB',(cw,ch),'white')
+                    ox=(cw-detail.width)//2;oy=pad_top
+                    crop.paste(detail,(ox,oy),detail.getchannel('A'))
+                    draw=ImageDraw.Draw(crop)
+                    tboxes=item.get('targets_boxes') or []
+                    if tboxes:
+                        tx0,ty0,tx1,ty1=tboxes[0]
+                        rx0=max(0,ox+math.floor(tx0*sx)-2);ry0=max(0,oy+math.floor(ty0*sy)-2)
+                        rx1=min(cw-1,ox+math.ceil(tx1*sx)+1);ry1=min(ch-1,oy+math.ceil(ty1*sy)+1)
+                        draw.rectangle((rx0,ry0,rx1,ry1),outline='#145d9c',width=2)
+                    draw.text((10,4),cell['label'],font=font,fill='black')
+                else:
+                    cell_w,cell_h=600,600;columns=2
+                    crop=Image.new('RGB',(cell_w*columns,cell_h*((len(cells)+columns-1)//columns)),'white')
+                    draw=ImageDraw.Draw(crop)
+                    for index,cell in enumerate(cells):
+                        x=(index%columns)*cell_w;y=(index//columns)*cell_h
+                        detail=image.crop(tuple(cell['crop_xyxy'])).convert('RGBA')
+                        detail.thumbnail((cell_w-20,cell_h-45),Image.Resampling.LANCZOS)
+                        scale=min((cell_w-20)/detail.width,(cell_h-45)/detail.height,2)
+                        if scale>1:detail=detail.resize((max(1,round(detail.width*scale)),max(1,round(detail.height*scale))),Image.Resampling.LANCZOS)
+                        crop.paste(detail,(x+(cell_w-detail.width)//2,y+35),detail.getchannel('A'))
+                        draw.text((x+10,y+4),cell['label'],font=font,fill='black')
             else:
                 crop=image.crop(tuple(item['crop_xyxy']))
                 has_alpha = 'A' in crop.getbands() or 'transparency' in crop.info
@@ -160,25 +197,31 @@ def image_parts(plan):
                 if item.get('targets_boxes'):
                     crop=_numbered_outlines(crop,item)
             crop.thumbnail((MAX_DIMENSION,MAX_DIMENSION),Image.Resampling.LANCZOS)
-        with io.BytesIO() as stream:
-            mime = 'image/jpeg'
-            if crop.mode == 'RGBA':
-                crop.save(stream, format='PNG', optimize=True)
-                if stream.tell() <= MAX_ALPHA_PNG_BYTES:
-                    mime = 'image/png'
-                else:
-                    stream.seek(0)
-                    stream.truncate()
-                    background = Image.new('RGB', crop.size, 'white')
-                    background.paste(crop, mask=crop.getchannel('A'))
-                    crop = background
-            if mime == 'image/jpeg':
-                crop.save(stream, format='JPEG', quality=88, optimize=True, subsampling=0)
-            if stream.tell() > MAX_IMAGE_BYTES:
-                raise ValueError('Ảnh crop quá lớn cho request')
-            with stream.getbuffer() as data:
-                encoded = base64.b64encode(data).decode('ascii')
-        parts.append({'type':'image_url','image_url':{'url':f'data:{mime};base64,{encoded}'}})
+            with io.BytesIO() as stream:
+                mime = 'image/jpeg'
+                prefer_png = crop.mode == 'RGBA' or item['mode'] == 'detail_sheet'
+                if prefer_png:
+                    crop.save(stream, format='PNG', optimize=True)
+                    if stream.tell() <= MAX_ALPHA_PNG_BYTES:
+                        mime = 'image/png'
+                    else:
+                        stream.seek(0)
+                        stream.truncate()
+                        if crop.mode == 'RGBA':
+                            background = Image.new('RGB', crop.size, 'white')
+                            background.paste(crop, mask=crop.getchannel('A'))
+                            crop = background
+                if mime == 'image/jpeg':
+                    crop.save(stream, format='JPEG', quality=92 if item['mode'] == 'detail_sheet' else 88, optimize=True, subsampling=0)
+                if stream.tell() > MAX_IMAGE_BYTES:
+                    raise ValueError('Ảnh crop quá lớn cho request')
+                with stream.getbuffer() as data:
+                    encoded = base64.b64encode(data).decode('ascii')
+            parts.append({'type':'image_url','image_url':{'url':f'data:{mime};base64,{encoded}'}})
+    finally:
+        for image in opened.values():
+            try:image.close()
+            except Exception:pass
     return parts
 
 

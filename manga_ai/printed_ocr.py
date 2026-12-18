@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 
-_JAPANESE = re.compile(r'[ぁ-ヺ一-龯]')
+_JAPANESE = re.compile(r'[ぁ-ヺー々一-龯]')
 
 
 def _letters(value):
@@ -28,7 +28,8 @@ def _agrees(value, words):
 
 def _groups(rgb, mask):
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    dark = gray < 180
+    inverted = float(np.median(gray)) < 128.0
+    dark = (gray > 75) if inverted else (gray < 180)
     ink = (mask > 0) & dark
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
     _, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(mask, kernel))

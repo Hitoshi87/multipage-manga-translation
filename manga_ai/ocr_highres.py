@@ -53,9 +53,14 @@ def _target(manifest, region, *, include_body=False):
     return t, angle
 
 
+def _luma(rgb):
+    r, g, b = rgb[0], rgb[1], rgb[2]
+    return int(round(0.299 * r + 0.587 * g + 0.114 * b))
+
+
 def _variants(crop, region, t, angle):
     style = t['style_hint']
-    paper = int(np.median(style['paper_rgb']))
+    paper = _luma(style['paper_rgb'])
     size = style.get('component_px') or min(t['box'][2:])*.25
     support = paint([t], region['box'])
     radius = max(2, min(20, round(size*.17)))
@@ -154,12 +159,27 @@ def _pick(base, alternatives, review):
     return best
 
 
-def read_region(raw, manifest, region, read, cancel=None, *, names=()):
+def _call_read(read, image, *, cancel=None, token_costs=None, stats=None):
+    kwargs = {'cancel': cancel}
+    if token_costs is not None:
+        kwargs['token_costs'] = token_costs
+    if stats is not None:
+        import inspect
+        try:
+            params = inspect.signature(read).parameters
+            if 'stats' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs['stats'] = stats
+        except (TypeError, ValueError):
+            pass
+    return read(image, **kwargs)
+
+
+def read_region(raw, manifest, region, read, cancel=None, *, names=(), stats_out=None):
     crop = ocr_input(raw, manifest, region)
     target = _target(manifest, region)
     body = target or _target(manifest, region, include_body=True)
     if not body:
-        value = read(crop, cancel=cancel).strip()
+        value = _call_read(read, crop, cancel=cancel, stats=stats_out).strip()
         if (manifest.get('koharu_highres') and region.get('ocr_status')=='unconfirmed'
                 and 'jpn' in manifest.get('lang','') and not region.get('auto_clean')):
             sign = ocr_print.check_roman_sign(crop, value, cancel)
@@ -171,7 +191,7 @@ def read_region(raw, manifest, region, read, cancel=None, *, names=()):
 
     def score(image, kind):
         costs = []
-        value = read(image, token_costs=costs, cancel=cancel).strip()
+        value = _call_read(read, image, token_costs=costs, cancel=cancel, stats=stats_out if kind == 'base' else None).strip()
         if kind == 'base':
             base_costs.extend(costs)
         return value, float(np.mean(costs)) if costs else 100., kind
@@ -192,7 +212,7 @@ def read_region(raw, manifest, region, read, cancel=None, *, names=()):
             if checked:
                 return crop, checked, dict(method='glyph_vote', candidate_before_check=original[0])
     if region.get('ocr_method'):
-        verified = ocr_print.verify_body(crop,region,t,original,score,cancel)
+        verified = ocr_print.verify_body(crop,region,t,original,score,cancel,vertical=vertical)
         if verified:
             text, method = verified
             return crop, text, dict(method=method, candidate_before_check=original[0])
@@ -208,7 +228,7 @@ def read_region(raw, manifest, region, read, cancel=None, *, names=()):
         options.append(score(image, kind))
         if kind == 'contrast':
             continue
-        paper = int(np.median(t['style_hint']['paper_rgb']))
+        paper = _luma(t['style_hint']['paper_rgb'])
         positive = 255-image if paper < 128 else image
         if angle and original[1] >= .21:
             warped = ocr_print.rectify(positive)
@@ -245,7 +265,7 @@ def read_region(raw, manifest, region, read, cancel=None, *, names=()):
         if review:
             sign = positive
             tilt = t['style_hint']['tilt_deg']
-            if not angle and 0 < abs(tilt) < 3 and value[:1] in ocr_print.SUSPECT:
+            if not angle and 0 < abs(tilt) < 3 and ocr_print._text(value)[:1] in ocr_print.SUSPECT:
                 sign = next((v for _,v in _variants(crop,region,t,tilt)),positive)
             checked = ocr_print.check_sign(value, sign, crop, cancel)
             if checked != value:

@@ -9,7 +9,7 @@ LANGUAGES = ('eng', 'jpn', 'jpn_vert', 'chi_sim', 'chi_tra', 'kor', 'vie')
 
 def configure_tessdata():
     local = Path(__file__).resolve().parents[1] / 'models/tessdata'
-    if local.is_dir() and all((local / (lang + '.traineddata')).is_file() for lang in LANGUAGES):
+    if local.is_dir() and any((local / (lang + '.traineddata')).is_file() for lang in LANGUAGES):
         os.environ.setdefault('TESSDATA_PREFIX', str(local))
 
 

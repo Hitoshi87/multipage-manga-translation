@@ -47,16 +47,19 @@ def sessions():
 
 from collections import OrderedDict
 import hashlib
+import threading
 
 _MEAN = np.array([.485, .456, .406], np.float32)
 _STD = np.array([.229, .224, .225], np.float32)
 _PAST_NAMES = tuple(['past_k' + str(i) for i in range(6)] + ['past_v' + str(i) for i in range(6)])
 _CROP_CACHE: OrderedDict = OrderedDict()
+_CROP_CACHE_LOCK = threading.Lock()
 _CROP_CACHE_MAX = 128
 
 
 def clear_crop_cache():
-    _CROP_CACHE.clear()
+    with _CROP_CACHE_LOCK:
+        _CROP_CACHE.clear()
 
 
 def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
@@ -65,9 +68,10 @@ def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
     check_cancel(cancel)
     arr = np.ascontiguousarray(rgb)
     cache_key = (arr.shape, str(arr.dtype), int(max_tokens), hashlib.blake2b(arr, digest_size=16).digest())
-    cached = _CROP_CACHE.get(cache_key)
-    if cached is not None:
-        _CROP_CACHE.move_to_end(cache_key)
+    with _CROP_CACHE_LOCK:
+        cached = _CROP_CACHE.get(cache_key)
+        if cached is not None:
+            _CROP_CACHE.move_to_end(cache_key)
         text_c, costs_c, stats_c = cached
         if token_costs is not None:
             token_costs.extend(costs_c)
@@ -127,9 +131,10 @@ def read(rgb,max_tokens=160,*,cancel=None,token_costs=None,stats=None):
         'max_raw_cost': max(raw_costs) if raw_costs else 0.0,
         'mean_raw_cost': (sum(raw_costs)/len(raw_costs)) if raw_costs else 0.0,
     }
-    _CROP_CACHE[cache_key]=(text, tuple(costs), st)
-    if len(_CROP_CACHE)>_CROP_CACHE_MAX:
-        _CROP_CACHE.popitem(last=False)
+    with _CROP_CACHE_LOCK:
+        _CROP_CACHE[cache_key]=(text, tuple(costs), st)
+        if len(_CROP_CACHE)>_CROP_CACHE_MAX:
+            _CROP_CACHE.popitem(last=False)
     if token_costs is not None:
         token_costs.extend(costs)
     if stats is not None:

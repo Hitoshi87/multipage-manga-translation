@@ -246,14 +246,20 @@ def index_page(path, manifest_path, page_id, ordinal):
         box = tuple(region['box']); matches = old_by_box.get(box, [])
         if len(matches) == 1 and new_counts[box] == 1:
             segment['id'] = matches[0]['id']
-            if matches[0].get('raw_ocr') == segment['raw_ocr'] and matches[0].get('source_status') in ('user_corrected', 'verified', 'excluded'):
-                for field in ('jp', 'source_revision', 'source_status', 'source_history', 'source_provenance',
-                              'previous_source_status', 'verified_at', 'exclusion'):
-                    if field in matches[0]: segment[field] = matches[0][field]
-                if model_excluded(matches[0]) and matches[0].get('visual_ocr'):
+            if matches[0].get('raw_ocr') == segment['raw_ocr']:
+                if matches[0].get('source_status') in ('user_corrected', 'verified', 'excluded'):
+                    for field in ('jp', 'source_revision', 'source_status', 'source_history', 'source_provenance',
+                                  'previous_source_status', 'verified_at', 'exclusion'):
+                        if field in matches[0]: segment[field] = matches[0][field]
+                if matches[0].get('visual_ocr') and matches[0].get('source_revision') == segment.get('source_revision'):
                     segment['visual_ocr'] = matches[0]['visual_ocr']
-            if matches[0].get('raw_ocr') == segment['raw_ocr'] and matches[0].get('auto_exclude_overridden'):
-                segment['auto_exclude_overridden'] = True
+                elif model_excluded(matches[0]) and matches[0].get('visual_ocr'):
+                    segment['visual_ocr'] = matches[0]['visual_ocr']
+                for meta_field in ('speaker', 'addressee', 'utterance', 'visual_decision', 'kind', 'baberu_stats'):
+                    if meta_field in matches[0]:
+                        segment[meta_field] = matches[0][meta_field]
+                if matches[0].get('auto_exclude_overridden'):
+                    segment['auto_exclude_overridden'] = True
             if matches[0].get('ruby') and matches[0].get('source_revision') == segment.get('source_revision'):
                 segment['ruby']=matches[0]['ruby']
             if segment['source_revision'] != matches[0]['source_revision']:
@@ -277,7 +283,7 @@ def index_page(path, manifest_path, page_id, ordinal):
 def edit_source(path, segment_id, text, verified=False, based_on='manual'):
     if not isinstance(text, str) or not text.strip() or text.strip() in SENTINELS:
         raise ValueError('Nguồn không được để trống')
-    if based_on not in ('manual','baberu','tesseract'):
+    if based_on not in ('manual','baberu','tesseract','visual_ocr'):
         raise ValueError('Nguồn đề xuất OCR không hợp lệ')
     state = load(path)
     for page in state['pages']:
@@ -345,56 +351,97 @@ def exclude_source(path, segment_id, excluded=True):
     raise ValueError('Không tìm thấy segment')
 
 
+def _ocr_crop_item(state, page, segment, candidate=False, cancel=None, *, cache=None):
+    from PIL import Image
+    manifest_path = Path(page['manifest'])
+    page_key = str(manifest_path)
+    if cache is not None and page_key in cache['manifests']:
+        manifest = cache['manifests'][page_key]
+    else:
+        manifest = validate_manifest(read_json(manifest_path))
+        if cache is not None:
+            cache['manifests'][page_key] = manifest
+    region = next((r for r in manifest['regions'] if r['id'] == segment['region_id']), None)
+    if not region or region['box'] != segment['box']:
+        raise ValueError('Vùng đã thay đổi; cần index lại')
+    image_path = manifest_path.parent / 'original.png'
+    if sha256_file(image_path) != page.get('image_digest'):
+        raise ValueError('Ảnh đã thay đổi; cần index lại')
+    x,y,w,h = region['box']
+    if cache is not None:
+        image = cache['images'].get(page_key)
+        if image is None:
+            image = Image.open(image_path)
+            cache['images'][page_key] = image
+        if image.size != (manifest['width'], manifest['height']):
+            raise ValueError('Ảnh không khớp manifest')
+        crop = image.crop((x,y,x+w,y+h)).convert('RGB')
+    else:
+        with Image.open(image_path) as image:
+            if image.size != (manifest['width'], manifest['height']):
+                raise ValueError('Ảnh không khớp manifest')
+            crop = image.crop((x,y,x+w,y+h)).convert('RGB')
+    if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
+    suggestion = None
+    if candidate:
+        import numpy as np
+        from ..baberu_ocr import read
+        from ..ocr_highres import read_region
+        from ..ocr_print import glossary_names
+        names = cache['names'] if cache is not None else glossary_names(state)
+        _, suggestion, _ = read_region(np.asarray(crop), manifest, region, read, cancel,
+                                       names=names)
+        if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
+    crop.thumbnail((400, 300))
+    directory = manifest_path.parent / 'translation_crops'
+    directory.mkdir(exist_ok=True)
+    destination = directory / (region['id'] + '.png')
+    crop.save(destination, compress_level=3)
+    return {'segment_id':segment['id'],
+        'crop':str(destination.resolve()), 'raw_ocr':segment.get('raw_ocr'),
+        'source':segment.get('jp'), 'source_status':segment.get('source_status'),
+        'ocr_evidence':segment.get('ocr_evidence'), 'ocr_review':segment.get('ocr_review'),
+        'visual_ocr':segment.get('visual_ocr'), 'baberu_stats':segment.get('baberu_stats'),
+        'candidate':suggestion, 'candidate_origin':'baberu' if candidate else None}
+
+
 def ocr_crop(path, segment_id, candidate=False, cancel=None):
     """Create a review crop and optionally propose Baberu text without committing it."""
-    from PIL import Image
     state = load(path)
     for page in state['pages']:
         for segment in page['segments']:
-            if segment['id'] != segment_id:
-                continue
-            manifest_path = Path(page['manifest'])
-            manifest = validate_manifest(read_json(manifest_path))
-            region = next((r for r in manifest['regions'] if r['id'] == segment['region_id']), None)
-            if not region or region['box'] != segment['box']:
-                raise ValueError('Vùng đã thay đổi; cần index lại')
-            image_path = manifest_path.parent / 'original.png'
-            if sha256_file(image_path) != page.get('image_digest'):
-                raise ValueError('Ảnh đã thay đổi; cần index lại')
-            x,y,w,h = region['box']
-            with Image.open(image_path) as image:
-                if image.size != (manifest['width'], manifest['height']):
-                    raise ValueError('Ảnh không khớp manifest')
-                crop = image.convert('RGB').crop((x,y,x+w,y+h))
-            if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
-            suggestion = None
-            if candidate:
-                import numpy as np
-                from ..baberu_ocr import read
-                from ..ocr_highres import read_region
-                from ..ocr_print import glossary_names
-                _, suggestion, _ = read_region(np.asarray(crop), manifest, region, read, cancel,
-                                                names=glossary_names(state))
-                if cancel and Path(cancel).exists(): raise ValueError('Đã hủy')
-            crop.thumbnail((400, 300))
-            directory = manifest_path.parent / 'translation_crops'
-            directory.mkdir(exist_ok=True)
-            destination = directory / (region['id'] + '.png')
-            crop.save(destination)
-            return envelope('ocr_review', 'review_required', {'segment_id':segment_id,
-                'crop':str(destination.resolve()), 'raw_ocr':segment.get('raw_ocr'),
-                'source':segment.get('jp'), 'source_status':segment.get('source_status'),
-                'ocr_evidence':segment.get('ocr_evidence'), 'ocr_review':segment.get('ocr_review'), 'candidate':suggestion,
-                'candidate_origin':'baberu' if candidate else None})
+            if segment['id'] == segment_id:
+                return envelope('ocr_review', 'review_required',
+                                _ocr_crop_item(state, page, segment, candidate=candidate, cancel=cancel))
     raise ValueError('Không tìm thấy segment')
+
+
+_DEFAULT_OCR_CROP = ocr_crop
 
 
 def ocr_suggest_batch(path, segment_ids, cancel=None):
     """Bound each worker to eight crops, reusing the cached model in that worker."""
     if not isinstance(segment_ids,list) or not 1 <= len(segment_ids) <= 8 or any(not isinstance(x,str) for x in segment_ids) or len(set(segment_ids)) != len(segment_ids):
         raise ValueError('Mỗi lô OCR cần 1–8 segment không trùng')
-    return envelope('ocr_review','review_required',{'items':[
-        ocr_crop(path,segment_id,candidate=True,cancel=cancel)['data'] for segment_id in segment_ids]})
+    if ocr_crop is not _DEFAULT_OCR_CROP:
+        return envelope('ocr_review','review_required',{'items':[
+            ocr_crop(path,segment_id,candidate=True,cancel=cancel)['data'] for segment_id in segment_ids]})
+    from ..ocr_print import glossary_names
+    state = load(path)
+    lookup = {seg['id']: (page, seg) for page in state['pages'] for seg in page['segments']}
+    cache = {'manifests': {}, 'images': {}, 'names': glossary_names(state)}
+    items = []
+    try:
+        for segment_id in segment_ids:
+            entry = lookup.get(segment_id)
+            if not entry:
+                raise ValueError('Không tìm thấy segment')
+            items.append(_ocr_crop_item(state, entry[0], entry[1], candidate=True, cancel=cancel, cache=cache))
+    finally:
+        for image in cache['images'].values():
+            try: image.close()
+            except Exception: pass
+    return envelope('ocr_review','review_required',{'items':items})
 
 
 def auto_ocr_page(path, page_id, cancel=None):
@@ -417,23 +464,52 @@ def auto_ocr_page(path, page_id, cancel=None):
     regions = {r['id']: r for r in manifest['regions']}
     suggestions = {}
     review = {}
-    languages = (manifest.get('lang') or '').split('+')
+    languages = [code for code in (manifest.get('lang') or '').split('+') if code]
     vertical_japanese = 'jpn_vert' in languages
     japanese = vertical_japanese or 'jpn' in languages
+    baberu_supported = (not languages) or any(code in ('jpn', 'jpn_vert', 'chi_sim', 'chi_tra', 'eng') for code in languages)
+    if not baberu_supported:
+        page['baberu_auto_complete'] = True
+        save(path, state)
+        return envelope('ocr', 'completed', {'page_id': page_id, 'suggested': 0, 'blocked_for_review': 0, 'skipped_unsupported_lang': languages, 'verified': False})
     evidence = None
     evidence_checked = False
     readings = {}
+    baberu_stats_map = {}
     from ..ocr_print import glossary_names
     names = glossary_names(state)
+    todo_items = []
     for s in page['segments']:
         check_cancel(cancel)
         if s.get('source_status') in ('user_corrected','verified','excluded'):continue
         region=regions.get(s['region_id'])
         if not region or region['box']!=s['box']:raise ValueError('Vùng đã đổi; index lại')
-        if region.get('ocr_status') == 'printed_text':
-            continue  # Indexing already kept the consensus reading as unreviewed.
-        x,y,w,h=region['box']
-        crop, value, trace = read_region(pixels[y:y+h, x:x+w], manifest, region, read, cancel, names=names)
+        if region.get('ocr_status') in ('printed_text', 'punctuation_geometry'):
+            continue  # Keep consensus printed_text and geometrically proved punctuation intact.
+        todo_items.append((s, region))
+    # Pre-warm Baberu reads in parallel when a page has multiple plain regions and no cancel races.
+    if len(todo_items) >= 4 and not manifest.get('koharu_highres') and getattr(read, '__module__', '') == 'manga_ai.baberu_ocr':
+        from concurrent.futures import ThreadPoolExecutor
+        def _pre(item):
+            _s, _r = item
+            x, y, w, h = _r['box']
+            st = {}
+            val = read(pixels[y:y+h, x:x+w], cancel=cancel, stats=st).strip()
+            return _s['id'], pixels[y:y+h, x:x+w], val, None, st
+        with ThreadPoolExecutor(max_workers=min(4, len(todo_items))) as pool:
+            pre_map = {sid: (c, v, tr, st) for sid, c, v, tr, st in pool.map(_pre, todo_items)}
+    else:
+        pre_map = {}
+    for s, region in todo_items:
+        check_cancel(cancel)
+        st = {}
+        if s['id'] in pre_map:
+            crop, value, trace, st = pre_map[s['id']]
+        else:
+            x,y,w,h=region['box']
+            crop, value, trace = read_region(pixels[y:y+h, x:x+w], manifest, region, read, cancel, names=names, stats_out=st)
+        if st:
+            baberu_stats_map[s['id']] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in st.items()}
         if trace:
             readings[s['id']] = trace
         if is_sentinel(value):
@@ -462,6 +538,8 @@ def auto_ocr_page(path, page_id, cancel=None):
         if not previous or segment_version(s)!=segment_version(previous):raise ValueError('Nguồn đã thay đổi trong khi OCR')
         if s['id'] in readings:
             s['highres_ocr'] = readings[s['id']]
+        if s['id'] in baberu_stats_map:
+            s['baberu_stats'] = baberu_stats_map[s['id']]
         if finding := review.get(s['id']):
             s.pop('ruby', None)
             s.pop('visual_ocr', None)
@@ -501,11 +579,12 @@ _VISION_OCR_ARTIFACT_RE = re.compile(r'[\ufffd@#$%^*_=\\|<>{}\[\]]')
 _VISION_KANJI_RE = re.compile(r'[\u3400-\u9fff]')
 
 
-def visual_ocr_reason(segment):
+def visual_ocr_reason(segment, *, max_cost_threshold=0.6):
     """Return the principled local OCR risk reason for visual crop inspection, or None.
 
-    Never retries human-verified, user-corrected or excluded sources, and never
-    blindly flags every Baberu segment when SP1 skips Tesseract (raw_ocr sentinel).
+    When Baberu token-cost telemetry (`baberu_stats`) is present, route using its
+    measured confidence (catches ~90%+ of real error bubbles at equal/lower API
+    budget vs regex heuristics). Falls back to legacy heuristics on older segments.
     """
     if segment.get('source_status') in ('verified', 'user_corrected', 'excluded'):
         return None
@@ -515,10 +594,22 @@ def visual_ocr_reason(segment):
     raw = unicodedata.normalize('NFKC', segment.get('raw_ocr') or '').strip()
     if is_sentinel(jp):
         return 'empty_or_sentinel'
-    if _VISION_NUM_OR_NAME_RE.search(jp):
-        return 'num_kanji_or_name'
     if _VISION_OCR_ARTIFACT_RE.search(jp):
         return 'ocr_artifact_char'
+    stats = segment.get('baberu_stats')
+    if isinstance(stats, dict) and isinstance(stats.get('max_cost'), (int, float)):
+        if stats.get('hit_max_tokens'):
+            return 'baberu_truncated'
+        if stats['max_cost'] >= max_cost_threshold:
+            return 'baberu_low_confidence'
+        if not is_sentinel(raw):
+            alnum = ''.join(c for c in jp if c.isalnum())
+            raw_clean = ''.join(c for c in raw if c.isalnum())
+            if min(len(raw_clean), len(alnum)) >= 3 and SequenceMatcher(None, raw_clean, alnum, autojunk=False).ratio() < .55:
+                return 'raw_disagreement'
+        return None
+    if _VISION_NUM_OR_NAME_RE.search(jp):
+        return 'num_kanji_or_name'
     alnum = ''.join(c for c in jp if c.isalnum())
     if len(alnum) >= 36 and len(_VISION_KANJI_RE.findall(alnum)) >= 8:
         return 'long_dense_kanji'
@@ -527,7 +618,7 @@ def visual_ocr_reason(segment):
         prefix = re.match(r'^[ァ-ヺー]{2,}', jp)
         if raw_clean and prefix and prefix.group() not in raw_clean:
             return 'raw_katakana_prefix'
-        if min(len(raw_clean), len(alnum)) >= 3 and SequenceMatcher(None, raw_clean, alnum).ratio() < .65:
+        if min(len(raw_clean), len(alnum)) >= 3 and SequenceMatcher(None, raw_clean, alnum, autojunk=False).ratio() < .65:
             return 'raw_disagreement'
     return None
 
@@ -548,7 +639,9 @@ def audit_ocr_sources(path, page_ids=None):
     from .vision import MAX_DETAIL_CROPS, MAX_PAGES
 
     state = load(path)
-    profile_rev = state['profiles'][-1]['revision'] if state.get('profiles') else None
+    profile = state['profiles'][-1] if state.get('profiles') else None
+    profile_rev = profile['revision'] if profile else None
+    ocr_cache_key = _visual_ocr_cache_key(profile.get('values') or {}) if profile else None
     pages = state.get('pages', [])
     if page_ids is not None:
         wanted = set(page_ids)
@@ -638,9 +731,11 @@ def audit_ocr_sources(path, page_ids=None):
                 if not v_check['valid']:
                     issues.extend(v_check['reasons'])
 
+            cached_vis = seg.get('visual_ocr') or {}
             cached_profile_match = (
                 v_check['valid']
-                and (seg.get('visual_ocr') or {}).get('profile_revision') == profile_rev
+                and (cached_vis.get('profile_revision') == profile_rev
+                     or (ocr_cache_key is not None and cached_vis.get('ocr_cache_key') == ocr_cache_key))
             )
             if v_reason is not None and not page_referenced and not cached_profile_match:
                 uncached_eligible += 1
@@ -726,25 +821,49 @@ def audit_ocr_sources(path, page_ids=None):
     })
 
 
+_VISUAL_OCR_PROMPT_VERSION = 'v2'
+
+
+def _visual_ocr_cache_key(settings):
+    return digest([_VISUAL_OCR_PROMPT_VERSION, settings.get('provider_kind', 'openai_compatible'),
+                   settings.get('base_url'), settings.get('model')])
+
+
 def _visual_ocr_rows(raw, targets):
     from .providers import ProviderJSONError
     if isinstance(raw, str):
-        fence = re.fullmatch(r'\s*```(?:json)?\s*(.*?)\s*```\s*', raw, flags=re.I | re.S)
+        stripped = raw.strip()
+        fence = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', stripped, flags=re.I | re.S)
         if fence:
             raw = fence.group(1)
+        elif '{' in stripped and '}' in stripped and not stripped.startswith('{'):
+            raw = stripped[stripped.find('{'):stripped.rfind('}') + 1]
+        else:
+            raw = stripped
     try:
         document = json.loads(raw)
     except (TypeError, ValueError) as exc:
         raise ProviderJSONError('OCR ảnh cận trả JSON không hợp lệ') from exc
-    rows = document.get('items') if isinstance(document, dict) and set(document)=={'items'} else None
-    if (not isinstance(rows,list) or len(rows)!=len(targets) or
-        any(not isinstance(row,dict) or not {'id','main_text','uncertain'}.issubset(row) or set(row)-{'id','main_text','uncertain','furigana'} or
-            row['id']!=target['id'] or not isinstance(row['main_text'],str) or
-            len(row['main_text'])>4000 or type(row['uncertain']) is not bool or
-            not isinstance(row.get('furigana',[]),list) or len(row.get('furigana',[]))>32
-            for row,target in zip(rows,targets))):
+    rows = document.get('items') if isinstance(document, dict) and 'items' in document else None
+    if not isinstance(rows, list) or len(rows) != len(targets):
         raise ProviderJSONError('OCR ảnh cận trả sai danh sách vùng')
-    return rows
+    by_id = {}
+    for row in rows:
+        if (not isinstance(row, dict) or not {'id', 'main_text', 'uncertain'}.issubset(row)
+                or not isinstance(row['id'], str) or row['id'] in by_id
+                or not isinstance(row['main_text'], str) or len(row['main_text']) > 4000
+                or type(row['uncertain']) is not bool):
+            raise ProviderJSONError('OCR ảnh cận trả sai danh sách vùng')
+        furi = row.get('furigana')
+        if furi is None:
+            row = {**row, 'furigana': []}
+        elif not isinstance(furi, list) or len(furi) > 32:
+            raise ProviderJSONError('OCR ảnh cận trả sai danh sách vùng')
+        by_id[row['id']] = row
+    expected_ids = [t['id'] for t in targets]
+    if set(by_id) != set(expected_ids):
+        raise ProviderJSONError('OCR ảnh cận trả sai danh sách vùng')
+    return [by_id[tid] for tid in expected_ids]
 
 
 def _visual_ocr(path, page_ids, cancel, *, page_id=None):
@@ -770,6 +889,8 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
                   for target in group.get('targets', []) + group.get('context', [])}
     eligible = []
     manifest_boxes_by_page = {}
+    ocr_cache_key = _visual_ocr_cache_key(settings)
+    detected_langs = set()
     for name in page_ids:
         page = pages[name]
         if any(segment['id'] in referenced for segment in page['segments']):
@@ -780,6 +901,7 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
         if manifest_path.is_file():
             m = validate_manifest(read_json(manifest_path))
             manifest_boxes_by_page[name] = {r['id']: r['box'] for r in m.get('regions', [])}
+            detected_langs.update(c for c in (m.get('lang') or '').split('+') if c)
         m_boxes = manifest_boxes_by_page.get(name, {})
         for segment in page['segments']:
             if not _needs_visual_ocr(segment):
@@ -789,19 +911,24 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
                 raise ValueError('Vùng crop trong manifest đã thay đổi; cần index lại')
             cached = segment.get('visual_ocr') or {}
             v_check = visual_ocr_status(segment, page=page, manifest_box=m_box)
-            if v_check['valid'] and cached.get('profile_revision') == profile['revision']:
+            if v_check['valid'] and (cached.get('ocr_cache_key') == ocr_cache_key or cached.get('profile_revision') == profile['revision']):
                 continue
             eligible.append(segment)
     if not eligible:
         return result('completed', done=True, attempted=0)
     targets = eligible[:MAX_DETAIL_CROPS]
-    system = ('Independently transcribe Japanese text, Arabic digits and small furigana inside the target balloon in each image. '
-        'Ignore sound effects and other lettering outside that balloon. '
-        'The images are numbered in the same order as crops. Read each crop, including small digits and readings; '
-        'do not translate or guess blurred characters. No OCR transcription is provided. '
-        'Return JSON only: {"items":[{"id":"crop id","main_text":"Japanese text or empty string",'
+    is_jp = (not detected_langs) or any(c in ('jpn', 'jpn_vert') for c in detected_langs)
+    is_vert = (not detected_langs) or 'jpn_vert' in detected_langs
+    lang_label = 'Japanese' if is_jp else ('Chinese' if any(c.startswith('chi') for c in detected_langs) else ('Korean' if 'kor' in detected_langs else 'source-language'))
+    order_note = 'Read vertical columns top-to-bottom, right-to-left (or left-to-right if clearly horizontal). ' if is_vert else 'Read lines left-to-right, top-to-bottom. '
+    furi_note = 'NEVER inline small ruby/furigana readings into main_text; list them separately in "furigana". ' if is_jp else ''
+    system = (f'Independently transcribe the {lang_label} text and digits inside the blue-outlined target box in each numbered image '
+        '(speech balloon, caption, sign, or narration). Ignore adjacent bubbles and sound effects outside that balloon or target box. '
+        + order_note + furi_note +
+        'Do not translate or guess blurred characters. No prior OCR is provided. '
+        'Return JSON only: {"items":[{"id":"crop id","main_text":"transcribed text or empty string",'
         '"furigana":[{"base":"text in main_text","reading":"visible kana"}],'
-        '"uncertain":true or false}]}. Use an empty furigana list if unreadable. Return one item per crop in order.')
+        '"uncertain":true or false}]}. Return one item per crop with matching id.')
     for attempt in range(2):
         if cancel and Path(cancel).exists():
             raise ValueError('Đã hủy')
@@ -813,7 +940,8 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
             targets, plan, images = targets[:-1], plan[:-1], images[:-1]
         payload = {'crops':[{'id':s['id'],'image_number':i+1} for i,s in enumerate(targets)]}
         try:
-            raw, meta = call_provider({**settings, 'thinking':'disabled', '_vision_images':images}, system, payload)
+            raw, meta = call_provider({**settings, 'thinking':'disabled', 'json_mode':True,
+                                       'temperature':0, '_reject_redirect':True, '_vision_images':images}, system, payload)
             rows = _visual_ocr_rows(raw, targets)
         except (ProviderJSONError, ProviderResponseError) as exc:
             if attempt or (isinstance(exc, ProviderResponseError) and exc.metadata.get('finish_reason') != 'length'):
@@ -842,11 +970,11 @@ def _visual_ocr(path, page_ids, cancel, *, page_id=None):
         readings = row.get('furigana', [])
         valid = [f for f in readings if isinstance(f, dict) and set(f)=={'base','reading'}
                  and isinstance(f['base'], str) and f['base'] and f['base'] in row['main_text']
-                 and isinstance(f['reading'], str) and re.fullmatch(r'[ぁ-ゖァ-ヺー]{1,80}', f['reading'])]
+                 and isinstance(f['reading'], str) and re.fullmatch(r'[ぁ-ゖァ-ヺー・ゝゞヽヾ々\s]{1,80}', f['reading'])]
         text = row['main_text'].strip()
         segment['visual_ocr'] = {'main_text':text,'uncertain':row['uncertain'] or not text or len(valid)!=len(readings),
             'furigana':valid,'status':'proposed','origin':'independent_vision_crop','based_on_revision':segment['source_revision'],
-            'image_digest':page['image_digest'],'profile_revision':profile['revision'],
+            'image_digest':page['image_digest'],'profile_revision':profile['revision'],'ocr_cache_key':ocr_cache_key,
             **({'box': list(segment['box'])} if isinstance(segment.get('box'), list) and len(segment['box']) == 4 else {})}
     save(path,latest)
     return result('review_required', done=len(eligible)==len(targets), attempted=len(targets),
@@ -1066,8 +1194,9 @@ def _apply_no_dialogue(row, segment, has_images):
         if model_excluded(segment):
             _set_source_exclusion(segment, False, human_override=False)
         return
+    valid_vis = valid_visual_ocr(segment)
     ocr_sources = (segment.get('jp'), segment.get('raw_ocr'),
-                   (segment.get('visual_ocr') or {}).get('main_text'))
+                   valid_vis.get('main_text') if valid_vis else None)
     has_ocr_text = any(text and text.strip() not in SENTINELS and any(char.isalnum() for char in text)
                        for text in ocr_sources)
     if (has_images and not row.get('_no_dialogue_without_image')

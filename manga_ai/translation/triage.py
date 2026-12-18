@@ -29,7 +29,7 @@ def classify_non_dialogue(segment, region, page_width=None, page_height=None):
     """Return a reason string when the segment is not conversation text, else None."""
     text = (segment.get('jp') or '').strip()
     detector = (region or {}).get('detector')
-    if region and detector == 'comic_text_ai' and region.get('clean_method') == 'review_only':
+    if region and detector == 'comic_text_ai' and region.get('clean_method') == 'review_only' and region.get('ocr_status') != 'printed_text':
         return 'outside_bubble'
     if not text:
         return None

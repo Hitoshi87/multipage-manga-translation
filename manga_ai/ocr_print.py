@@ -143,7 +143,8 @@ def recover_lines(base, lines, score, *, review, witnesses=()):
     if review and len(parts)==2 and first==strings[1] and parts[1][1]<.3 and len(strings[0])<=12:
         if strings[0].isdigit() or strings[0] in first or parts[0][1] > 1.05:
             return
-        alternate = cv2.dilate(lines[0], np.ones((3,3),np.uint8))
+        # Avoid cv2.dilate on dark-ink-on-white positive images (it thins/erases thin strokes & dakuten).
+        alternate = cv2.copyMakeBorder(lines[0], 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(255, 255, 255))
         extra = score(alternate, 'header_check')
         if _text(extra[0])==strings[0] and min(extra[1],parts[0][1]) < .7:
             return parts[0][0]+'\n'+base[0], 'heading'
@@ -237,14 +238,11 @@ def check_sign(value, image, raw, cancel):
 def _independent(image, language, mode, cancel):
     """Optional local evidence. A missing language pack cannot block normal OCR."""
     from .engine import check_cancel, tesseract_path
-    from .ocr_runtime import find_tesseract
     import pytesseract
     check_cancel(cancel)
-    if not find_tesseract():
-        return ''
     try:
         tesseract_path()
-        return pytesseract.image_to_string(image, lang=language, config='--psm '+str(mode),
+        return pytesseract.image_to_string(image, lang=language, config='--psm '+str(mode)+' --dpi 300',
                                            timeout=3).strip()
     except (OSError, RuntimeError):
         return ''
@@ -309,7 +307,7 @@ def disputed_glyph(crop, region, target, value, costs, cancel):
         return value[:i] + matches[0] + value[i+1:]
 
 
-def verify_body(crop, region, target, base, score, cancel):
+def verify_body(crop, region, target, base, score, cancel, *, vertical=True):
     """Check reading against the inner text box, keeping punctuation and human edits."""
     value, cost, _ = base
     reference = _text(region.get('source') or '') if region.get('ocr_method') else ''
@@ -328,7 +326,7 @@ def verify_body(crop, region, target, base, score, cancel):
             pattern = re.escape(left[-2:])+r'([一-龯])'+re.escape(right[:2])
             matches = re.findall(pattern,reference)
             if len(matches)==1:
-                second = _text(_independent(padded,'jpn_vert',5,cancel))
+                second = _text(_independent(padded, 'jpn_vert' if vertical else 'jpn', 5 if vertical else 6, cancel))
                 if re.findall(pattern,second)==matches:
                     return value.replace('─',matches[0]), 'kanji_vote'
     if (len(original)>50 and not long_line) or len(original)<4:
@@ -609,6 +607,6 @@ def retry_print(crop, region, t, base, score, rotate, vertical):
     if cost>.50:
         a = score(inverted if inverted is not None else box, 'panel')
         if a[1] < .28 and len(_text(a[0]))>=max(3,.65*len(word)) and _text(a[0])!=word:
-            b = score(padded if inverted is None else cv2.dilate(inverted,np.ones((2,2),np.uint8)), 'panel_check')
+            b = score(padded if inverted is None else cv2.copyMakeBorder(inverted, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(255, 255, 255)), 'panel_check')
             if _text(b[0])==_text(a[0]) and b[1]<.35:
                 return a[0], 'panel_vote'

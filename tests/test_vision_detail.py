@@ -30,8 +30,25 @@ class VisionDetailTests(unittest.TestCase):
             parts=image_parts(plan);self.assertEqual(len(parts),2)
             encoded=parts[1]['image_url']['url'].split(',',1)[1]
             sheet=Image.open(io.BytesIO(base64.b64decode(encoded)))
-            self.assertEqual(sheet.size,(600,400))
+            self.assertEqual(sheet.height > sheet.width, True)
+            self.assertLessEqual(max(sheet.size), 1280)
             self.assertLess(sheet.convert('L').getextrema()[0],20)
+
+    def test_tall_vertical_bubble_is_not_crushed_to_landscape_355px(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);image=folder/'original.png'
+            picture=Image.new('RGB',(600,1200),'white');draw=ImageDraw.Draw(picture)
+            draw.rectangle((100,100,280,1000),fill='black')
+            picture.save(image)
+            seg={'id':'tall','page_id':'p','box':[100,100,180,900]}
+            state={'pages':[{'page_id':'p','manifest':str(folder/'manifest.json'),
+                             'image_digest':sha256_file(image),'segments':[seg]}]}
+            plan=focused_plan(state,[seg])
+            parts=image_parts(plan)
+            self.assertTrue(parts[0]['image_url']['url'].startswith('data:image/png;base64,'))
+            sheet=Image.open(io.BytesIO(base64.b64decode(parts[0]['image_url']['url'].split(',',1)[1])))
+            self.assertGreaterEqual(sheet.height, 900)
+            self.assertGreater(sheet.height, sheet.width)
 
     def test_single_crop_does_not_duplicate_image(self):
         with tempfile.TemporaryDirectory() as tmp:

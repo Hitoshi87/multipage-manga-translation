@@ -20,7 +20,11 @@ def _letters(text):
 
 def _tesseract_text(region):
     if region.get('ocr_method') or (region.get('ocr_evidence') or {}).get('source') == 'tesseract':
-        return _letters(region.get('source') or '')
+        raw = region.get('source') or ''
+        from .translation.evidence import is_sentinel
+        if is_sentinel(raw):
+            return ''
+        return _letters(raw)
     return ''
 
 
@@ -34,7 +38,7 @@ def needs_evidence(value, region):
         return True
     first = _letters(value)
     _, _, w, h = region['box']
-    return (w >= 4*h and len(first) >= 10) or _comparable(first, _tesseract_text(region))
+    return (w >= 4*h and len(first) >= 10) or (h >= 4*w and len(first) >= 10) or _comparable(first, _tesseract_text(region))
 
 
 def resolve_common_glyphs(value):
@@ -185,12 +189,37 @@ def _read_wide_line(value, crop, ink, read):
     cut = _center_gap(ink, .07)
     if cut is None:
         return value
-    left, right = read(crop[:, :cut]).strip(), read(crop[:, cut:]).strip()
+    paper = tuple(int(v) for v in np.median(crop[~ink], axis=0)) if np.any(~ink) else (255, 255, 255)
+    left_c = cv2.copyMakeBorder(crop[:, :cut], 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=paper)
+    right_c = cv2.copyMakeBorder(crop[:, cut:], 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=paper)
+    left, right = read(left_c).strip(), read(right_c).strip()
     parts = [_letters(part) for part in (left, right)]
     first, second = _letters(value), ''.join(parts)
     if (first != second and min(map(len, parts)) >= 3 and abs(len(first) - len(second)) <= 2
             and SequenceMatcher(None, first, second, autojunk=False).ratio() >= .82):
         return left + right
+    return value
+
+
+def _read_tall_line(value, crop, ink, read):
+    """Avoid squeezing a tall narrow vertical line into one 224px image."""
+    h, w = ink.shape
+    if h < 4*w or len(_letters(value)) < 10:
+        return value
+    lo, hi = round(h * .40), round(h * .60)
+    cuts = np.flatnonzero(~ink[lo:hi, :].any(axis=1)) + lo
+    if not cuts.size:
+        return value
+    cut = int(cuts[np.argmin(abs(cuts - h / 2))])
+    paper = tuple(int(v) for v in np.median(crop[~ink], axis=0)) if np.any(~ink) else (255, 255, 255)
+    top_c = cv2.copyMakeBorder(crop[:cut, :], 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=paper)
+    bot_c = cv2.copyMakeBorder(crop[cut:, :], 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=paper)
+    top_t, bot_t = read(top_c).strip(), read(bot_c).strip()
+    parts = [_letters(part) for part in (top_t, bot_t)]
+    first, second = _letters(value), ''.join(parts)
+    if (first != second and min(map(len, parts)) >= 3 and abs(len(first) - len(second)) <= 2
+            and SequenceMatcher(None, first, second, autojunk=False).ratio() >= .82):
+        return top_t + bot_t
     return value
 
 
@@ -221,7 +250,9 @@ def refine(value, region, crop, evidence, read, *, vertical=False):
 
     mask, proposals = evidence
     x, y, w, h = region['box']
-    ink = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) < 180
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    med = float(np.median(gray)) if gray.size else 255.0
+    ink = (gray > min(180.0, med + 45.0)) if med < 110.0 else (gray < 180)
     supported = (mask[y:y+h, x:x+w] > 0) & ink
     count = np.count_nonzero(supported)
     owns_text = _owned(region['box'], proposals)
@@ -239,6 +270,8 @@ def refine(value, region, crop, evidence, read, *, vertical=False):
     tight = crop[window]
     if w >= 4*h and len(_letters(value)) >= 10:
         return _read_wide_line(value, tight, ink[window], read), None
+    if vertical and h >= 4*w and len(_letters(value)) >= 10:
+        value = _read_tall_line(value, tight, ink[window], read)
     reference = _tesseract_text(region)
     if _comparable(_letters(value), reference):
         if tight.shape[0] * tight.shape[1] <= w * h * .84:

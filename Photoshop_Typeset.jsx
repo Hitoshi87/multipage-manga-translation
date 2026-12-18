@@ -1017,6 +1017,9 @@
                 }
                 var preparedThrough=cfg.streamLimit;
                 if(scanYield && cfg.streamLimit)cfg.streamLimit=Math.min(cfg.streamLimit,scannedOrder[scannedOrder.length-1]+1);
+                if(scannedOrder.length){
+                    try{ rpc({operation:'translation_auto_exclude',project:project,max_page_ordinal:cfg.streamLimit}); }catch(_){}
+                }
                 if(cfg.profile.vision_mode && cfg.profile.vision_mode!=='off'){
                     for(var offset=0;offset<scannedOrder.length;offset+=4){
                         var visualPages=[];
@@ -2400,13 +2403,19 @@
                 var ruby=d.add('edittext',undefined,'',{multiline:true,scrolling:true});ruby.preferredSize=[700,45];
                 var candidate=d.add('edittext',undefined,'',{multiline:true,scrolling:true,readonly:true});candidate.preferredSize=[700,60];
                 var suggestions={},basedOn='manual';
-                var buttons=d.add('group'),suggest=buttons.add('button',undefined,'Baberu gợi ý'),suggestPage=buttons.add('button',undefined,'Baberu cả trang'),useSuggestion=buttons.add('button',undefined,'Dùng gợi ý'),save=buttons.add('button',undefined,'Lưu nguồn đã sửa'),verify=buttons.add('button',undefined,'Xác nhận đã kiểm tra'),exclude=buttons.add('button',undefined,'Bỏ qua / dùng lại vùng');buttons.add('button',undefined,'Đóng',{name:'cancel'});
+                var buttons=d.add('group'),suggest=buttons.add('button',undefined,'Baberu gợi ý'),suggestPage=buttons.add('button',undefined,'Baberu cả trang'),useSuggestion=buttons.add('button',undefined,'Dùng gợi ý'),useVisual=buttons.add('button',undefined,'Dùng Visual OCR'),save=buttons.add('button',undefined,'Lưu nguồn đã sửa'),verify=buttons.add('button',undefined,'Xác nhận đã kiểm tra'),exclude=buttons.add('button',undefined,'Bỏ qua / dùng lại vùng');buttons.add('button',undefined,'Đóng',{name:'cancel'});
                 var rubyActions=d.add('group'),saveRuby=rubyActions.add('button',undefined,'Lưu furigana gợi ý'),verifyRuby=rubyActions.add('button',undefined,'Xác nhận furigana');
                 list.onChange=function(){if(!list.selection)return;try{
                     var item=items[list.selection.index];
                     var info=rpc({operation:'translation_ocr_crop',project:project,segment_id:item.id}).data;
                     picture.image=ScriptUI.newImage(new File(info.crop));
                     original.text='OCR gốc: '+(item.raw_ocr || '')+'\nTrạng thái: '+(item.source_status || 'unreviewed');
+                    if(info.baberu_stats && typeof info.baberu_stats.max_cost==='number'){
+                        original.text+=' · Baberu max_cost: '+info.baberu_stats.max_cost.toFixed(2);
+                    }
+                    if(info.visual_ocr && info.visual_ocr.main_text!==undefined){
+                        original.text+='\nVisual OCR'+(info.visual_ocr.uncertain?' (nghi ngờ)':'')+': '+info.visual_ocr.main_text;
+                    }
                     if(info.ocr_review && info.ocr_review.reason==='highres_proposal'){
                         original.text+='\nHighRes tìm thêm vùng chữ, cần duyệt trước khi dịch. Baberu đọc '+info.ocr_review.candidate;
                     }
@@ -2429,7 +2438,9 @@
                     for(var bo=0;bo<ids.length;bo+=8){if(cancelled)throw Error('Đã hủy');candidate.text='Đang đọc '+Math.min(bo+8,ids.length)+'/'+ids.length+' vùng…';d.update();var batch=rpc({operation:'translation_ocr_suggest_batch',project:project,segment_ids:ids.slice(bo,bo+8)}).data.items;for(var bj=0;bj<batch.length;bj++)suggestions[batch[bj].segment_id]=batch[bj].candidate || '';}
                     candidate.text=suggestions[items[list.selection.index].id]||'';note.text='Đã tạo gợi ý OCR, chưa thay nguồn hay xác nhận.';
                 }catch(e){candidate.text='';alert(e.message);}};
+                edit.onChanging=function(){basedOn='manual';};
                 useSuggestion.onClick=function(){if(candidate.text){edit.text=candidate.text;basedOn='baberu';}};
+                useVisual.onClick=function(){if(!list.selection)return;var item=items[list.selection.index];if(item.visual_ocr && item.visual_ocr.main_text){edit.text=item.visual_ocr.main_text;basedOn='visual_ocr';}};
                 list.selection=0;list.onChange();d.show();
             }catch(e){alert(e.message);}};
             reviewTranslation.onClick=function(){try{openTranslationReview(project);}catch(e){alert(e.message);}};

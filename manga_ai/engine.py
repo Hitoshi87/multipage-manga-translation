@@ -31,6 +31,24 @@ cv2.setNumThreads(1)
 LANGUAGES = ("eng", "jpn", "jpn_vert", "chi_sim", "chi_tra", "kor")
 _OCR_EVIDENCE = OrderedDict()
 _OCR_EVIDENCE_LIMIT = 512
+_TESS_LANG_CACHE = {}
+
+
+def _has_japanese(lang):
+    return any(part in ("jpn", "jpn_vert") or part.startswith("jpn") for part in str(lang or "").split("+"))
+
+
+def _available_tesseract_languages(executable):
+    fn = pytesseract.get_languages
+    if getattr(fn, "__module__", "").startswith("pytesseract"):
+        key = (executable, os.environ.get("TESSDATA_PREFIX", ""))
+        cached = _TESS_LANG_CACHE.get(key)
+        if cached is not None:
+            return cached
+        langs = tuple(fn(config=""))
+        _TESS_LANG_CACHE[key] = langs
+        return langs
+    return fn(config="")
 
 
 def bubble_font_style(region):
@@ -315,7 +333,7 @@ def region_ocr(rgb, candidate, lang, cancel=None, *, word_reader=None):
         wx, wy, ww, wh = word["box"]
         word["box"] = [x + round((wx-12)/scale), y + round((wy-12)/scale),
                        max(1, round(ww/scale)), max(1, round(wh/scale))]
-    if lang.startswith('jpn') and candidate.get('detector')=='ai_balloon':
+    if _has_japanese(lang) and candidate.get('detector')=='ai_balloon':
         from .text_recovery import recover_words
         local=recover_words(rgb,candidate,local,read,lambda:check_cancel(cancel))
     return local
@@ -477,7 +495,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
     if psm not in (3, 5, 6, 11, 12):
         raise ValueError("PSM được hỗ trợ: 3, 5, 6, 11, 12")
     executable = tesseract_path()
-    available = pytesseract.get_languages(config="")
+    available = _available_tesseract_languages(executable)
     missing = [s for s in lang.split("+") if s not in available]
     if missing:
         raise ValueError("Thiếu ngôn ngữ OCR: " + ", ".join(missing))
@@ -533,7 +551,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
             if matches:
                 closed=max(matches,key=lambda item:item[0])[1]
                 proposal.update(box=closed['box'][:],interior=closed['interior'].copy())
-        if lang.startswith('jpn'):
+        if _has_japanese(lang):
             from .bubble_refinement import split_closed_balloons, split_text_groups, split_vertical_text_groups, split_text_groups_watershed, split_text_groups_separator, mark_merged_suspects, recover_text_balloons
             proposals = split_closed_balloons(rgb, proposals)
             proposals = recover_text_balloons(rgb, proposals, text_detections)
@@ -588,7 +606,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         check_cancel(cancel)
         x, y, w, h = candidate["box"]
         interior = candidate["interior"]
-        if lang.startswith('jpn') and candidate.get('detector_confidence',0)>=.9 and w*h<=gray.size*.08:
+        if _has_japanese(lang) and candidate.get('detector_confidence',0)>=.9 and w*h<=gray.size*.08:
             from .text_recovery import punctuation_mask, outline_interior
             outline,shape=bubble_shape(candidate,gray)
             polygon=outline_interior({'box':candidate['box'],'outline':outline})
@@ -628,7 +646,7 @@ def analyse(input_path, out, lang="eng", rtl=True, psm=11, cancel=None, detector
         if not group:
             retain_unread(candidate, [])
             continue
-        if lang.startswith('jpn') and region_calls <= 29 and time.monotonic()-started < 75:
+        if _has_japanese(lang) and region_calls <= 29 and time.monotonic()-started < 75:
             base_confidence = sum(v['confidence'] for v in group)/len(group)
             # Several separate text groups in one silhouette also signals a chain
             # of joined bubbles, even when OCR confidence is high.

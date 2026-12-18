@@ -583,7 +583,7 @@ class WorkflowTest(unittest.TestCase):
         original = '２世はの廃棄物処理問題を考える会'
         with patch('manga_ai.baberu_ocr.read', side_effect=['２１世紀の廃棄物処', '理問題を考える会']) as read:
             self.assertEqual(_read_wide_line(original, crop, ink, read), '２１世紀の廃棄物処理問題を考える会')
-            self.assertEqual([args[0].shape[1] for args, _ in read.call_args_list], [70, 70])
+            self.assertEqual([args[0].shape[1] for args, _ in read.call_args_list], [78, 78])
         with patch('manga_ai.baberu_ocr.read', side_effect=['読めない', '別の文字']) as read:
             self.assertEqual(_read_wide_line(original, crop, ink, read), original)
 

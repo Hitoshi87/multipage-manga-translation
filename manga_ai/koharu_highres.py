@@ -194,7 +194,7 @@ def decode(raw, width, height):
         contours, _ = cv2.findContours((local > 0).astype(np.uint8), cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_SIMPLE, offset=(x, y))
         polygons = []
-        for c in sorted(contours, key=cv2.contourArea, reverse=True)[:32]:
+        for c in sorted(contours, key=cv2.contourArea, reverse=True)[:128]:
             poly = cv2.approxPolyDP(c, 1., True).reshape(-1, 2)
             if len(poly) >= 3:
                 polygons.append(poly.tolist())
@@ -250,7 +250,7 @@ def foreign_mask(page, region, *, ocr=False):
     own = [t for t in page['text'] if t.get('owner') == region['id']]
     if ocr and not own:
         return None
-    others = [t for t in page['text'] if t.get('owner') and t['owner'] != region['id']]
+    others = [t for t in page['text'] if t.get('owner') != region['id']]
     others.extend(page['sfx'])
     if not any(coverage(box, t['box']) for t in others):
         return None
@@ -272,7 +272,12 @@ def ocr_input(crop, manifest, region):
     if mask is None or mask.shape != crop.shape[:2] or not mask.any() or mask.mean() > .35:
         return crop
     result = crop.copy()
-    result[mask] = np.median(crop[~mask], axis=0)
+    mask_u8 = mask.astype(np.uint8)
+    ring = (cv2.dilate(mask_u8, np.ones((9, 9), np.uint8)) > 0) & (~mask)
+    if np.count_nonzero(ring) >= 16:
+        result[mask] = np.median(crop[ring], axis=0)
+    else:
+        result[mask] = np.median(crop[~mask], axis=0)
     return result
 
 
