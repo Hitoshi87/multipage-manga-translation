@@ -396,7 +396,10 @@ class WaveBPipelineWiringTests(unittest.TestCase):
             Image.fromarray(img).save(src)
             out_dir = root / 'scan'
             fake_words = [{'text': 'Hello', 'confidence': 95.0, 'box': [95, 135, 70, 45], 'ocr_pass': 'base'}]
-            with patch.object(engine, 'ocr_words', return_value=fake_words), \
+            with patch.dict(os.environ, {
+                'MMT_APP_DATA_DIR': str(root / 'scan_appdata'),
+                'MMT_SHARED_LIBRARY_DIR': '0',
+            }), patch.object(engine, 'ocr_words', return_value=fake_words), \
                  patch.object(engine, 'region_ocr', return_value=fake_words):
                 res = engine.analyse(src, out_dir, lang='eng')
             manifest = validate_manifest(read_json(res['manifest']))
@@ -410,9 +413,23 @@ class WaveBPipelineWiringTests(unittest.TestCase):
             seg0 = state['pages'][0]['segments'][0]
             row0 = state['runs'][-1]['groups'][0]['results'][0]
             learn_dir = root / 'learn_appdata'
-            with patch.dict(os.environ, {'MMT_APP_DATA_DIR': str(learn_dir)}):
+            shared_dir = root / 'shared_library'
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            # Pre-seed shared library (13 observations) to ensure default store_path=None
+            # inherits shared priors instead of resetting observations to 1 on first write.
+            shared_store = shared_dir / engine_learning.STORE_FILENAME
+            for idx in range(13):
+                engine_learning.learn_from_page_regions(
+                    [{'id': f'S{idx}', 'box': [10, 10, 120, 90], 'source': 'テスト'}],
+                    store_path=shared_store,
+                )
+            with patch.dict(os.environ, {
+                'MMT_APP_DATA_DIR': str(learn_dir),
+                'MMT_SHARED_LIBRARY_DIR': str(shared_dir),
+            }):
                 engine_learning.clear_cache()
                 before_obs = sum(engine_learning.summary()['archetype_observations'].values())
+                self.assertEqual(before_obs, 13)
                 # Held-out page must NOT increment learning store
                 feedback_importer.apply_decision(
                     proj,
@@ -432,7 +449,7 @@ class WaveBPipelineWiringTests(unittest.TestCase):
                 after_held = sum(engine_learning.summary()['archetype_observations'].values())
                 self.assertEqual(after_held, before_obs)
 
-                # Non-held-out decision MUST record archetype learning
+                # Non-held-out decision MUST preserve inherited 13 observations and increment to 14
                 feedback_importer.apply_decision(
                     proj,
                     {
@@ -449,7 +466,10 @@ class WaveBPipelineWiringTests(unittest.TestCase):
                     held_out_pages={},
                 )
                 after_ok = sum(engine_learning.summary()['archetype_observations'].values())
-                self.assertGreater(after_ok, before_obs)
+                self.assertEqual(after_ok, before_obs + 1)
+                # Original shared store file must remain untouched (13 observations)
+                shared_obs = sum(engine_learning.summary(shared_store)['archetype_observations'].values())
+                self.assertEqual(shared_obs, 13)
 
 
 @unittest.skipIf(desktop_studio is None, 'Desktop Studio branch only')

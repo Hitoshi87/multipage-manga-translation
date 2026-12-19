@@ -21,6 +21,7 @@ so desktop/test sandboxes remain strictly isolated via ``MMT_APP_DATA_DIR``.
 from __future__ import annotations
 
 from collections import Counter
+import copy
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import json
@@ -356,10 +357,12 @@ def _series_key(series: str | None) -> str:
 
 def load_store(path: Path | None = None) -> dict:
     target = Path(path) if path is not None else store_path()
+    inherited_shared = False
     if path is None and not target.is_file():
         shared = runtime_paths.shared_library_dir()
         if shared is not None and (shared / STORE_FILENAME).is_file():
             target = shared / STORE_FILENAME
+            inherited_shared = True
     key = str(target)
     with _LOCK:
         try:
@@ -369,7 +372,7 @@ def load_store(path: Path | None = None) -> dict:
             sig = None
         cached = _CACHE.get(key)
         if cached is not None and cached[0] == sig:
-            return cached[1]
+            return copy.deepcopy(cached[1]) if inherited_shared else cached[1]
         if sig is None:
             data = _empty_store()
         else:
@@ -379,7 +382,7 @@ def load_store(path: Path | None = None) -> dict:
                 raw = None
             data = _normalize_store(raw)
         _CACHE[key] = (sig, data)
-        return data
+        return copy.deepcopy(data) if inherited_shared else data
 
 
 def save_store(data: dict, path: Path | None = None) -> Path:
@@ -1124,8 +1127,8 @@ def learn_from_page_regions(
     store_path: Path | str | None = None,
 ) -> dict:
     """Classify page regions, absorb passive & explicit feedback, and persist bounded priors."""
-    target_path = Path(store_path) if store_path is not None else globals()['store_path']()
-    store = load_store(target_path)
+    explicit_path = Path(store_path) if store_path is not None else None
+    store = load_store(explicit_path)
 
     region_archetypes: dict[str, str] = {}
     archetype_counts: Counter[str] = Counter()
@@ -1229,7 +1232,7 @@ def learn_from_page_regions(
         )
         events_recorded += 1
 
-    saved = save_store(store, target_path)
+    saved = save_store(store, explicit_path)
     return {
         'regions_processed': len(region_archetypes),
         'events_recorded': events_recorded,

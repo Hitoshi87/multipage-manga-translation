@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,12 @@ class ContinuityTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        env_patch = patch.dict(os.environ, {
+            'MMT_APP_DATA_DIR': str(self.root / '_appdata'),
+            'MMT_SHARED_LIBRARY_DIR': '0',
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.project = self.root / 'project.json'
         service.save_profile(self.project, {'group_size': 1, 'context_segments': 0, 'dialogue_review': True,
                                            'address_policy': 'A nói với B: A xưng tớ, gọi B là cậu.'})

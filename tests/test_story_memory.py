@@ -1,5 +1,6 @@
 """Synthetic chapters and volumes exercising the real bridge, payload and publish paths."""
 from collections import Counter
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -151,6 +152,12 @@ class StoryMemoryTest(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        env_patch = patch.dict(os.environ, {
+            'MMT_APP_DATA_DIR': str(self.root / '_appdata'),
+            'MMT_SHARED_LIBRARY_DIR': '0',
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.books = {}
         self.first = self.chapter('v1c1', 1, 1, ['蓮と美緒は灯台へ。星図を持つ。'])
         self.chapter2 = self.chapter('v1c2', 1, 2, [
